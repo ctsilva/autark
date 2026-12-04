@@ -102,6 +102,8 @@ export interface LoadCollectionConfig {
      * By default, ground-level polygon parts with missing or zero height draw a flat footprint.
      */
     buildingsZeroHeight?: boolean;
+    /** Experimental GPU wall instancing for ground-level flat Polygon/MultiPolygon collections. */
+    instancedBuildingWalls?: boolean;
     /**
      * Band values that map to 0 and 255 when a raster layer is drawn as an RGB
      * image (`property` given as three bands). Defaults to `[0, 255]` for 8-bit

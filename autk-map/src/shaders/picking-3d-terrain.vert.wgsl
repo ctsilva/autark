@@ -11,12 +11,23 @@ struct VSOut {
     @location(0) color: vec3<f32>,
  };
 
-@vertex
-fn main(@location(0) inPosition: vec3f, @location(1) objectId: vec3<f32>) -> VSOut {
+fn projectVertex(inPosition: vec3f, objectId: vec3<f32>) -> VSOut {
     var vsOut: VSOut;
     let terrainZ = terrainHeight(inPosition.xy);
     vsOut.position = projection * modelView * vec4f(inPosition.x, inPosition.y, inPosition.z + terrainZ, 1);
     vsOut.color = objectId;
 
     return vsOut;
+}
+
+@vertex
+fn main(@location(0) inPosition: vec3f, @location(1) objectId: vec3<f32>) -> VSOut {
+    return projectVertex(inPosition, objectId);
+}
+
+#include building-wall.wgsl;
+
+@vertex
+fn wall(@builtin(vertex_index) corner: u32, @location(0) roof: vec3f, @location(1) objectId: vec3f, @location(2) end: vec2f) -> VSOut {
+    return projectVertex(wallPosition(corner, roof, end), objectId);
 }

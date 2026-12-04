@@ -140,3 +140,47 @@ describe('building parts share one feature identity', () => {
     expect(roofArea).toBeCloseTo(84);
   });
 });
+
+describe('instanced wall geometry', () => {
+  it('retains component offsets across an empty polygon and a flat surface', () => {
+    const input: FeatureCollection = { type: 'FeatureCollection', features: [
+      { type: 'Feature', id: 'one', properties: {height: 8}, geometry: square(0) },
+      { type: 'Feature', id: 'empty', properties: {height: null}, geometry: {type: 'Polygon', coordinates: []} },
+      { type: 'Feature', id: 'flat', properties: {height: null}, geometry: square(3) },
+      { type: 'Feature', id: 'four', properties: {height: 8}, geometry: square(6) },
+    ]};
+    const mixed = TriangulatorBuildings.tryBuildInstancedWalls(input, [0, 0])!;
+    expect(mixed.geometry.map(g => g.featureIndex)).toEqual([0, 2, 3]);
+    expect(mixed.components.map(c => c.nPoints)).toEqual([4, 0, 4, 4]);
+    expect(mixed.wallEnds.length).toBe(24);
+    expect(mixed.wallEnds.slice(8, 16)).toEqual(new Float32Array(8));
+  });
+
+  it.each([false, true])('preserves roofs and directed exterior and courtyard edges, reversed=%s', reverse => {
+    const outer = [[10,10],[16,10],[18,10],[18,18],[15,15],[10,18],[10,10]];
+    const hole = [[11,11],[13,11],[13,13],[11,13]]; // Open ring, same winding as exterior.
+    const rings = [outer, hole].map(ring => reverse ? [...ring].reverse() : ring);
+    const input: FeatureCollection = { type: 'FeatureCollection', features: [
+      { type: 'Feature', id: 17, properties: { levels: 2 }, geometry: { type: 'Polygon', coordinates: rings } },
+      { type: 'Feature', id: 'two', properties: { 'building:height': '8 m' },
+        geometry: { type: 'MultiPolygon', coordinates: [square(22).coordinates, square(32).coordinates] } },
+    ] };
+    const origin = [11, 12];
+    const [meshes, components] = TriangulatorBuildings.buildMesh(input, origin);
+    const compact = TriangulatorBuildings.tryBuildInstancedWalls(input, origin)!;
+    expect(compact.components.map(c => [c.featureIndex, c.featureId])).toEqual(components.map(c => [c.featureIndex, c.featureId]));
+    expect(compact.geometry).toHaveLength(3);
+    let edge = 0;
+    for (const [i, roof] of compact.geometry.entries()) {
+      const walls = meshes[i * 2].position;
+      expect(roof).toEqual(meshes[i * 2 + 1]);
+      const actual: number[][] = [], expected: number[][] = [];
+      for (let j = 0; j < roof.position.length; j += 3) {
+        actual.push([roof.position[j], roof.position[j + 1], compact.wallEnds[edge++], compact.wallEnds[edge++], roof.position[j + 2]]);
+      }
+      for (let j = 0; j < walls.length; j += 12) expected.push([walls[j], walls[j + 1], walls[j + 3], walls[j + 4], walls[j + 8]]);
+      expect(actual.sort()).toEqual(expected.sort());
+    }
+    expect(edge).toBe(compact.wallEnds.length);
+  });
+});

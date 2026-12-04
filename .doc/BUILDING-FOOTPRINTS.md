@@ -88,6 +88,7 @@ mkdir -p .cache
 git show c6eff6abc890ddb6aa2da8a31b0811e4815f58b6:gallery/public/data/nit_buildings.geojson > .cache/nit-buildings.geojson
 shasum -a 256 .cache/nit-buildings.geojson
 node autk-compute/test/run-webgpu.mjs '/autk-map/test/building-footprints.bench.ts?scene=mixed'
+node autk-compute/test/run-webgpu.mjs '/autk-map/test/building-footprints.bench.ts?scene=mixed&walls=on'
 node autk-compute/test/run-webgpu.mjs '/autk-map/test/building-footprints.bench.ts?scene=positive'
 ```
 

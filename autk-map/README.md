@@ -59,6 +59,19 @@ map.draw();
 
 Ground-level building polygons with a missing or zero height draw as selectable footprints. Omit `buildingsZeroHeight` for this behavior. Enable it to give an untagged building a synthetic extrusion. [Height rules and examples](../.doc/BUILDING-FOOTPRINTS.md)
 
+For a building layer with flat roofs at ground level, the experimental wall renderer can be enabled when loading the collection.
+
+```ts
+map.loadCollection('buildings', {
+  type: 'buildings',
+  collection: buildingsGeojson,
+  property: 'properties.height',
+  loadConfig: { instancedBuildingWalls: true },
+});
+```
+
+Valid flat footprints with unknown or zero height share the layer and remain selectable. A raised base, a shaped roof, or explicit building-part geometry selects the existing mesh renderer for that collection. [Compatibility and measured performance](../.doc/BUILDING-FOOTPRINTS.md#opt-in-wall-instancing)
+
 `MapEvent.CLICK` replaces the former selection event without changing the double-click
 gesture. `MapEvent.HOVER` uses the same `{ layerId, selection, source }` payload: one feature
 index on a hit or `[]` on clear. `source` is `pointer` for pointer movement and `api` for

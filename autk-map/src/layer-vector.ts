@@ -535,7 +535,7 @@ export abstract class VectorLayer extends Layer {
      * @param ids Component ids whose indexed vertices should be traversed.
      * @param fn Callback invoked once for each unique vertex index.
      */
-    private _forEachUniqueVertexInComponents(ids: number[], fn: (vertexIndex: number) => void): void {
+    protected _forEachUniqueVertexInComponents(ids: number[], fn: (vertexIndex: number) => void): void {
         const visited = new Set<number>();
 
         for (const id of ids) {

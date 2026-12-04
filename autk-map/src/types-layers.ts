@@ -86,6 +86,8 @@ export interface LayerData {
     borderComponents?: LayerBorderComponent[];
     /** Packed point-instance centers `[x, y, ...]` for instanced point rendering. */
     pointInstances?: Float32Array;
+    /** Opposite wall edge endpoint (XY) for each flat roof vertex in an instanced building layer. */
+    buildingWallEnds?: Float32Array<ArrayBuffer>;
     /** Number of point instances stored in `pointInstances`. */
     pointInstanceCount?: number;
     /** Width-independent polyline adjacency: previous XY and next XY per node (five topology vertices per node). */

@@ -129,6 +129,15 @@ export function buildWalls(rings: Vec2[][], minH: number, maxH: number): MeshDat
     return { flatCoords, flatIds };
 }
 
+// Wall instances use the roof's vertex order. Hole walls face inward even
+// when the input hole has the same winding as the exterior.
+function appendWallEnds(ends: number[], ring: Vec2[], step: number): void {
+    for (let i = 0; i < ring.length; i++) {
+        const next = ring[(i + step + ring.length) % ring.length];
+        ends.push(next[0], next[1]);
+    }
+}
+
 // ─── Flat roof ────────────────────────────────────────────────────────────────
 
 /**
@@ -146,15 +155,18 @@ export function buildWalls(rings: Vec2[][], minH: number, maxH: number): MeshDat
  * const cap = flatRoof([[[0, 0], [10, 0], [10, 10], [0, 10]]], 25);
  * // cap is a triangulated quad at z=25
  */
-export function flatRoof(rings: Vec2[][], height: number): MeshData {
+export function flatRoof(rings: Vec2[][], height: number, wallEnds?: number[]): MeshData {
     let outer = normalizeRing(rings[0]) as Vec2[];
     // Enforce CCW so earcut produces outward-facing (upward) triangles.
     if (computeRingArea(outer) < 0) outer = [...outer].reverse();
+    if (wallEnds) appendWallEnds(wallEnds, outer, 1);
     const allVerts: Vec2[] = [...outer];
     const holeStarts: number[] = [];
     for (let i = 1; i < rings.length; i++) {
         holeStarts.push(allVerts.length);
-        allVerts.push(...(normalizeRing(rings[i]) as Vec2[]));
+        const hole = normalizeRing(rings[i]) as Vec2[];
+        if (wallEnds) appendWallEnds(wallEnds, hole, computeRingArea(hole) > 0 ? -1 : 1);
+        allVerts.push(...hole);
     }
     const flat2D = allVerts.flatMap(v => v);
     const triIds = earcut(flat2D, holeStarts.length > 0 ? holeStarts : undefined);

@@ -110,7 +110,7 @@ import { MapCamera } from './map-camera';
 import { FlatMapRenderPath } from './map-flat';
 import { PipelineBuildingSSAO } from './pipeline-triangle-ssao';
 import { MapPickingController, type PickableLayer } from './map-picking';
-import type { TooltipProvider } from './api';
+import type { LoadCollectionConfig, TooltipProvider } from './api';
 import { TerrainMapRenderPath } from './map-terrain';
 import { TileHeightSource } from './height-source-tiles';
 import { StaticHeightSource } from './height-source';
@@ -863,7 +863,7 @@ export class AutkMap {
                         id,
                         collection as FeatureCollection,
                         typeof property === 'string' ? property : undefined,
-                        loadConfig?.buildingsZeroHeight,
+                        loadConfig,
                     );
                     break;
 
@@ -2395,7 +2395,7 @@ export class AutkMap {
      * @param property Optional value extractor used to initialize thematic data.
      * @returns Nothing. The layer is created when triangulation succeeds.
      */
-    private createBuildingsLayer(layerName: string, geojson: FeatureCollection, property?: string, buildingsZeroHeight?: boolean) {
+    private createBuildingsLayer(layerName: string, geojson: FeatureCollection, property?: string, config?: LoadCollectionConfig) {
         const layerInfo: LayerInfo = {
             id: `${layerName}`,
             typeLayer: 'buildings',
@@ -2409,15 +2409,19 @@ export class AutkMap {
             isSkip: false,
         };
 
-        const layerMesh = TriangulatorBuildings.buildMesh(geojson, this.layerManager.origin, buildingsZeroHeight);
-        if (layerMesh[0].length === 0 || layerMesh[1].length === 0) {
+        const compact = config?.instancedBuildingWalls
+            ? TriangulatorBuildings.tryBuildInstancedWalls(geojson, this.layerManager.origin, config.buildingsZeroHeight) : undefined;
+        const [geometry, components] = compact ? [compact.geometry, compact.components]
+            : TriangulatorBuildings.buildMesh(geojson, this.layerManager.origin, config?.buildingsZeroHeight);
+        if (geometry.length === 0 || components.length === 0) {
             throw new Error(`Layer "${layerName}" was not created: its ${geojson.features.length} feature(s) gave an empty buildings mesh.`);
         }
 
         const layerData = {
-            geometry: layerMesh[0],
-            components: layerMesh[1],
-            thematic: layerMesh[1].map(() => {
+            geometry,
+            buildingWallEnds: compact?.wallEnds,
+            components,
+            thematic: components.map(() => {
                 return {
                     value: 0,
                     valid: 1,

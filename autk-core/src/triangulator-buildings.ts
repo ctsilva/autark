@@ -9,7 +9,7 @@
  * `triangulator-roofs`.
  */
 
-import type { FeatureCollection, GeoJsonProperties } from 'geojson';
+import type { FeatureCollection, GeoJsonProperties, Polygon, MultiPolygon } from 'geojson';
 
 import { LayerComponent, LayerGeometry } from "./types-mesh";
 
@@ -30,6 +30,53 @@ import { getBuildingParts } from './building-feature';
  * const [mesh, components] = TriangulatorBuildings.buildMesh(buildings, origin);
  */
 export class TriangulatorBuildings {
+    /**
+     * Packs ground-level flat polygon extrusions as roof triangles and one wall end per roof vertex.
+     * Returns undefined for a mixed or ineligible collection so its original mesh path handles every feature.
+     */
+    static tryBuildInstancedWalls(collection: FeatureCollection, origin: number[], randomizeMissing = false): {
+        geometry: LayerGeometry[]; components: LayerComponent[]; wallEnds: Float32Array<ArrayBuffer>;
+    } | undefined {
+        const heights = new Float64Array(collection.features.length);
+        for (const [id, feature] of collection.features.entries()) {
+            const { geometry, properties } = feature;
+            if ((geometry?.type !== 'Polygon' && geometry?.type !== 'MultiPolygon') || properties?.parts !== undefined
+                || (properties?.['roof:shape'] ?? 'flat') !== 'flat') return undefined;
+            if (randomizeMissing && !['height', 'building:height', 'levels', 'building:levels'].some(k => k in (properties ?? {}))) return undefined;
+            const [bottom, top] = this.computeBuildingHeights(properties);
+            if (bottom !== 0 || !Number.isFinite(top) || !Number.isFinite(Math.fround(top))) return undefined;
+            heights[id] = top;
+        }
+
+        const geometry: LayerGeometry[] = [];
+        const components: LayerComponent[] = [];
+        const ends: number[] = [];
+        for (const [featureIndex, feature] of collection.features.entries()) {
+            const footprint = feature.geometry as Polygon | MultiPolygon;
+            const polygons = footprint.type === 'Polygon' ? [footprint.coordinates] : footprint.coordinates;
+            let nPoints = 0, nTriangles = 0;
+            for (const polygon of polygons) {
+                const footprintOnly = heights[featureIndex] === 0;
+                if (footprintOnly && !polygon[0]?.length) continue;
+                if (!footprintOnly && (!polygon.length || polygon.some(ring => ring.length < 3))) return undefined;
+                const rings = polygon.map(ring => ring.map(point => this.toLocal(point, origin)));
+                const roof = flatRoof(rings, heights[featureIndex], footprintOnly ? undefined : ends);
+                if (footprintOnly) {
+                    if (!roof.flatIds.length) continue;
+                    // Keep per-instance buffers aligned with roof positions. The draw skips these slots.
+                    for (let i = 0; i < roof.flatCoords.length; i += 3) ends.push(0, 0);
+                }
+                const position = new Float32Array(roof.flatCoords);
+                const indices = new Uint32Array(roof.flatIds);
+                geometry.push({ position, indices, featureIndex });
+                nPoints += position.length / 3;
+                nTriangles += indices.length / 3;
+            }
+            components.push({ nPoints, nTriangles, featureIndex, featureId: feature.id });
+        }
+        return { geometry, components, wallEnds: new Float32Array(ends) };
+    }
+
     /**
      * Builds extruded building geometry for an OSM-style building collection.
      *

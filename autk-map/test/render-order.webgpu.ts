@@ -5,7 +5,7 @@ import { Camera, heightfieldFromRaster } from '@urban-toolkit/autk-core';
 import { PipelineBuildingSSAO } from '../src/pipeline-triangle-ssao';
 import type { Layer } from '../src/layer';
 import type { Triangles3DLayer } from '../src/layer-triangles3D';
-import type { FeatureCollection, Geometry } from 'geojson';
+import type { FeatureCollection, Geometry, Polygon } from 'geojson';
 
 /** Pixel/readback regressions using production pipelines and a real perspective camera. */
 export async function runWebGpuCases() {
@@ -378,6 +378,53 @@ export async function runWebGpuCases() {
         building.clearTerrainHeightSource();
         checks.push('physical terrain height in building geometry and picking');
 
+        // An oblique view exposes both the courtyard and the outer walls.
+        const footprint: FeatureCollection = { type: 'FeatureCollection', features: [
+            { type: 'Feature', id: 'courtyard', properties: { height: 2 }, geometry: { type: 'Polygon', coordinates: [
+                [[-3,-3],[-3,3],[0,3],[3,3],[3,-3],[-3,-3]],
+                [[-2,-2],[2,-2],[2,2],[-2,2],[-2,-2]],
+            ] } },
+            { type: 'Feature', id: 'inside', properties: { height: 1 }, geometry: { type: 'MultiPolygon',
+                coordinates: [square(0.6).features[0].geometry, square(0.35).features[0].geometry]
+                    .map((g, i) => (g as Polygon).coordinates.map(ring => ring.map(([x, y]) => [x + i * 1.2, y]))) } },
+        ] };
+        const names = ['explicit-walls', 'instanced-walls'];
+        const [explicit, instanced] = names.map((id, i) => {
+            map.loadCollection(id, { type: 'buildings', collection: footprint, property: 'properties.height',
+                loadConfig: { instancedBuildingWalls: i === 1 } });
+            return layer(id) as Triangles3DLayer;
+        });
+        assert(instanced.position.length < explicit.position.length, 'Flat fixture must exercise wall instancing');
+        const oblique = new Camera();
+        oblique.resetCamera([0, 0, 1], [0, 0, 1], [6, -10, 11]);
+        oblique.resize(128, 128);
+        const compareWalls = async (name: string) => {
+            const ids = await pixels([], explicit, [], oblique);
+            identical(ids, await pixels([], instanced, [], oblique), name + ' picking IDs');
+            const color = await pixels([], undefined, [explicit], oblique);
+            identical(color, await pixels([], undefined, [instanced], oblique), name + ' shaded surface');
+            return ids;
+        };
+        const ids = await compareWalls('Courtyard and multipart footprints');
+        assert([1, 2].every(id => ids.some((v, i) => i % 4 === 0 && v === id)), 'Both buildings must be visible');
+        for (const target of [explicit, instanced]) {
+            target.setSelection([0]);
+            target.setHoveredIds([1]);
+        }
+        await compareWalls('Wall interaction masks');
+        for (const target of [explicit, instanced]) target.setSkipped([0]);
+        const skipped = await compareWalls('Skipped courtyard');
+        assert(!skipped.some((v, i) => i % 4 === 0 && v === 1), 'Hidden walls still pickable');
+        for (const target of [explicit, instanced]) {
+            target.setSkipped([]);
+            target.setTerrainHeightSource(new StaticHeightSource(heightfield), heights.createView({ dimension: '2d-array' }));
+        }
+        device.queue.writeTexture({ texture: heights }, new Float32Array([1, 4, 2, 3]), { bytesPerRow: 8 }, [2, 2]);
+        const lifted = await compareWalls('Terrain-displaced roof and wall');
+        assert(lifted.some((v, i) => v !== ids[i]), 'Terrain did not move the test buildings');
+        for (const id of names) map.removeLayer(id);
+        checks.push('instanced wall color, picking, courtyard, multipolygon, hover, skip, and terrain parity');
+
         // Source order deliberately places the missing height between two numeric heights.
         const ring = (x: number, half: number) =>
             [[x-half, -half], [x+half, -half], [x+half, half], [x-half, half], [x-half, -half]];
@@ -386,23 +433,26 @@ export async function runWebGpuCases() {
             { type: 'Feature', id: 'unknown', properties: { height: null }, geometry: { type: 'Polygon', coordinates: [ring(0, 2), ring(0, 1)] } },
             { type: 'Feature', id: 'zero', properties: { height: 0 }, geometry: { type: 'Polygon', coordinates: [ring(4, 1)] } },
         ] };
-        map.loadCollection('mixed-heights', { type: 'buildings', collection: mixedHeights, property: 'properties.height' });
-        const mixed = layer('mixed-heights') as Triangles3DLayer;
-        const topDown = new Camera();
-        topDown.setOrthographicBounds(-8, 8, -8, 8);
-        const featureIds = await pixels([], mixed, [], topDown);
-        const colors = await pixels([], undefined, [mixed], topDown);
-        for (const [x, id] of [[32, 1], [52, 2], [96, 3], [64, 0]]) {
-            assert(featureIds[(64 * 128 + x) * 4] === id, 'Wrong picking ID at x=' + x);
-            assert((rgba(colors, x, 64)[3] > 0) === (id !== 0), 'Footprint or courtyard fill at x=' + x);
+        for (const instancedBuildingWalls of [false, true]) {
+            map.loadCollection('mixed-heights', { type: 'buildings', collection: mixedHeights, property: 'properties.height', loadConfig: { instancedBuildingWalls } });
+            const mixed = layer('mixed-heights') as Triangles3DLayer;
+            const topDown = new Camera();
+            topDown.setOrthographicBounds(-8, 8, -8, 8);
+            const featureIds = await pixels([], mixed, [], topDown);
+            const colors = await pixels([], undefined, [mixed], topDown);
+            for (const [x, id] of [[32, 1], [52, 2], [96, 3], [64, 0]]) {
+                assert(featureIds[(64 * 128 + x) * 4] === id, 'Wrong picking ID at x=' + x);
+                assert((rgba(colors, x, 64)[3] > 0) === (id !== 0), 'Footprint or courtyard fill at x=' + x);
+            }
+            map.updateRenderInfo('mixed-heights', { isClick: true });
+            map.setSelection('mixed-heights', [1]);
+            const pickedColor = rgba(await pixels([], undefined, [mixed], topDown), 52, 64);
+            assert(pickedColor[2] > 80 && pickedColor[0] < 5, 'Unknown-height footprint did not highlight');
+            identical(featureIds, await pixels([], mixed, [], topDown), 'Selection changed footprint IDs');
+            if (instancedBuildingWalls) assert(mixed.position.length === 16 * 3, 'Mixed layer must use compact geometry');
+            map.removeLayer('mixed-heights');
         }
-        map.updateRenderInfo('mixed-heights', { isClick: true });
-        map.setSelection('mixed-heights', [1]);
-        const pickedColor = rgba(await pixels([], undefined, [mixed], topDown), 52, 64);
-        assert(pickedColor[2] > 80 && pickedColor[0] < 5, 'Unknown-height footprint did not highlight');
-        identical(featureIds, await pixels([], mixed, [], topDown), 'Selection changed footprint IDs');
-        map.removeLayer('mixed-heights');
-        checks.push('missing and zero heights preserve visible footprints, courtyard holes, selection and picking IDs');
+        checks.push('flat footprint color, picking, courtyard and selection in both mixed building paths');
 
         // Exercise the same orthographic overlay pass used for terrain draping.
         const overlay = new Camera();

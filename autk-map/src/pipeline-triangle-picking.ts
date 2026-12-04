@@ -16,6 +16,7 @@ import pickingVertexSource from './shaders/picking.vert.wgsl';
 import pickingFragmentSource from './shaders/picking.frag.wgsl';
 import picking3dTerrainVertexSource from './shaders/picking-3d-terrain.vert.wgsl';
 
+import type { BuildingWallInstances } from './building-wall-instances';
 import { Camera } from '@urban-toolkit/autk-core';
 import { Renderer } from './renderer';
 import { Pipeline } from './pipeline';
@@ -44,6 +45,7 @@ export class PipelineTrianglePicking extends Pipeline {
 
     /** Render pipeline used for the picking pass. */
     private _pipeline!: GPURenderPipeline;
+    private wallPipeline?: GPURenderPipeline;
 
     /** Vertex shader module for 2D or 3D picking geometry. */
     protected _vertModule!: GPUShaderModule;
@@ -81,7 +83,7 @@ export class PipelineTrianglePicking extends Pipeline {
      * @param dimension Vertex component count. Use `2` for planar triangle
      * layers and `3` for 3D triangle geometry.
      */
-    constructor(renderer: Renderer, dimension: number = 2) {
+    constructor(renderer: Renderer, dimension: number = 2, private readonly walls?: BuildingWallInstances) {
         super(renderer);
         this._dimension = dimension;
     }
@@ -122,7 +124,7 @@ export class PipelineTrianglePicking extends Pipeline {
         }
         this.updateVertexBuffers(mesh);
 
-        this.createPipeline();
+        this._pipeline = this.createPipeline();
     }
 
     /**
@@ -301,11 +303,13 @@ export class PipelineTrianglePicking extends Pipeline {
             const color = this._encodeIdToRGB(compId);
             const comp = layer.components[compId];
 
-            const sTri = compId > 0 ? layer.components[compId - 1].nTriangles : 0;
-            const eTri = comp.nTriangles;
-
-            for (let t = sTri * 3; t < eTri * 3; t++) {
-                const vertexIndex = layer.indices[t];
+            const previous = layer.components[compId - 1];
+            // Wall instances include boundary points omitted from the roof triangles.
+            const walls = !!this.walls?.buffer;
+            const start = walls ? (previous?.nPoints ?? 0) : (previous?.nTriangles ?? 0) * 3;
+            const end = walls ? comp.nPoints : comp.nTriangles * 3;
+            for (let t = start; t < end; t++) {
+                const vertexIndex = walls ? t : layer.indices[t];
                 // A skipped feature is not drawn, so it must not be pickable: its vertices keep the "no hit" id.
                 if (layer.skippedVertices[vertexIndex] > 0) { continue; }
                 const base = vertexIndex * 3;
@@ -344,7 +348,7 @@ export class PipelineTrianglePicking extends Pipeline {
      *
      * @returns Creates and stores the render pipeline used by `renderPass`.
      */
-    private createPipeline(): void {
+    private createPipeline(walls = false): GPURenderPipeline {
         const positionAttribDesc: GPUVertexAttribute = {
             shaderLocation: 0,
             offset: 0,
@@ -359,20 +363,22 @@ export class PipelineTrianglePicking extends Pipeline {
         const positionBufferDesc: GPUVertexBufferLayout = {
             attributes: [positionAttribDesc],
             arrayStride: 4 * this._dimension,
-            stepMode: 'vertex',
+            stepMode: walls ? 'instance' : 'vertex',
         };
 
         const idBufferDesc: GPUVertexBufferLayout = {
             attributes: [idAttribDesc],
             arrayStride: 4 * 3,
-            stepMode: 'vertex',
+            stepMode: walls ? 'instance' : 'vertex',
         };
 
         // Vertex Shader
         const vertex: GPUVertexState = {
             module: this._vertModule,
-            entryPoint: 'main',
-            buffers: [positionBufferDesc, idBufferDesc],
+            entryPoint: walls ? 'wall' : 'main',
+            buffers: walls ? [positionBufferDesc, idBufferDesc, {
+                arrayStride: 8, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x2' }],
+            }] : [positionBufferDesc, idBufferDesc],
         };
 
         // Fragment Shader
@@ -417,7 +423,7 @@ export class PipelineTrianglePicking extends Pipeline {
             depthStencil,
             label: 'Pipeline triangle picking',
         };
-        this._pipeline = this._renderer.device.createRenderPipeline(pipelineDesc);
+        return this._renderer.device.createRenderPipeline(pipelineDesc);
     }
 
     /**
@@ -463,6 +469,13 @@ export class PipelineTrianglePicking extends Pipeline {
             passEncoder.setBindGroup(1, this._terrainBindGroup);
         }
 
+        if (this.walls?.buffer) {
+            this.wallPipeline ??= this.createPipeline(true);
+            passEncoder.setPipeline(this.wallPipeline);
+            passEncoder.setVertexBuffer(2, this.walls.buffer);
+            this.walls.draw(passEncoder);
+            passEncoder.setPipeline(this._pipeline);
+        }
         // draw command
         const indexCount = this._indicesBuffer.size / Uint32Array.BYTES_PER_ELEMENT;
         if (indexCount > 0) { passEncoder.drawIndexed(indexCount); }

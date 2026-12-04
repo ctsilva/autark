@@ -4,6 +4,7 @@ import { AutkMap } from '../src/map';
 import { ColorMapDomainStrategy, ColorMapInterpolator } from '@urban-toolkit/autk-core';
 import { Triangles3DLayer } from '../src/layer-triangles3D';
 import { PipelineBuildingSSAO } from '../src/pipeline-triangle-ssao';
+import { BuildingWallInstances } from '../src/building-wall-instances';
 import type { LayerData } from '../src/types-layers';
 
 // Invoke the real layer-creation boundary without initializing DOM/WebGPU state.
@@ -136,5 +137,71 @@ describe('building buffer updates', () => {
     expect(pipeline.updateVertexBuffers).toHaveBeenCalledOnce();
     expect(pickingPipeline.updateVertexBuffers).toHaveBeenCalledOnce();
     expect(pipeline.updateThematicBuffers).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('instanced building eligibility', () => {
+  const geometry = { type: 'Polygon' as const, coordinates: [[[0,0],[3,0],[3,2],[0,2],[0,0]]] };
+  function load(extra: Record<string, unknown>, instanced: boolean, shape: FeatureCollection['features'][number]['geometry'] = geometry,
+    buildingsZeroHeight = false) {
+    const map = Object.create(AutkMap.prototype) as any;
+    map._layerManager = { origin: [0, 0] };
+    map.defaultColorMap = () => ({});
+    map.createLayer = vi.fn();
+    const data: FeatureCollection = { type: 'FeatureCollection', features: [
+      { type: 'Feature', id: 'flat', geometry, properties: { height: 5 } },
+      { type: 'Feature', id: 'other', geometry: shape, properties: extra },
+    ] };
+    map.createBuildingsLayer('test', data, undefined, { instancedBuildingWalls: instanced, buildingsZeroHeight });
+    return map.createLayer.mock.calls[0][2] as LayerData;
+  }
+  it.each([
+    { height: 8, 'roof:shape': 'gabled' }, { height: 8, 'roof:shape': 'dome' },
+    { height: 8, min_height: 3 }, { height: -3 }, { height: 8, parts: [{ geometryIndex: 0, levels: 4 }] },
+  ])('preserves the entire mixed collection for %j', props => {
+    const reference = load(props, false), candidate = load(props, true);
+    expect(candidate.buildingWallEnds).toBeUndefined();
+    expect(candidate).toEqual(reference);
+  });
+  it('preserves optional synthetic heights and retains zero-height footprints', () => {
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      const reference = load({}, false, geometry, true);
+      expect(load({}, true, geometry, true)).toEqual(reference);
+      expect(reference.components[1].nPoints).toBeGreaterThan(0);
+      expect(load({ height: 0 }, true, geometry, true).components[1].nTriangles).toBe(2);
+      expect(random).toHaveBeenCalledTimes(2);
+    } finally { random.mockRestore(); }
+  });
+  it('preserves legacy line rings, geometry collections and malformed part errors', () => {
+    for (const shape of [{ type: 'LineString' as const, coordinates: geometry.coordinates[0] },
+      { type: 'GeometryCollection' as const, geometries: [geometry] }]) {
+      expect(load({ height: 4 }, true, shape)).toEqual(load({ height: 4 }, false, shape));
+    }
+    for (const enabled of [false, true]) expect(() => load({ height: 8, parts: [{ height: 1 }] }, enabled)).toThrow(/geometryIndex/);
+  });
+});
+
+describe('wall draws in a mixed layer', () => {
+  it('coalesces raised neighbors and releases the wall buffer for an all-flat reload', () => {
+    vi.stubGlobal('GPUBufferUsage', { VERTEX: 32, COPY_DST: 8 });
+    try {
+      const buffer = { size: 48, destroy: vi.fn() };
+      const device = { createBuffer: vi.fn(() => buffer), queue: { writeBuffer: vi.fn() } };
+      const walls = new BuildingWallInstances(device as unknown as GPUDevice);
+      const pass = { draw: vi.fn() };
+      const ends = new Float32Array(12);
+      walls.update(ends, new Float32Array([0, 0, 0, 1, 0, 4, 2, 0, 4, 3, 0, 0, 4, 0, 5, 5, 0, 0]));
+      walls.draw(pass as unknown as GPURenderPassEncoder);
+      expect(pass.draw.mock.calls).toEqual([[6, 2, 0, 1], [6, 1, 0, 4]]);
+      walls.update(ends, new Float32Array(18));
+      pass.draw.mockClear();
+      walls.draw(pass as unknown as GPURenderPassEncoder);
+      expect(pass.draw).not.toHaveBeenCalled();
+      expect(buffer.destroy).toHaveBeenCalledOnce();
+      expect(device.createBuffer).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

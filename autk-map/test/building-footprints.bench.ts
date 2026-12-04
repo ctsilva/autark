@@ -30,7 +30,7 @@ export async function runWebGpuCases() {
     const map = new AutkMap(canvas, { showUi: false });
     try {
         await map.init();
-        map.loadCollection('city', { type: 'buildings', collection: data, property: 'properties.height' });
+        map.loadCollection('city', { type: 'buildings', collection: data, property: 'properties.height', loadConfig: { instancedBuildingWalls: query.has('walls') } });
         map.updateRenderInfo('city', { isColorMap: true, isClick: true });
         map.fitBounds(bounds as [number, number, number, number]);
         map.draw();

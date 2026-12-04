@@ -23,6 +23,7 @@ import { Renderer } from './renderer';
 
 import { PipelineBuildingSSAO } from './pipeline-triangle-ssao';
 import { PipelineTrianglePicking } from './pipeline-triangle-picking';
+import { BuildingWallInstances } from './building-wall-instances';
 import type { HeightSource } from './height-source';
 
 /**
@@ -56,6 +57,29 @@ export class Triangles3DLayer extends VectorLayer {
 
     private readonly COORD_DIM = 3;
     private thematicIsDirty = false;
+    declare private wallEnds?: Float32Array<ArrayBuffer>;
+    private walls?: BuildingWallInstances;
+
+    override loadLayerData(data: LayerData): void {
+        super.loadLayerData(data);
+        this.wallEnds = data.buildingWallEnds;
+    }
+
+    protected override _forEachUniqueVertexInComponents(ids: number[], visit: (index: number) => void): void {
+        if (!this.wallEnds) return super._forEachUniqueVertexInComponents(ids, visit);
+        // Earcut may omit a collinear point from the roof. Its wall still participates.
+        for (const id of new Set(ids)) {
+            const component = this._components[id];
+            if (!component) continue;
+            const start = this._components[id - 1]?.nPoints ?? 0;
+            for (let i = start; i < component.nPoints; i++) visit(i);
+        }
+    }
+
+    override destroy(): void {
+        this.walls?.destroy();
+        super.destroy();
+    }
 
     /** Refreshes scalar attributes without invalidating geometry or picking. */
     markThematicDirty(): void {
@@ -102,6 +126,7 @@ export class Triangles3DLayer extends VectorLayer {
      * @returns {void} The layer geometry is replaced and normals are marked dirty.
      */
     override loadGeometry(layerGeometry: LayerGeometry[]): void {
+        this.wallEnds = undefined;
         super.loadGeometry(layerGeometry);
         this._normalsAreDirty = true;
     }
@@ -117,10 +142,12 @@ export class Triangles3DLayer extends VectorLayer {
      * @returns {void} The layer pipelines are created and built against the current layer state.
      */
     override createPipeline(renderer: Renderer): void {
-        this._pipeline = new PipelineBuildingSSAO(renderer);
+        this.walls = new BuildingWallInstances(renderer.device);
+        this.walls.update(this.wallEnds, this.position);
+        this._pipeline = new PipelineBuildingSSAO(renderer, this.walls);
         this._pipeline.build(this);
 
-        this._pipelinePicking = new PipelineTrianglePicking(renderer, this._dimension);
+        this._pipelinePicking = new PipelineTrianglePicking(renderer, this._dimension, this.walls);
         this._pipelinePicking.build(this);
         this.thematicIsDirty = false;
     }
@@ -146,6 +173,7 @@ export class Triangles3DLayer extends VectorLayer {
     protected override syncGeometry(): void {
         if (this._dataIsDirty && this._normalsAreDirty) this.computeNormals();
         if (this._dataIsDirty) {
+            this.walls?.update(this.wallEnds, this.position);
             super.syncGeometry();
             this.thematicIsDirty = false;
         }

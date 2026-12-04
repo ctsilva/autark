@@ -19,6 +19,7 @@ import buildingsVS02 from './shaders/buildings-02.vert.wgsl';
 import buildingsFS02 from './shaders/buildings-02.frag.wgsl';
 import buildingsTerrainFS02 from './shaders/buildings-02-terrain.frag.wgsl';
 
+import type { BuildingWallInstances } from './building-wall-instances';
 import { Camera } from '@urban-toolkit/autk-core';
 import { Renderer } from './renderer';
 
@@ -82,6 +83,7 @@ export class PipelineBuildingSSAO extends Pipeline {
     protected _fragModule01!: GPUShaderModule;
     /** Render pipeline used for the geometry pass. */
     protected _pipeline01!: GPURenderPipeline;
+    private wallPipeline?: GPURenderPipeline;
 
     /** Reused CPU-side upload buffer for positions. */
     private _positionData: Float32Array<ArrayBuffer> | null = null;
@@ -115,7 +117,7 @@ export class PipelineBuildingSSAO extends Pipeline {
      *
      * @param renderer Renderer that owns the WebGPU device and canvas state.
      */
-    constructor(renderer: Renderer) {
+    constructor(renderer: Renderer, private readonly walls?: BuildingWallInstances) {
         super(renderer);
     }
 
@@ -467,8 +469,13 @@ export class PipelineBuildingSSAO extends Pipeline {
      * @returns Creates and stores the geometry render pipeline on the instance.
      */
     createPipeline01(): void {
+        this._pipeline01 = this.geometryPipeline(false);
+    }
+
+    private geometryPipeline(walls: boolean): GPURenderPipeline {
+        const stepMode = walls ? 'instance' : 'vertex';
         const positionAttribDesc: GPUVertexAttribute = { shaderLocation: 0, offset: 0, format: 'float32x3' };
-        const normalAttribDesc: GPUVertexAttribute = { shaderLocation: 1, offset: 0, format: 'float32x3' };
+        const normalAttribDesc: GPUVertexAttribute = { shaderLocation: 1, offset: 0, format: walls ? 'float32x2' : 'float32x3' };
         const thematicAttribDesc: GPUVertexAttribute = { shaderLocation: 2, offset: 0, format: 'float32' };
         const highlightedAttribDesc: GPUVertexAttribute = { shaderLocation: 3, offset: 0, format: 'float32' };
         const thematicValidityAttribDesc: GPUVertexAttribute = { shaderLocation: 4, offset: 0, format: 'float32' };
@@ -476,14 +483,14 @@ export class PipelineBuildingSSAO extends Pipeline {
 
         const vertex: GPUVertexState = {
             module: this._vertModule01,
-            entryPoint: 'main',
+            entryPoint: walls ? 'wall' : 'main',
             buffers: [
-                { attributes: [positionAttribDesc], arrayStride: 4 * 3, stepMode: 'vertex' },
-                { attributes: [normalAttribDesc], arrayStride: 4 * 3, stepMode: 'vertex' },
-                { attributes: [thematicAttribDesc], arrayStride: 4, stepMode: 'vertex' },
-                { attributes: [highlightedAttribDesc], arrayStride: 4, stepMode: 'vertex' },
-                { attributes: [thematicValidityAttribDesc], arrayStride: 4, stepMode: 'vertex' },
-                { attributes: [skippedAttribDesc], arrayStride: 4, stepMode: 'vertex' },
+                { attributes: [positionAttribDesc], arrayStride: 4 * 3, stepMode },
+                { attributes: [normalAttribDesc], arrayStride: walls ? 8 : 12, stepMode },
+                { attributes: [thematicAttribDesc], arrayStride: 4, stepMode },
+                { attributes: [highlightedAttribDesc], arrayStride: 4, stepMode },
+                { attributes: [thematicValidityAttribDesc], arrayStride: 4, stepMode },
+                { attributes: [skippedAttribDesc], arrayStride: 4, stepMode },
             ],
         };
         const fragment: GPUFragmentState = {
@@ -505,7 +512,7 @@ export class PipelineBuildingSSAO extends Pipeline {
             bindGroupLayouts: [this._renderInfoBindGroupLayout, this._cameraBindGroupLayout, this._terrainBindGroupLayout],
         });
 
-        this._pipeline01 = this._renderer.device.createRenderPipeline({
+        return this._renderer.device.createRenderPipeline({
             layout,
             vertex,
             fragment,
@@ -540,6 +547,14 @@ export class PipelineBuildingSSAO extends Pipeline {
         passEncoder.setBindGroup(1, this._cameraBindGroup);
         passEncoder.setBindGroup(2, this._terrainBindGroup);
 
+        if (this.walls?.buffer) {
+            this.wallPipeline ??= this.geometryPipeline(true);
+            passEncoder.setPipeline(this.wallPipeline);
+            passEncoder.setVertexBuffer(1, this.walls.buffer);
+            this.walls.draw(passEncoder);
+            passEncoder.setPipeline(this._pipeline01);
+            passEncoder.setVertexBuffer(1, this._normalBuffer);
+        }
         const indexCount = this._indicesBuffer.size / Uint32Array.BYTES_PER_ELEMENT;
         if (indexCount > 0) {
             passEncoder.drawIndexed(indexCount);

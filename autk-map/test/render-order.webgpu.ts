@@ -378,6 +378,32 @@ export async function runWebGpuCases() {
         building.clearTerrainHeightSource();
         checks.push('physical terrain height in building geometry and picking');
 
+        // Source order deliberately places the missing height between two numeric heights.
+        const ring = (x: number, half: number) =>
+            [[x-half, -half], [x+half, -half], [x+half, half], [x-half, half], [x-half, -half]];
+        const mixedHeights: FeatureCollection = { type: 'FeatureCollection', features: [
+            { type: 'Feature', id: 'raised', properties: { height: 2 }, geometry: { type: 'Polygon', coordinates: [ring(-4, 1)] } },
+            { type: 'Feature', id: 'unknown', properties: { height: null }, geometry: { type: 'Polygon', coordinates: [ring(0, 2), ring(0, 1)] } },
+            { type: 'Feature', id: 'zero', properties: { height: 0 }, geometry: { type: 'Polygon', coordinates: [ring(4, 1)] } },
+        ] };
+        map.loadCollection('mixed-heights', { type: 'buildings', collection: mixedHeights, property: 'properties.height' });
+        const mixed = layer('mixed-heights') as Triangles3DLayer;
+        const topDown = new Camera();
+        topDown.setOrthographicBounds(-8, 8, -8, 8);
+        const featureIds = await pixels([], mixed, [], topDown);
+        const colors = await pixels([], undefined, [mixed], topDown);
+        for (const [x, id] of [[32, 1], [52, 2], [96, 3], [64, 0]]) {
+            assert(featureIds[(64 * 128 + x) * 4] === id, 'Wrong picking ID at x=' + x);
+            assert((rgba(colors, x, 64)[3] > 0) === (id !== 0), 'Footprint or courtyard fill at x=' + x);
+        }
+        map.updateRenderInfo('mixed-heights', { isClick: true });
+        map.setSelection('mixed-heights', [1]);
+        const pickedColor = rgba(await pixels([], undefined, [mixed], topDown), 52, 64);
+        assert(pickedColor[2] > 80 && pickedColor[0] < 5, 'Unknown-height footprint did not highlight');
+        identical(featureIds, await pixels([], mixed, [], topDown), 'Selection changed footprint IDs');
+        map.removeLayer('mixed-heights');
+        checks.push('missing and zero heights preserve visible footprints, courtyard holes, selection and picking IDs');
+
         // Exercise the same orthographic overlay pass used for terrain draping.
         const overlay = new Camera();
         overlay.setOrthographicBounds(-6, 6, -6, 6);

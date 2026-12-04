@@ -25,6 +25,9 @@ import { Pipeline } from './pipeline';
 import { PipelineTriangleFlat } from './pipeline-triangle-flat';
 import { PipelineTrianglePicking } from './pipeline-triangle-picking';
 
+// A block holds 1 KiB of float mask data. Nearby edits share a single WebGPU write.
+const HIGHLIGHT_BLOCK_VERTICES = 256;
+
 /**
  * Abstract base class for vector-backed map layers.
  *
@@ -57,9 +60,12 @@ export abstract class VectorLayer extends Layer {
     protected _highlightedIds!: Set<number>;
 
     /** Per-vertex highlight mask. */
-    protected _highlightedVertices!: Float32Array;
+    protected _highlightedVertices!: Float32Array<ArrayBuffer>;
+    private readonly occupiedHighlightBlocks = new Set<number>();
+    private readonly dirtyHighlightBlocks = new Set<number>();
+    private fullHighlightUpload = false;
     private hoveredIds: number[] = [];
-    private hoverRenderMask: Float32Array | null = null;
+    private hoverRenderMask: Float32Array<ArrayBuffer> | null = null;
 
     /** Component ids currently marked as skipped. */
     protected _skippedIds!: Set<number>;
@@ -138,7 +144,7 @@ export abstract class VectorLayer extends Layer {
     }
 
     /** Per-vertex highlight mask uploaded to rendering pipelines. */
-    get highlightedVertices(): Float32Array {
+    get highlightedVertices(): Float32Array<ArrayBuffer> {
         if (this.hoveredIds.length === 0) return this._highlightedVertices;
         if (this.hoverRenderMask?.length !== this._highlightedVertices.length) {
             this.hoverRenderMask = new Float32Array(this._highlightedVertices.length);
@@ -152,6 +158,7 @@ export abstract class VectorLayer extends Layer {
     setHoveredIds(ids: number[]): void {
         if (this.hoveredIds.length === ids.length && this.hoveredIds.every((id, i) => id === ids[i])) return;
         this.hoveredIds = [...ids];
+        this.fullHighlightUpload = true;
         this._highlightIsDirty = true;
         this.notifyChange();
     }
@@ -286,10 +293,11 @@ export abstract class VectorLayer extends Layer {
 
         let offset = 0;
         for (let compId = 0; compId < layerThematic.length; compId++) {
-            const aggr = this.aggregateThematicComponent(compId, layerThematic[compId]);
-            thematic.set(aggr.value, offset);
-            thematicValidity.set(aggr.valid, offset);
-            offset += aggr.value.length;
+            const end = this._components[compId].nPoints;
+            const entry = layerThematic[compId];
+            thematic.fill(entry.value ?? 0, offset, end);
+            thematicValidity.fill(entry.valid ?? 0, offset, end);
+            offset = end;
         }
 
         if (offset !== this._vertexCount) {
@@ -367,6 +375,7 @@ export abstract class VectorLayer extends Layer {
         this._pipeline.updateVertexBuffers(this);
         this._pipelinePicking.updateVertexBuffers(this);
         this._dataIsDirty = false;
+        this.clearHighlightUpdates();
         this._highlightIsDirty = false;
         this._visibleSkipIsDirty = false;
         this._pickingSkipIsDirty = false;
@@ -377,6 +386,7 @@ export abstract class VectorLayer extends Layer {
         this.syncGeometry();
         if (this._highlightIsDirty || this._visibleSkipIsDirty) {
             this.uploadVisibleFeatureState(this._highlightIsDirty, this._visibleSkipIsDirty);
+            this.clearHighlightUpdates();
             this._highlightIsDirty = false;
             this._visibleSkipIsDirty = false;
         }
@@ -407,6 +417,7 @@ export abstract class VectorLayer extends Layer {
         });
 
         this._forEachUniqueVertexInComponents(ids, (vertexIndex) => {
+            this.markHighlightVertex(vertexIndex);
             this._highlightedVertices[vertexIndex] = 1 - this._highlightedVertices[vertexIndex];
         });
 
@@ -425,10 +436,16 @@ export abstract class VectorLayer extends Layer {
      * @returns Marks layer render state and GPU data as dirty for the next frame.
      */
     setSelection(ids: number[]): void {
-        this._highlightedVertices.fill(0);
+        for (const block of this.occupiedHighlightBlocks) {
+            const start = block * HIGHLIGHT_BLOCK_VERTICES;
+            this._highlightedVertices.fill(0, start, start + HIGHLIGHT_BLOCK_VERTICES);
+            this.dirtyHighlightBlocks.add(block);
+        }
+        this.occupiedHighlightBlocks.clear();
         this._highlightedIds = new Set(ids);
 
         this._forEachUniqueVertexInComponents(ids, (vertexIndex) => {
+            this.markHighlightVertex(vertexIndex);
             this._highlightedVertices[vertexIndex] = 1;
         });
 
@@ -465,28 +482,31 @@ export abstract class VectorLayer extends Layer {
         this._pipelinePicking?.destroy();
     }
 
-    /**
-     * Expands one component's thematic payload to the component's vertex range.
-     *
-     * Missing thematic values default to `0`, and missing validity flags also
-     * default to `0`.
-     *
-     * @param component Index of the component in the cumulative component table.
-     * @param layerThematic Thematic payload associated with that component.
-     * @returns Object containing per-vertex thematic values and validity flags for the component.
-     */
-    private aggregateThematicComponent(component: number, layerThematic: LayerThematic): { value: Float32Array; valid: Float32Array } {
-        const sPoint = component > 0 ? this._components[component - 1].nPoints : 0;
-        const ePoint = this._components[component].nPoints;
-        const nPoint = ePoint - sPoint;
+    private markHighlightVertex(index: number): void {
+        const block = Math.floor(index / HIGHLIGHT_BLOCK_VERTICES);
+        this.occupiedHighlightBlocks.add(block);
+        this.dirtyHighlightBlocks.add(block);
+    }
 
-        const thematic = new Float32Array(nPoint);
-        const thematicValidity = new Float32Array(nPoint);
-        const value = layerThematic.value ?? 0;
-        thematic.fill(value);
-        thematicValidity.fill(layerThematic.valid ?? 0);
+    private clearHighlightUpdates(): void {
+        this.dirtyHighlightBlocks.clear();
+        this.fullHighlightUpload = false;
+    }
 
-        return { value: thematic, valid: thematicValidity };
+    /** Half-open vertex ranges to upload, or the whole buffer for dense or fragmented changes. */
+    protected changedHighlightRanges(): [number, number][] | undefined {
+        const length = this._highlightedVertices.length;
+        if (this.fullHighlightUpload || this.dirtyHighlightBlocks.size * HIGHLIGHT_BLOCK_VERTICES >= length / 2) return undefined;
+        const ranges: [number, number][] = [];
+        for (const block of [...this.dirtyHighlightBlocks].sort((a, b) => a - b)) {
+            const start = block * HIGHLIGHT_BLOCK_VERTICES;
+            const end = Math.min(length, start + HIGHLIGHT_BLOCK_VERTICES);
+            const last = ranges[ranges.length - 1];
+            if (last && last[1] === start) last[1] = end;
+            else ranges.push([start, end]);
+            if (ranges.length > 32) return undefined;
+        }
+        return ranges;
     }
 
     /**
@@ -496,6 +516,8 @@ export abstract class VectorLayer extends Layer {
      * both highlight and skip id sets are cleared.
      */
     private _resetInteractionState(): void {
+        this.occupiedHighlightBlocks.clear();
+        this.clearHighlightUpdates();
         this.hoveredIds = [];
         this.hoverRenderMask = null;
         this._highlightedVertices = new Float32Array(this._vertexCount).fill(0);

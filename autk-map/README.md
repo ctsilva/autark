@@ -43,7 +43,6 @@ await map.init();
 map.loadCollection('buildings', {
   collection: buildingsGeojson,
   type: 'buildings',
-  loadConfig: { buildingsZeroHeight: true },
   property: 'properties.height',
 });
 
@@ -57,6 +56,8 @@ map.events.on(MapEvent.CLICK, ({ selection, layerId }) => {
 
 map.draw();
 ```
+
+Ground-level building polygons with a missing or zero height draw as selectable footprints. Omit `buildingsZeroHeight` for this behavior. Enable it to give an untagged building a synthetic extrusion. [Height rules and examples](../.doc/BUILDING-FOOTPRINTS.md)
 
 `MapEvent.CLICK` replaces the former selection event without changing the double-click
 gesture. `MapEvent.HOVER` uses the same `{ layerId, selection, source }` payload: one feature

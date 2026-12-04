@@ -1181,7 +1181,8 @@ export class AutkMap {
         });
         this._ui.refreshLegend(layer);
 
-        layer.makeLayerDataDirty();
+        if (layer instanceof Triangles3DLayer) layer.markThematicDirty();
+        else layer.makeLayerDataDirty();
     }
 
     /**
@@ -2424,16 +2425,7 @@ export class AutkMap {
             }),
         };
 
-        this.createLayer(layerInfo, layerRenderInfo, layerData);
-
-        if (property) {
-            try {
-                this.updateThematic(layerName, { collection: geojson, property });
-            } catch (error) {
-                this._layerManager.removeLayerById(layerName);
-                throw error;
-            }
-        }
+        this.createLayer(layerInfo, layerRenderInfo, layerData, property ? { collection: geojson, property } : undefined);
     }
 
     /**
@@ -2499,16 +2491,16 @@ export class AutkMap {
      * @returns Nothing. The layer pipeline is created when layer registration succeeds.
      * @throws If the layer id already exists or GPU pipeline creation fails.
      */
-    private createLayer(layerInfo: LayerInfo, layerRenderInfo: LayerRenderInfo, layerData: LayerData) {
+    private createLayer(layerInfo: LayerInfo, layerRenderInfo: LayerRenderInfo, layerData: LayerData, initialThematic?: UpdateThematicParams) {
         const layer = this._layerManager.addLayer(layerInfo, layerRenderInfo, layerData);
         if (!layer) {
             throw new Error(`Layer "${layerInfo.id}" already exists.`);
         }
         try {
+            if (initialThematic) this.updateThematic(layerInfo.id, initialThematic);
             layer.createPipeline(this._renderer);
         } catch (error) {
             this._layerManager.removeLayerById(layerInfo.id);
-            layer.destroy();
             throw error;
         }
         // Every later data, render-state, highlight or skip change marks the layer dirty and requests a frame.

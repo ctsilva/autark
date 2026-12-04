@@ -51,35 +51,57 @@ describe('building parts share one feature identity', () => {
   });
 
   it('allows part levels to override a building height, without treating zero as missing', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      const [meshes] = TriangulatorBuildings.buildMesh(buildings([square(0), square(3)], {
-        height: 50,
-        parts: [{ geometryIndex: 0, 'building:levels': 2 }, { geometryIndex: 1, height: 0 }],
-      }), [0, 0]);
-      expect(meshes.length).toBeGreaterThan(0);
-      expect(Math.max(...meshes.flatMap(m => Array.from(m.position).filter((_, i) => i % 3 === 2)))).toBeCloseTo(6.8);
-      expect(meshes.every(m => Array.from(m.position).filter((_, i) => i % 3 === 0).every(x => x < 3))).toBe(true);
-    } finally {
-      warn.mockRestore();
-    }
+    const [meshes] = TriangulatorBuildings.buildMesh(buildings([square(0), square(3)], {
+      height: 50,
+      parts: [{ geometryIndex: 0, 'building:levels': 2 }, { geometryIndex: 1, height: 0 }],
+    }), [0, 0]);
+    expect(Math.max(...meshes[0].position.filter((_, i) => i % 3 === 2))).toBeCloseTo(6.8);
+    expect(meshes.at(-1)?.indices).toHaveLength(6);
+    expect(meshes.at(-1)?.position.filter((_, i) => i % 3 === 2)).toEqual(new Float32Array(4));
   });
 
-  it('uses fallback only for missing height, never an explicit zero', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  it('gives only untagged parts the opt-in synthetic height', () => {
     const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
     try {
       const [missing] = TriangulatorBuildings.buildMesh(buildings([square(0)]), [0, 0], true);
-      expect(missing.length).toBeGreaterThan(0);
+      expect(Math.max(...missing[0].position)).toBe(17);
+      for (const height of [null, 0]) {
+        const [meshes] = TriangulatorBuildings.buildMesh(buildings([square(0)], { height }), [0, 0], true);
+        expect(meshes).toHaveLength(1);
+        expect(meshes[0].indices).toHaveLength(6);
+        expect(meshes[0].position.filter((_, i) => i % 3 === 2)).toEqual(new Float32Array(4));
+      }
       expect(random).toHaveBeenCalledOnce();
-      random.mockClear();
-      const [zero] = TriangulatorBuildings.buildMesh(buildings([square(0)], { height: 0 }), [0, 0], true);
-      expect(zero).toEqual([]);
-      expect(random).not.toHaveBeenCalled();
     } finally {
-      warn.mockRestore();
       random.mockRestore();
     }
+  });
+
+  it('preserves IDs, source heights and every polygon of a footprint-only MultiPolygon', () => {
+    const input: FeatureCollection = { type: 'FeatureCollection', features: [
+      { type: 'Feature', id: 'unknown', properties: null, geometry: square(0) },
+      { type: 'Feature', id: 'zero', properties: { height: '0', 'roof:shape': 'gabled' },
+        geometry: { type: 'MultiPolygon', coordinates: [square(3).coordinates, square(6).coordinates] } },
+      { type: 'Feature', id: 'levels', properties: { height: null, levels: 2 }, geometry: square(9) },
+    ] };
+    const before = structuredClone(input);
+    const [meshes, components] = TriangulatorBuildings.buildMesh(input, [0, 0]);
+    expect(components.map(c => [c.featureId, c.nTriangles])).toEqual([['unknown', 2], ['zero', 4], ['levels', 10]]);
+    expect(meshes.map(m => m.featureIndex)).toEqual([0, 1, 1, 2, 2]);
+    expect(input).toEqual(before);
+  });
+
+  it('keeps invalid ranges, degenerate footprints and heightless lines out of the mesh', () => {
+    const cases = [{height: -2}, {height: 'bad'}, {height: Infinity}, {height: 2, min_height: 2},
+      {height: null, min_height: 2}, {height: 0, min_height: 'bad'}];
+    const input: FeatureCollection = {type: 'FeatureCollection', features: [
+      ...cases.map(properties => ({type: 'Feature' as const, properties, geometry: square(0)})),
+      {type: 'Feature', properties: {}, geometry: {type: 'LineString', coordinates: [[0, 0], [2, 0], [0, 0]]}},
+      {type: 'Feature', properties: {}, geometry: {type: 'Polygon', coordinates: []}},
+    ]};
+    const [meshes, components] = TriangulatorBuildings.buildMesh(input, [0, 0]);
+    expect(meshes).toEqual([]);
+    expect(components.every(c => c.nTriangles === 0)).toBe(true);
   });
 
   it.each([
@@ -98,7 +120,7 @@ describe('building parts share one feature identity', () => {
     }), [0, 0])).toThrow(/nested/i);
   });
 
-  it('keeps polygon holes out of the roof mesh', () => {
+  it.each([10, 0, null])('preserves courtyard area at height %s', (height) => {
     const polygon: Polygon = {
       type: 'Polygon',
       coordinates: [
@@ -106,12 +128,12 @@ describe('building parts share one feature identity', () => {
         [[3, 3], [3, 7], [7, 7], [7, 3], [3, 3]],
       ],
     };
-    const [meshes] = TriangulatorBuildings.buildMesh(buildings([polygon], { height: 10 }), [0, 0]);
+    const [meshes] = TriangulatorBuildings.buildMesh(buildings([polygon], { height }), [0, 0]);
     let roofArea = 0;
     for (const mesh of meshes) {
       for (let i = 0; i < mesh.indices.length; i += 3) {
         const [a, b, c] = Array.from(mesh.indices.slice(i, i + 3)).map(index => Array.from(mesh.position.slice(index * 3, index * 3 + 3)));
-        if (![a, b, c].every(p => p[2] === 10)) continue;
+        if (![a, b, c].every(p => p[2] === (height ?? 0))) continue;
         roofArea += Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2;
       }
     }

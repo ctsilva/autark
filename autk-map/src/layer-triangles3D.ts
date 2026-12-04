@@ -55,6 +55,13 @@ export class Triangles3DLayer extends VectorLayer {
     protected _normalsAreDirty: boolean = false;
 
     private readonly COORD_DIM = 3;
+    private thematicIsDirty = false;
+
+    /** Refreshes scalar attributes without invalidating geometry or picking. */
+    markThematicDirty(): void {
+        this.thematicIsDirty = true;
+        this.notifyChange();
+    }
 
     /**
      * Creates a 3D triangle layer.
@@ -115,6 +122,7 @@ export class Triangles3DLayer extends VectorLayer {
 
         this._pipelinePicking = new PipelineTrianglePicking(renderer, this._dimension);
         this._pipelinePicking.build(this);
+        this.thematicIsDirty = false;
     }
 
     /**
@@ -137,7 +145,23 @@ export class Triangles3DLayer extends VectorLayer {
 
     protected override syncGeometry(): void {
         if (this._dataIsDirty && this._normalsAreDirty) this.computeNormals();
-        super.syncGeometry();
+        if (this._dataIsDirty) {
+            super.syncGeometry();
+            this.thematicIsDirty = false;
+        }
+    }
+
+    protected override syncVisibleState(): void {
+        super.syncVisibleState();
+        if (this.thematicIsDirty) {
+            (this._pipeline as PipelineBuildingSSAO).updateThematicBuffers(this);
+            this.thematicIsDirty = false;
+        }
+    }
+
+    protected override uploadVisibleFeatureState(highlight: boolean, skip: boolean): void {
+        (this._pipeline as PipelineBuildingSSAO).updateFeatureState(this, highlight, skip,
+            highlight ? this.changedHighlightRanges() : undefined);
     }
 
     /**

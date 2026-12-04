@@ -9,19 +9,11 @@
  * `triangulator-roofs`.
  */
 
-import { 
-    FeatureCollection,
-    Feature, 
-    LineString, 
-    MultiLineString, 
-    MultiPolygon, 
-    Polygon, 
-    GeoJsonProperties 
-} from "geojson";
+import type { FeatureCollection, GeoJsonProperties } from 'geojson';
 
 import { LayerComponent, LayerGeometry } from "./types-mesh";
 
-import { buildBuildingPartMesh, MeshData } from "./triangulator-roofs";
+import { buildBuildingPartMesh, flatRoof, MeshData } from "./triangulator-roofs";
 import { getBuildingParts } from './building-feature';
 
 /**
@@ -47,7 +39,7 @@ export class TriangulatorBuildings {
      * Explicit zero or invalid height tags are never replaced by that fallback.
      * @returns A tuple of mesh chunks and per-feature component metadata.
      * @throws If building geometries or part indices are unsupported or ambiguous.
-     * Parts without height metadata are skipped (or given fallback height).
+     * Ground-level polygon parts with an unknown or zero height get a single filled footprint.
      * @example
      * const [meshes, comps] = TriangulatorBuildings.buildMesh(buildingsFC, origin);
      */
@@ -67,44 +59,33 @@ export class TriangulatorBuildings {
                 const partGeom = part.geometry;
                 const partProps = part.properties;
 
-                let heightInfo = TriangulatorBuildings.computeBuildingHeights(partProps);
-                if (!heightInfo.length) { 
+                const [bottom, top] = this.computeBuildingHeights(partProps, allowZeroHeightBuildings);
+                const isPolygon = partGeom.type === 'Polygon' || partGeom.type === 'MultiPolygon';
+                const footprintOnly = bottom === 0 && top === 0;
+                if (top === undefined || (footprintOnly && !isPolygon)) {
                     skippedNoHeight++;
-                    const hasHeightTag = ['height', 'building:height', 'levels', 'building:levels'].some(key => key in partProps);
-                    if (!allowZeroHeightBuildings || hasHeightTag) continue;
-                    heightInfo = [0, (3 + 4 * Math.random()) * 3.4]; // Fallback only when height metadata is missing
+                    continue;
                 }
 
-                const partFeature: Feature = { type: 'Feature', geometry: partGeom, properties: partProps };
-                let chunks: MeshData[] = [];
-
-                if (partGeom.type === 'LineString') {
-                    const { coordinates } = <LineString>partFeature.geometry;
-                    const ring: [number, number][] = coordinates.map(c => TriangulatorBuildings.toLocal(c, origin));
-                    chunks = buildBuildingPartMesh([ring], heightInfo[0], heightInfo[1], partFeature.properties);
-                } else if (partGeom.type === 'MultiLineString') {
-                    const { coordinates } = <MultiLineString>partFeature.geometry;
-                    for (const lineString of coordinates) {
-                        const ring: [number, number][] = lineString.map(c => TriangulatorBuildings.toLocal(c, origin));
-                        chunks.push(...buildBuildingPartMesh([ring], heightInfo[0], heightInfo[1], partFeature.properties));
+                const chunks: MeshData[] = [];
+                if (isPolygon) {
+                    const polygons = partGeom.type === 'Polygon' ? [partGeom.coordinates] : partGeom.coordinates;
+                    for (const polygon of polygons) {
+                        const rings = polygon.map(ring => ring.map(c => this.toLocal(c, origin)));
+                        if (footprintOnly) {
+                            if (!rings[0]?.length) continue;
+                            const surface = flatRoof(rings, 0);
+                            if (surface.flatIds.length) chunks.push(surface);
+                        } else {
+                            chunks.push(...buildBuildingPartMesh(rings, bottom, top, partProps));
+                        }
                     }
-                } else if (partGeom.type === 'Polygon') {
-                    const { coordinates } = <Polygon>partFeature.geometry;
-                    const rings: [number, number][][] = coordinates.map(ring =>
-                        ring.map(c => TriangulatorBuildings.toLocal(c, origin))
-                    );
-                    chunks = buildBuildingPartMesh(rings, heightInfo[0], heightInfo[1], partFeature.properties);
-                } else if (partGeom.type === 'MultiPolygon') {
-                    const { coordinates } = <MultiPolygon>partFeature.geometry;
-                    for (const polygon of coordinates) {
-                        const rings: [number, number][][] = polygon.map(ring =>
-                            ring.map(c => TriangulatorBuildings.toLocal(c, origin))
-                        );
-                        chunks.push(...buildBuildingPartMesh(rings, heightInfo[0], heightInfo[1], partFeature.properties));
+                } else if (partGeom.type === 'LineString' || partGeom.type === 'MultiLineString') {
+                    const lines = partGeom.type === 'LineString' ? [partGeom.coordinates] : partGeom.coordinates;
+                    for (const line of lines) {
+                        const ring = line.map(c => this.toLocal(c, origin));
+                        chunks.push(...buildBuildingPartMesh([ring], bottom, top, partProps));
                     }
-                } else {
-                    console.warn('Unsupported geometry type in building part:', partGeom.type);
-                    continue;
                 }
 
                 for (const chunk of chunks) {
@@ -131,31 +112,31 @@ export class TriangulatorBuildings {
     /**
      * Resolves wall base and top heights from OSM-style building properties.
      *
-     * @param props Building-part properties to inspect (`height`, `min_height`, `levels`, etc.).
-     * @returns A two-element array `[minHeight, height]`, or an empty array when
-     * no valid height range can be derived.
-     * @throws Never throws. Degenerate ranges return an empty array.
+     * A zero range at ground level represents a footprint. An empty range
+     * represents unusable metadata, such as a top below a raised base.
      */
-    private static computeBuildingHeights(props: GeoJsonProperties): number[] {
-        const FLOOR_HEIGHT = 3.4;
+    private static computeBuildingHeights(props: GeoJsonProperties, randomizeMissing = false): number[] {
+        const floorHeight = 3.4;
+        const tags = props ?? {};
+        const meters = tags.height ?? tags['building:height'];
+        const levels = tags.levels ?? tags['building:levels'];
+        const number = (v: unknown) => typeof v === 'number' ? v : parseFloat(String(v));
+        let top = meters != null ? number(meters) : floorHeight * number(levels ?? 0);
 
-        if (props === null) return [];
+        let bottom = 0;
+        if (tags.min_height != null) bottom = number(tags.min_height);
+        else if (tags.min_level != null && number(tags.min_level) >= 0) bottom = floorHeight * number(tags.min_level);
+        else if (tags['building:min_level'] != null) bottom = floorHeight * number(tags['building:min_level']);
 
-        const num = (v: unknown): number => parseFloat(String(v)) || 0;
-
-        let height = 0;
-        if ('height' in props) height = num(props['height']);
-        else if ('building:height' in props) height = num(props['building:height']);
-        else if ('levels' in props) height = FLOOR_HEIGHT * num(props['levels']);
-        else if ('building:levels' in props) height = FLOOR_HEIGHT * num(props['building:levels']);
-
-        let min_height = 0;
-        if ('min_height' in props) min_height = num(props['min_height']);
-        else if ('min_level' in props && num(props['min_level']) >= 0) min_height = FLOOR_HEIGHT * num(props['min_level']);
-        else if ('building:min_level' in props) min_height = FLOOR_HEIGHT * num(props['building:min_level']);
-
-        if (height <= min_height) return [];
-        return [min_height, height];
+        if (randomizeMissing && top <= bottom &&
+            !['height', 'building:height', 'levels', 'building:levels'].some(key => key in tags)) {
+            // Keep the existing opt-in synthetic height for untagged parts.
+            top = (3 + 4 * Math.random()) * floorHeight;
+            return [0, top];
+        }
+        if (!Number.isFinite(top) || !Number.isFinite(bottom)) return [];
+        if (bottom === 0 && top === 0) return [0, 0];
+        return top > bottom ? [bottom, top] : [];
     }
 
     /**

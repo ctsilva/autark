@@ -777,7 +777,7 @@ The coordinates are already transformed, normalized and filtered/clipped accordi
 
 In rendering, `TriangulatorBuildings` resolves the parts by `geometryIndex`, inherits general attributes and extrudes heights. This extrusion is not an import stage in DuckDB.
 
-A missing height can have a rendering fallback when configured; an explicitly zero or invalid height is not silently replaced by a random height.
+Ground-level polygons with missing or zero height draw as selectable footprints. The optional synthetic height applies only when the height and level keys are absent. [Building footprint rules](BUILDING-FOOTPRINTS.md)
 
 Different identities need to be distinguished:
 

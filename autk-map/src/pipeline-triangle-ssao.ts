@@ -91,8 +91,6 @@ export class PipelineBuildingSSAO extends Pipeline {
     private _thematicData: Float32Array<ArrayBuffer> | null = null;
     /** Reused CPU-side upload buffer for thematic validity flags. */
     private _thematicValidityData: Float32Array<ArrayBuffer> | null = null;
-    /** Reused CPU-side upload buffer for highlight flags. */
-    private _highlightedData: Float32Array<ArrayBuffer> | null = null;
     /** Reused CPU-side upload buffer for skip flags. */
     private _skippedData: Float32Array<ArrayBuffer> | null = null;
     /** Reused CPU-side upload buffer for triangle indices. */
@@ -422,25 +420,36 @@ export class PipelineBuildingSSAO extends Pipeline {
      */
     updateVertexBuffers(mesh: Triangles3DLayer): void {
         this._normalData = this._syncFloatData(this._normalData, mesh.normal);
-        this._thematicData = this._syncFloatData(this._thematicData, mesh.thematic);
-        this._thematicValidityData = this._syncFloatData(this._thematicValidityData, mesh.thematicValidity);
         this._positionData = this._syncFloatData(this._positionData, mesh.position);
         this._indicesData = this._syncUintData(this._indicesData, mesh.indices);
 
         this._renderer.device.queue.writeBuffer(this._normalBuffer, 0, this._normalData);
-        this._renderer.device.queue.writeBuffer(this._thematicBuffer, 0, this._thematicData);
-        this._renderer.device.queue.writeBuffer(this._thematicValidityBuffer, 0, this._thematicValidityData);
+        this.updateThematicBuffers(mesh);
         this._renderer.device.queue.writeBuffer(this._positionBuffer, 0, this._positionData);
         this._renderer.device.queue.writeBuffer(this._indicesBuffer, 0, this._indicesData);
         this.updateFeatureState(mesh, true, true);
     }
 
-    /** Refreshes only the interaction masks that changed. */
-    updateFeatureState(mesh: Triangles3DLayer, highlight: boolean, skip: boolean): void {
+    /** Updates scalar colors independently of positions, indices, and object IDs. */
+    updateThematicBuffers(mesh: Triangles3DLayer): void {
+        this._thematicData = this._syncFloatData(this._thematicData, mesh.thematic);
+        this._thematicValidityData = this._syncFloatData(this._thematicValidityData, mesh.thematicValidity);
+        this._renderer.device.queue.writeBuffer(this._thematicBuffer, 0, this._thematicData);
+        this._renderer.device.queue.writeBuffer(this._thematicValidityBuffer, 0, this._thematicValidityData);
+    }
+
+    /** Refreshes the changed highlight ranges and the skip mask when needed. */
+    updateFeatureState(mesh: Triangles3DLayer, highlight: boolean, skip: boolean, ranges?: [number, number][]): void {
         const queue = this._renderer.device.queue;
         if (highlight) {
-            this._highlightedData = this._syncFloatData(this._highlightedData, mesh.highlightedVertices);
-            queue.writeBuffer(this._highlightedBuffer, 0, this._highlightedData);
+            const mask = mesh.highlightedVertices;
+            if (ranges) {
+                for (const [start, end] of ranges) {
+                    queue.writeBuffer(this._highlightedBuffer, start * mask.BYTES_PER_ELEMENT, mask, start, end - start);
+                }
+            } else {
+                queue.writeBuffer(this._highlightedBuffer, 0, mask);
+            }
         }
         if (skip) {
             this._skippedData = this._syncFloatData(this._skippedData, mesh.skippedVertices);

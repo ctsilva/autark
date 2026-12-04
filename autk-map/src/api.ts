@@ -98,7 +98,8 @@ export type MapBounds = [minX: number, minY: number, maxX: number, maxY: number]
  */
 export interface LoadCollectionConfig {
     /**
-     * Optional flag to preserve buildings that lack valid height metadata.
+     * Assign a synthetic height to building parts with no height or level tags.
+     * By default, ground-level polygon parts with missing or zero height draw a flat footprint.
      */
     buildingsZeroHeight?: boolean;
     /**

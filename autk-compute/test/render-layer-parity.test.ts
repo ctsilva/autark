@@ -65,7 +65,7 @@ describe('map and compute default geometry agreement', () => {
         }
     });
 
-    it('uses identical building geometry and skips missing heights with both default configurations', () => {
+    it('renders identical raised parts and ground footprints with both default configurations', () => {
         const ring = [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]];
         const random = vi.spyOn(Math, 'random');
         const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -75,11 +75,14 @@ describe('map and compute default geometry agreement', () => {
         ] }, 'buildings');
         expect(compute.geometries).toEqual(data.geometry);
         expect(compute.geometries.length).toBeGreaterThan(0);
-        expect(compute.geometries.every(g => g.featureIndex === 0)).toBe(true);
-        const heights = compute.geometries.flatMap(g => Array.from(g.position).filter((_value, i) => i % 3 === 2));
+        const footprints = compute.geometries.filter(g => g.featureIndex === 1);
+        expect(footprints).toHaveLength(1);
+        expect(footprints[0].indices).toHaveLength(6);
+        expect(footprints[0].position.filter((_, i) => i % 3 === 2)).toEqual(new Float32Array(4));
+        const heights = compute.geometries.filter(g => g.featureIndex === 0).flatMap(g => Array.from(g.position).filter((_value, i) => i % 3 === 2));
         expect(Math.min(...heights)).toBe(3);
         expect(Math.max(...heights)).toBe(20);
         expect(random).not.toHaveBeenCalled();
-        expect(warning).toHaveBeenCalled();
+        expect(warning).not.toHaveBeenCalled();
     });
 });

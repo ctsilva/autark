@@ -1,0 +1,31 @@
+{
+  "sourceCommit": "c6eff6abc890ddb6aa2da8a31b0811e4815f58b6",
+  "baseRevision": "ac7dfb70c861d8e26d044de74a91a8990fd26f09",
+  "machine": "Apple M5, macOS 27.2.1",
+  "runtime": "Node 26.13.1, Chrome 158.0.8127.108, WebGPU",
+  "variants": {
+    "footprint-only": "Original explicit renderer with footprint fix",
+    "default": "Footprint fix, direct fill, initial and thematic uploads, sparse selection",
+    "instanced": "Default changes with instancedBuildingWalls enabled"
+  },
+  "observations": [
+    {"block": 1, "variant": "footprint-only", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 3234314, "vertices": 5920112, "firstFrameMs": 1032.7999999523163, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 1, "variant": "default", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 3234314, "vertices": 5920112, "firstFrameMs": 741.3999999761581, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 1, "variant": "instanced", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 868220, "vertices": 1187924, "firstFrameMs": 381.7999999523163, "orbitP95Ms": 16.799999999999955, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 2, "variant": "footprint-only", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 3234314, "vertices": 5920112, "firstFrameMs": 870.7999999523163, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 2, "variant": "instanced", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 868220, "vertices": 1187924, "firstFrameMs": 389.8000000715256, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 2, "variant": "default", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 3234314, "vertices": 5920112, "firstFrameMs": 703.3999999761581, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 3, "variant": "default", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 3234314, "vertices": 5920112, "firstFrameMs": 703.5, "orbitP95Ms": 16.799999999999727, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 3, "variant": "footprint-only", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 3234314, "vertices": 5920112, "firstFrameMs": 912.1999999284744, "orbitP95Ms": 16.799999999999727, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 3, "variant": "instanced", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 868220, "vertices": 1187924, "firstFrameMs": 397.90000009536743, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 4, "variant": "default", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 3234314, "vertices": 5920112, "firstFrameMs": 705.3999999761581, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 4, "variant": "instanced", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 868220, "vertices": 1187924, "firstFrameMs": 367, "orbitP95Ms": 16.799999999999727, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 4, "variant": "footprint-only", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 3234314, "vertices": 5920112, "firstFrameMs": 882, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 5, "variant": "instanced", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 868220, "vertices": 1187924, "firstFrameMs": 386.60000002384186, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 5, "variant": "footprint-only", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 3234314, "vertices": 5920112, "firstFrameMs": 896.9000000953674, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 5, "variant": "default", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 3234314, "vertices": 5920112, "firstFrameMs": 689.1000000238419, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 6, "variant": "instanced", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 868220, "vertices": 1187924, "firstFrameMs": 418.1999999284744, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 6, "variant": "default", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 3234314, "vertices": 5920112, "firstFrameMs": 746.7000000476837, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""},
+    {"block": 6, "variant": "footprint-only", "scene": "mixed", "input": 160585, "drawn": 160582, "unknown": 836, "zero": 219, "triangles": 3234314, "vertices": 5920112, "firstFrameMs": 926.6000000238419, "orbitP95Ms": 16.700000000000273, "width": 960, "height": 640, "dpr": 1, "gpu": ""}
+  ]
+}

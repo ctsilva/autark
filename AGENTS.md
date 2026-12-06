@@ -48,6 +48,11 @@
 - **Environment**: Requires WebGPU enabled in the browser (Chrome/Edge default; Firefox Nightly requires configuration).
 - **Data Formats**: OpenStreetMap, GeoJSON, GeoTIFF.
 
+## Code Style
+- **Private members**: Mark them `private` without a leading `_`. Older code still uses the `_` prefix. Don't add new `_` members, and rename old ones only when that code is already being reworked.
+- **Field initialization**: Initialize fields where they are declared or in the constructor. Type a field that is set later as `T | null`, or make it optional, and guard its uses. Don't declare it with a definite assignment (`field!: T`).
+- **Public loaders**: Methods that add a layer take the layer id first, then an options object: `loadX(id, options)`.
+
 ## Releases
 - Every coordinated npm publication must also have a GitHub Release using the umbrella package tag, with migration notes and marked Latest.
 - Create it only after all six npm packages and their matching Git tags are verified. See `.doc/NPM-RELEASE.md`.

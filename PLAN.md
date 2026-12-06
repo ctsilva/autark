@@ -451,7 +451,7 @@ Purpose: draw datasets too large to load whole. Needs the interfaces of B.1 and 
 ### D.3 A tiled vector layer (M) **[Autark]**
 
 - [x] A layer class owning one mesh per tile, reusing tile selection and caching. Keep a loaded ancestor while children arrive and use loaded children when zooming out.
-- [x] `map.loadVectorTiles({ id, source, sourceLayer, type, ... })`, and a way to list a tile set's source layers.
+- [x] `map.loadVectorTiles(id, { source, sourceLayer, type, ... })`, and a way to list a tile set's source layers.
 
 ### D.4 Feature identity across tiles (M) **[Autark]**
 

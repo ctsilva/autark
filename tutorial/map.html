@@ -529,8 +529,7 @@
     ctx.vectorTileMap = map;
     await map.init();
     map.setView({center: {longitude: 6, latitude: 64}, zoom: 2});
-    map.loadVectorTiles({
-      id: "regions",
+    map.loadVectorTiles("regions", {
       source: {
         urlTemplate: `${tileDirectory}/{z}/{x}/{y}.pbf`,
         attribution: "Autark synthetic vector tiles",

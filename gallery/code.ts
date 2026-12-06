@@ -43,8 +43,7 @@ await db.loadCsv({ csvFileUrl: '/data/london-tube-entrances.csv',
   queryArea: ${variant === 'place' || variant === 'tags' ? "{ geocodeArea: 'Monaco', areas: ['Monaco'] }" : '{ bbox: [7.405, 43.720, 7.445, 43.7525] }'},${variant === 'tags' ? "\n  tagSets: [{ name: 'cafes', type: 'points', tags: [{ key: 'amenity', value: 'cafe' }] }]," : ''}
   autoLoadLayers: { layers: ${variant === 'tags' ? "['surface', 'parks', 'water', 'roads']" : "['surface', 'parks', 'water', 'roads', 'buildings']"} },
 });`;
-        case 'D07': return `map.loadVectorTiles({
-  id: 'sample-regions',
+        case 'D07': return `map.loadVectorTiles('sample-regions', {
   source: {
     urlTemplate: '/data/vector-tiles/{z}/{x}/{y}.pbf',
     attribution: 'Autark synthetic vector tiles',

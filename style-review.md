@@ -101,9 +101,9 @@ Three items belong before 5.1.0, because changing them after the release breaks 
 
 **Before 5.1.0**
 
-- [ ] Change `loadVectorTiles` to take `(id, options)` like the other loaders. It is new and unreleased, so the change costs nothing now.
-- [ ] Derive `isLayerType` from `LAYER_TYPE_VALUES` so it accepts `'background'`.
-- [ ] Choose the private-member convention and record it in AGENTS.md. The newer style, with no `_` prefix and no `field!:` declarations, is the better fit.
+- [x] Change `loadVectorTiles` to take `(id, options)` like the other loaders. It is new and unreleased, so the change costs nothing now.
+- [x] Derive `isLayerType` from `LAYER_TYPE_VALUES` so it accepts `'background'`.
+- [x] Choose the private-member convention and record it in AGENTS.md. The newer style, with no `_` prefix and no `field!:` declarations, is the better fit.
 
 **Cheap, any time**
 

@@ -12,8 +12,7 @@ async function main(): Promise<void> {
 
     const layer = 'sample-regions';
     map.setView({ center: { longitude: 6, latitude: 64 }, zoom: 2 });
-    map.loadVectorTiles({
-        id: layer,
+    map.loadVectorTiles(layer, {
         source: {
             urlTemplate: `${base}data/vector-tiles/{z}/{x}/{y}.pbf`,
             attribution: 'Autark synthetic vector tiles',

@@ -81,8 +81,6 @@ export interface VectorTileFeatureHit {
 
 /** Parameters for `AutkMap.loadVectorTiles`. */
 export interface LoadVectorTilesParams extends TileSelectionOptions {
-    /** Layer ID, unique on the map. */
-    id: string;
     /** Where the tiles come from. */
     source: VectorTileSource;
     /** Omit to draw all MVT source layers of the requested geometry family. */

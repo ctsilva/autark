@@ -9,6 +9,7 @@
  */
 import type { Geometry } from 'geojson';
 
+import { LAYER_TYPE_VALUES } from './types-layer';
 import type { LayerType } from './types-layer';
 
 /**
@@ -23,16 +24,7 @@ import type { LayerType } from './types-layer';
  * }
  */
 export function isLayerType(value: string): value is LayerType {
-    return value === 'surface'
-        || value === 'water'
-        || value === 'parks'
-        || value === 'roads'
-        || value === 'buildings'
-        || value === 'points'
-        || value === 'polygons'
-        || value === 'polylines'
-        || value === 'raster'
-        || value === 'tiles';
+    return (LAYER_TYPE_VALUES as readonly string[]).includes(value);
 }
 
 /**

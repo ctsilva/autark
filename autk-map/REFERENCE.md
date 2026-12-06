@@ -395,7 +395,7 @@ Terrain options are validated before starting requests. The requested windows ma
 
 ## Vector tiles
 
-`map.loadVectorTiles({ id, source, sourceLayer, type })` streams one geometry family from a Web Mercator MVT template or PMTiles archive. `listVectorTileSourceLayers(source, sample?)` reads the archive metadata or inspects one XYZ tile. Give a numeric `property` together with explicit stops or a fixed numeric user domain to style the data consistently across the visible tiles.
+`map.loadVectorTiles(id, { source, sourceLayer, type })` streams one geometry family from a Web Mercator MVT template or PMTiles archive. `listVectorTileSourceLayers(source, sample?)` reads the archive metadata or inspects one XYZ tile. Give a numeric `property` together with explicit stops or a fixed numeric user domain to style the data consistently across the visible tiles.
 
 `map.queryVectorTileFeatures(x, y, { layer, tolerance })` queries visible tile features in a flat map using canvas CSS pixels. `map.setVectorTileSelection(id, ids)` highlights every visible part with a matching ID. Set `featureIdProperty` when the same feature spans tiles or zoom levels and the tile generator provides a stable property to identify it.
 
@@ -474,7 +474,7 @@ Radius and blur are in CSS pixels. Weights accept numeric values and numeric str
 * `loadMesh(id, params)`: Loads prebuilt mesh geometry directly.
 * `loadTiles(id, params)`: Loads a tile basemap from a URL template or a preset (`TILE_SOURCES`).
 * `identifyRasterTile(id, x, y, signal?)`: Reads original numeric samples at a canvas position. Sources can provide a native-resolution reader.
-* `loadVectorTiles(options)` and `queryVectorTileFeatures(x, y, options)`: Load streamed vector geometry and query visible tile features.
+* `loadVectorTiles(id, options)` and `queryVectorTileFeatures(x, y, options)`: Load streamed vector geometry and query visible tile features.
 * `getTileStats(id)`, `renderStats`: Read-only statistics of a tile layer and of rendered frames; neither triggers rendering.
 * `MapRuntimeEvent.TILE_PROGRESS` reports current visible imagery coverage by layer. `MapRuntimeEvent.LAYER_ERROR` reports tile fetch or upload failures, including the layer ID and failure message. `MapRuntimeEvent.RENDER` fires after a scene frame is submitted.
 * `MapRuntimeEvent.DEVICE_LOST` reports the WebGPU device loss reason and message. Embedded hosts can use it to switch renderers for the affected view.

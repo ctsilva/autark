@@ -61,8 +61,8 @@ export async function runWebGpuCases(runtime = { AutkMap, VectorTileLayer }) {
         map.renderer.resize(256, 256, 1);
         map.camera.resize(256, 256);
         map.setView({ center: { longitude: 0, latitude: 62 }, zoom: 3 });
-        map.loadVectorTiles({
-            id: 'regions', source: { urlTemplate: 'https://autark-vector-fixture.test/{z}/{x}/{y}', attribution: 'Fixture', maxZoom: 1 },
+        map.loadVectorTiles('regions', {
+            source: { urlTemplate: 'https://autark-vector-fixture.test/{z}/{x}/{y}', attribution: 'Fixture', maxZoom: 1 },
             sourceLayer: 'regions', type: 'polygons', property: 'value', featureIdProperty: 'key',
             colorMap: { explicitStops: { interpolation: 'step', stops: [{ value: 0, color: '#ff0000' }] } },
         });
@@ -189,13 +189,13 @@ async function runPmtilesCase(runtime: { AutkMap: typeof AutkMap; VectorTileLaye
         await map.init();
         map.setView({ center: { longitude: 0, latitude: 0 }, zoom: 2 });
         const source = { archiveUrl: 'https://autark-streamed-archive.test/tile.pmtiles', attribution: 'Archive fixture' };
-        map.loadVectorTiles({
-            id: 'places', source, sourceLayer: 'places', type: 'points', property: 'class',
+        map.loadVectorTiles('places', {
+            source, sourceLayer: 'places', type: 'points', property: 'class',
             colorMap: { type: 'categorical', colors: ['#ff6600', '#0077dd'], domainSpec: {
                 type: ColorMapDomainStrategy.USER, params: ['city', 'town'],
             } },
         });
-        map.loadVectorTiles({ id: 'paths', source, sourceLayer: 'paths', type: 'polylines' });
+        map.loadVectorTiles('paths', { source, sourceLayer: 'paths', type: 'polylines' });
         map.updateRenderInfo('places', { sizeUnits: 'pixels', pointSize: 8 });
         map.updateRenderInfo('paths', { sizeUnits: 'pixels', polylinesWidth: 8 });
         map.draw({ onDemand: true });
@@ -250,8 +250,7 @@ async function runFallbackCase(runtime: { AutkMap: typeof AutkMap }) {
         const hits = await map.queryVectorTileFeatures(...point, { layer, tolerance: 2 });
         return hits[0]?.id;
     };
-    const load = (name: string) => map.loadVectorTiles({
-        id: name,
+    const load = (name: string) => map.loadVectorTiles(name, {
         source: { urlTemplate: `https://autark-fallback-vector.test/${name}/{z}/{x}/{y}`, attribution: 'Fixture', maxZoom: 2 },
         type: 'polygons', sourceLayer: 'regions',
     });

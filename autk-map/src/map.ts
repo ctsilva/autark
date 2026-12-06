@@ -1635,14 +1635,14 @@ export class AutkMap {
      * The source attribution is shown on the map. Tile load failures are reported
      * through the {@link MapRuntimeEvent.LAYER_ERROR} event.
      *
-     * @param params Layer ID, source, and options.
-     * @param params.id Unique layer identifier.
+     * @param id Unique layer identifier.
+     * @param params Source and options.
      * @param params.opacity Layer opacity. Defaults to 1.
      * @param params.colorMap Optional color map used with `params.property`.
      * @throws If the build lacks vector tile support, the map has no origin, the id already exists,
      * the options or color map are invalid, or GPU pipeline setup fails.
      */
-    loadVectorTiles({ id, opacity = 1, colorMap, ...options }: LoadVectorTilesParams): void {
+    loadVectorTiles(id: string, { opacity = 1, colorMap, ...options }: LoadVectorTilesParams): void {
         if (!ADVANCED_TILE_SOURCES) throw new Error('Vector tiles require the ESM or CJS build of Autark.');
         if (!this._layerManager.hasOrigin) {
             throw new Error(`Layer "${id}": set the view before loading vector tiles on an empty map.`);

@@ -46,7 +46,7 @@ import { resolveVectorTileSource } from './vector-tile-source';
 import type { LoadVectorTilesParams, ResolvedVectorTileSource, VectorTileFeatureHit, VectorTileFeatureId, VectorTileFeatureOverrides } from './vector-tile-source';
 
 /** Options for a {@link VectorTileLayer}: the `loadVectorTiles` parameters that are not layer render info. */
-export interface VectorTileLayerOptions extends Omit<LoadVectorTilesParams, 'id' | 'opacity' | 'colorMap'> {
+export interface VectorTileLayerOptions extends Omit<LoadVectorTilesParams, 'opacity' | 'colorMap'> {
     /** Map CRS. Defaults to EPSG:3857. */
     crs?: string;
 }

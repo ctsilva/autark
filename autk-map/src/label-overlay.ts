@@ -20,6 +20,7 @@ import type { Camera } from '@urban-toolkit/autk-core';
 import type { FeatureCollection, Geometry, Position } from 'geojson';
 import type { LayerClipBounds } from './api';
 import { featureProperty } from './feature-style';
+import { clipSegmentToBounds, screenProjector } from './screen-projection';
 
 /** Text drawn at a feature's point, polygon center, or line midpoint. */
 export interface LayerLabelStyle {
@@ -27,7 +28,7 @@ export interface LayerLabelStyle {
     property: string;
     /** A CSS font family. Defaults to sans-serif. */
     fontFamily?: string;
-    /** CSS font shorthand when the document specifies a complete font. */
+    /** CSS font shorthand. Explicit fontFamily and fontSize override its corresponding parts. */
     font?: string;
     /** Font size in CSS pixels. Defaults to 13. */
     fontSize?: number;
@@ -177,19 +178,12 @@ function labelBox(metrics: TextMetrics, x: number, y: number, angle: number, pad
 
 /**
  * Draws text glyph by glyph along a projected line, centered on its length.
- * Draws nothing when any vertex fails to project, the text is longer than the
+ * Uses the longest visible path. Draws nothing when the text is longer than the
  * line, adjacent glyphs would turn by more than 45 degrees, or the label's
  * bounds collide with an earlier label.
  */
-function curvedLabel(context: CanvasRenderingContext2D, text: string, path: Position[], project: (point: Point) => Point | undefined,
+function curvedLabel(context: CanvasRenderingContext2D, text: string, points: Point[],
     halo: number, collisions: LabelCollisions): void {
-    const points: Point[] = [];
-    for (const [x, y] of path) {
-        const point = project([x, y]);
-        if (!point) return;
-        const previous = points[points.length - 1];
-        if (!previous || point[0] !== previous[0] || point[1] !== previous[1]) points.push(point);
-    }
     if (points.length < 2) return;
     // Run left to right so the text is not drawn upside down.
     if (points[0][0] > points[points.length - 1][0]) points.reverse();
@@ -238,6 +232,53 @@ function curvedLabel(context: CanvasRenderingContext2D, text: string, path: Posi
     context.restore();
 }
 
+/** Finds the longest contiguous line within the camera's depth range and the label clip. */
+function visibleLabelPath(path: Position[], project: (x: number, y: number) => Point | null, clip: Box): Point[] {
+    let best: Point[] = [], current: Point[] = [];
+    let bestLength = 0, length = 0;
+    let previous = path[0];
+    if (!previous) return best;
+    let start = project(previous[0], previous[1]);
+    const toDepthEdge = (inside: Position, outside: Position, point: Point): Point => {
+        for (let step = 0; step < 12; step++) {
+            const midpoint = [(inside[0] + outside[0]) / 2, (inside[1] + outside[1]) / 2];
+            const projected = project(midpoint[0], midpoint[1]);
+            if (projected) {
+                inside = midpoint;
+                point = projected;
+            } else outside = midpoint;
+        }
+        return point;
+    };
+    for (let index = 1; index < path.length; index++) {
+        const coordinate = path[index];
+        const end = project(coordinate[0], coordinate[1]);
+        const from = start ?? (end && toDepthEdge(coordinate, previous, end));
+        const to = end ?? (start && toDepthEdge(previous, coordinate, start));
+        const segment = from && to && clipSegmentToBounds(from, to, clip);
+        previous = coordinate;
+        start = end;
+        if (!segment) {
+            current = [];
+            length = 0;
+            continue;
+        }
+        const [a, b] = segment;
+        const last = current[current.length - 1];
+        if (!last || last[0] !== a[0] || last[1] !== a[1]) {
+            current = [a];
+            length = 0;
+        }
+        current.push(b);
+        length += Math.hypot(a[0] - b[0], a[1] - b[1]);
+        if (length > bestLength) {
+            best = current;
+            bestLength = length;
+        }
+    }
+    return best;
+}
+
 /** Square buckets bound the collision search to labels near the new candidate. */
 class LabelCollisions {
     private readonly buckets = new Map<number, Box[]>();
@@ -250,6 +291,7 @@ class LabelCollisions {
     /** Records the box and returns `true` unless it overlaps a box already added. */
     add(box: Box): boolean {
         const [left, top, right, bottom] = box;
+        if (right <= 0 || bottom <= 0 || left >= this.width || top >= this.height) return false;
         const startX = Math.floor(Math.max(0, left) / 64), endX = Math.floor(Math.min(this.width, right) / 64);
         const startY = Math.floor(Math.max(0, top) / 64), endY = Math.floor(Math.min(this.height, bottom) / 64);
         for (let row = startY; row <= endY; row++) {
@@ -272,7 +314,7 @@ class LabelCollisions {
 
 /** Draws ready-to-place text above the map on a transparent, noninteractive canvas. */
 export class LabelOverlay {
-    private readonly labels = new Map<string, { style: LayerLabelStyle; features: Label[] }>();
+    private readonly labels = new Map<string, { style: LayerLabelStyle; features: Label[]; font: string }>();
     private canvas?: HTMLCanvasElement;
     private context?: CanvasRenderingContext2D;
 
@@ -314,7 +356,13 @@ export class LabelOverlay {
             const anchor = geometryAnchor(feature.geometry);
             if (anchor) features.push({ ...anchor, text: String(value), sourceIndex });
         }
-        this.labels.set(id, { style, features });
+        const font = (typeof document === 'undefined' ? undefined : document.createElement('span').style);
+        if (font && style.font) {
+            font.font = style.font;
+            if (style.fontSize !== undefined) font.fontSize = `${style.fontSize}px`;
+            if (style.fontFamily !== undefined) font.fontFamily = style.fontFamily;
+        }
+        this.labels.set(id, { style, features, font: font?.font || `${style.fontSize ?? 13}px ${style.fontFamily ?? 'sans-serif'}` });
         if (!this.hasLabels) this.releaseCanvas();
     }
 
@@ -379,17 +427,7 @@ export class LabelOverlay {
             left: `${this.mapCanvas.offsetLeft}px`, top: `${this.mapCanvas.offsetTop}px` });
         context.setTransform(canvasWidth / width, 0, 0, canvasHeight / height, 0, 0);
         context.clearRect(0, 0, width, height);
-        const matrix = camera.getViewProjectionMatrix();
-        const project = (point: Point): Point | undefined => {
-            const x = point[0] - (origin[0] ?? 0), y = point[1] - (origin[1] ?? 0);
-            const z = heightAt?.(x, y) ?? 0;
-            const w = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15];
-            const depth = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14];
-            // Drop points behind the camera or outside the near/far range.
-            if (!(w > 0 && depth >= 0 && depth <= w)) return undefined;
-            return [width * (0.5 + 0.5 * (matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) / w),
-                height * (0.5 - 0.5 * (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) / w)];
-        };
+        const project = screenProjector(camera.getViewProjectionMatrix(), origin, width, height, heightAt, true);
 
         const collisions = new LabelCollisions(width, height);
         // Walk from the last layer so later layers' labels win collisions.
@@ -411,8 +449,7 @@ export class LabelOverlay {
             }
             const halo = style.haloColor ? Math.max(style.haloWidth ?? 2, 0) : 0;
             context.globalAlpha = Math.max(0, Math.min(state.opacity, 1));
-            context.font = `${size}px ${style.fontFamily ?? 'sans-serif'}`;
-            if (style.font && style.fontFamily === undefined && style.fontSize === undefined) context.font = style.font;
+            context.font = layer.font;
             context.fillStyle = style.fillColor ?? '#222';
             context.textAlign = style.align ?? 'center';
             context.textBaseline = style.baseline ?? 'middle';
@@ -423,14 +460,15 @@ export class LabelOverlay {
             }
             for (const label of layer.features) {
                 if (state.isFeatureHidden?.(label.sourceIndex)) continue;
-                const center = project(label.point);
+                if (label.path && style.placement !== 'point') {
+                    const points = visibleLabelPath(label.path, project, [left * width, top * height, right * width, bottom * height]);
+                    curvedLabel(context, label.text, points, halo, collisions);
+                    continue;
+                }
+                const center = project(...label.point);
                 if (!center || center[0] < left * width || center[1] < top * height
                     || center[0] > right * width || center[1] > bottom * height) continue;
                 const [x, y] = center;
-                if (label.path && style.placement !== 'point') {
-                    curvedLabel(context, label.text, label.path, project, halo, collisions);
-                    continue;
-                }
                 const box = labelBox(context.measureText(label.text), x, y, 0, halo + 2);
                 if (!collisions.add(box)) continue;
                 context.save();

@@ -19,6 +19,7 @@
 import { EventEmitter, crsToLonLat, lonLatToCrs } from '@urban-toolkit/autk-core';
 import type { LonLat, Ring } from '@urban-toolkit/autk-core';
 
+import { DOUBLE_CLICK_DISTANCE, forwardDrawingWheel, isEditableTarget, projectDrawingPath } from './drawing-input';
 import type { AutkMap } from './map';
 import { MapCamera } from './map-camera';
 
@@ -55,15 +56,7 @@ const MIN_DRAG = 8;
 /** Pixels: clicking this close to the first vertex closes the polygon. */
 const CLOSE_AT = 10;
 /** Pixels: the second click of a double-click lands this close to the last vertex and adds none. */
-const SAME_POINT = 4;
-
-function isEditableTarget(target: EventTarget | null): boolean {
-    if (!target || typeof target !== 'object') return false;
-    const el = target as { tagName?: string; isContentEditable?: boolean };
-    if (el.isContentEditable) return true;
-    const tag = el.tagName?.toUpperCase();
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-}
+const SAME_POINT = DOUBLE_CLICK_DISTANCE;
 
 export class RegionDrawer {
     /** The shapes the drawer reports. */
@@ -83,7 +76,7 @@ export class RegionDrawer {
     private readonly _unsubscribeCamera: () => void;
     private readonly _unsubscribeDestroy: () => void;
     private readonly _onKey = (event: KeyboardEvent) => {
-        if (this._isDestroyed || this._tool === 'none' || isEditableTarget(event.target)) return;
+        if (event.defaultPrevented || this._isDestroyed || this._tool === 'none' || isEditableTarget(event.target)) return;
         if (event.key === 'Enter' && this._points.length >= 3) {
             this.finishPolygon();
         } else if (event.key === 'Escape' && (this._points.length > 0 || this._drag !== null)) {
@@ -111,11 +104,7 @@ export class RegionDrawer {
         // The overlay covers the canvas, so scrolling must still reach the map to zoom it.
         this._svg.addEventListener('wheel', event => {
             if (this._isDestroyed) return;
-            event.preventDefault();
-            this.map.canvas.dispatchEvent(new WheelEvent('wheel', {
-                deltaX: event.deltaX, deltaY: event.deltaY, deltaMode: event.deltaMode, clientX: event.clientX, clientY: event.clientY,
-                ctrlKey: event.ctrlKey, shiftKey: event.shiftKey, bubbles: true, cancelable: true,
-            }));
+            forwardDrawingWheel(event, this.map.canvas, true);
         }, { passive: false });
         document.addEventListener('keydown', this._onKey);
         this._unsubscribeCamera = map.camera instanceof MapCamera
@@ -349,21 +338,8 @@ export class RegionDrawer {
 
     /** Projects a geographic polyline, subdividing edges on terrain so live previews follow elevation. */
     private projectPath(lonLats: readonly LonLat[], close: boolean, shift: (p: XY) => XY): XY[] | null {
-        const steps = this.map.hasTerrain ? 12 : 1;
-        const projected: XY[] = [];
-        const edgeCount = close ? lonLats.length : lonLats.length - 1;
-        for (let i = 0; i < edgeCount; i++) {
-            const a = lonLats[i];
-            const b = lonLats[(i + 1) % lonLats.length];
-            const end = i === edgeCount - 1 && !close ? steps : steps - 1;
-            for (let s = 0; s <= end; s++) {
-                const t = s / steps;
-                const pt = this.screen([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
-                if (!pt) return null;
-                projected.push(shift(pt));
-            }
-        }
-        return projected;
+        const projected = projectDrawingPath(lonLats, close, this.map.hasTerrain ? 12 : 1, point => this.screen(point));
+        return projected.every(point => point !== null) ? projected.map(shift) : null;
     }
 
     private draw(): void {

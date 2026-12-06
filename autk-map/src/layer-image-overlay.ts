@@ -23,6 +23,7 @@ import { fetchTileImage } from './tile-loader';
 import type { LayerInfo, LayerRenderInfo } from './types-layers';
 
 type Coordinate = readonly [longitude: number, latitude: number];
+type ImageVertex = readonly [longitude: number, latitude: number, u: number, v: number];
 
 /** Four `[longitude, latitude]` corners, ordered from the image's upper left clockwise. */
 export type ImageOverlayCoordinates = readonly [Coordinate, Coordinate, Coordinate, Coordinate];
@@ -59,15 +60,26 @@ export function projectImageOverlay(coordinates: ImageOverlayCoordinates, crs: s
         throw new Error('Image overlay corners are outside the map projection.');
     }
     // Convex and non-degenerate when every turn between consecutive edges has the same sign.
-    const crosses = points.map(([ax, ay], index) => {
-        const [bx, by] = points[(index + 1) % 4]!;
-        const [cx, cy] = points[(index + 2) % 4]!;
+    const unwrapped = unwrapCorners(coordinates);
+    const shape = unwrapped.some(([longitude], index) => longitude !== coordinates[index][0]) ? unwrapped : points;
+    const crosses = shape.map(([ax, ay], index) => {
+        const [bx, by] = shape[(index + 1) % 4]!;
+        const [cx, cy] = shape[(index + 2) % 4]!;
         return (bx - ax) * (cy - by) - (by - ay) * (cx - bx);
     });
     if (!(crosses.every(cross => cross < 0) || crosses.every(cross => cross > 0))) {
         throw new Error('Image overlay corners must define a nonempty convex quadrilateral in edge order.');
     }
     return points;
+}
+
+/** Represent corners near the first corner, before clipping back to the canonical world. */
+function unwrapCorners(coordinates: ImageOverlayCoordinates): readonly Coordinate[] {
+    const [[anchor]] = coordinates;
+    return coordinates.map(([longitude, latitude]) => [
+        longitude > anchor + 180 ? longitude - 360 : longitude < anchor - 180 ? longitude + 360 : longitude,
+        latitude,
+    ]);
 }
 
 /** Triangle grid covering the image. */
@@ -81,6 +93,7 @@ interface ImageOverlayGrid {
 
 // Grid cells per side of the image.
 const IMAGE_OVERLAY_DIVISIONS = 32;
+const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 
 /**
  * Interpolates image coordinates in WGS 84 and then projects the sampled grid.
@@ -93,13 +106,16 @@ const IMAGE_OVERLAY_DIVISIONS = 32;
  */
 export function buildImageOverlayGrid(coordinates: ImageOverlayCoordinates, crs: string): ImageOverlayGrid {
     const corners = projectImageOverlay(coordinates, crs);
+    const unwrapped = unwrapCorners(coordinates);
+    if (unwrapped.some(([longitude], index) => longitude !== coordinates[index][0])) {
+        return buildWrappedImageOverlayGrid(unwrapped, crs);
+    }
     const [topLeft, topRight, bottomRight, bottomLeft] = coordinates;
     const divisions = IMAGE_OVERLAY_DIVISIONS;
     const stride = divisions + 1;
     const positions = new Float64Array(stride * stride * 2);
     const texCoords = new Float32Array(positions.length);
     const indices = new Uint32Array(divisions * divisions * 6);
-    const mix = (a: number, b: number, t: number) => (1 - t) * a + t * b;
     for (let row = 0; row <= divisions; row++) {
         const v = row / divisions;
         const leftLongitude = mix(topLeft[0], bottomLeft[0], v);
@@ -130,6 +146,58 @@ export function buildImageOverlayGrid(coordinates: ImageOverlayCoordinates, crs:
         }
     }
     return { positions, texCoords, indices };
+}
+
+/** Clips an antimeridian overlay into each world copy before projecting it. */
+function buildWrappedImageOverlayGrid(corners: readonly Coordinate[], crs: string): ImageOverlayGrid {
+    const [topLeft, topRight, bottomRight, bottomLeft] = corners;
+    const seam = corners.some(([longitude]) => longitude > 180) ? 180 : -180;
+    const positions: number[] = [];
+    const texCoords: number[] = [];
+    const indices: number[] = [];
+    const divisions = IMAGE_OVERLAY_DIVISIONS;
+    const vertex = (column: number, row: number): ImageVertex => {
+        const u = column / divisions, v = row / divisions;
+        return [
+            mix(mix(topLeft[0], bottomLeft[0], v), mix(topRight[0], bottomRight[0], v), u),
+            mix(mix(topLeft[1], bottomLeft[1], v), mix(topRight[1], bottomRight[1], v), u), u, v,
+        ];
+    };
+    const append = (triangle: readonly ImageVertex[], side: number): void => {
+        const clipped: ImageVertex[] = [];
+        for (let index = 0; index < triangle.length; index++) {
+            const a = triangle[index], b = triangle[(index + 1) % triangle.length];
+            const inside = (a[0] - seam) * side >= 0;
+            if (inside) clipped.push(a);
+            if (inside !== ((b[0] - seam) * side >= 0)) {
+                const t = (seam - a[0]) / (b[0] - a[0]);
+                clipped.push([seam, mix(a[1], b[1], t), mix(a[2], b[2], t), mix(a[3], b[3], t)]);
+            }
+        }
+        if (clipped.length < 3) return;
+        const offset = positions.length / 2;
+        const shift = side === Math.sign(seam) ? -2 * seam : 0;
+        for (const [longitude, latitude, u, v] of clipped) {
+            const point = lonLatToCrs(crs, longitude + shift, latitude);
+            if (!point.every(Number.isFinite)) throw new Error('The image overlay crosses the map projection boundary.');
+            positions.push(...point);
+            texCoords.push(u, v);
+        }
+        for (let index = 1; index < clipped.length - 1; index++) {
+            indices.push(offset, offset + index, offset + index + 1);
+        }
+    };
+    for (let row = 0; row < divisions; row++) {
+        for (let column = 0; column < divisions; column++) {
+            const a = vertex(column, row), b = vertex(column + 1, row);
+            const c = vertex(column, row + 1), d = vertex(column + 1, row + 1);
+            for (const side of [-1, 1]) {
+                append([a, b, c], side);
+                append([b, d, c], side);
+            }
+        }
+    }
+    return { positions: Float64Array.from(positions), texCoords: Float32Array.from(texCoords), indices: Uint32Array.from(indices) };
 }
 
 /** Builds a one-draw tile frame with positions relative to `origin`, as float32. */

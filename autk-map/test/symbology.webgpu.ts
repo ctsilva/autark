@@ -259,6 +259,12 @@ export async function runWebGpuCases() {
             assert((await map.queryFeatures(middle, middle, { layer: id, tolerance: 10 })).length === 0,
                 `${id} should have no hits after feature opacity is set to zero.`);
         }
+        for (const id of ['point', 'line', 'polygon']) {
+            map.updateRenderInfo(id, { opacity: 0, featureStyle: undefined });
+            assert((await map.queryFeatures(middle, middle, { layer: id, tolerance: 10 }))[0] === 0,
+                `${id} should remain pickable at zero layer opacity.`);
+            map.updateRenderInfo(id, { opacity: 1 });
+        }
         map.updateRenderInfo('point', { pointStrokeWidth: 0, featureStyle: undefined });
         const zoom = map.getView()!.zoom;
         map.updateRenderInfo('point', { minZoom: zoom + 1 });

@@ -12,11 +12,12 @@
  * Grouping depends on the view, so it runs again in an animation frame after
  * the view settles, or after a short quiet period following a view change. The
  * map layer is only replaced when the groups change. Points that cannot be
- * projected to the screen are left out until the next grouping. If the map
+ * projected to the screen keep their own group until the next grouping. If the map
  * layer under the id is removed or replaced by another, the instance destroys
  * itself at the next regroup.
  */
 
+import { lonLatToCrs } from '@urban-toolkit/autk-core';
 import type { Feature, FeatureCollection, Point } from 'geojson';
 
 import type { Layer } from './layer';
@@ -48,6 +49,8 @@ const viewQuietMs = 120;
 /** Groups a geographic point collection in screen space and draws it as an ordinary point layer. */
 export class PointClusterLayer {
     private points: Feature<Point>[];
+    /** Source points in the workspace CRS, projected once so each regroup only applies the camera. */
+    private projected: XY[];
     /** Source point indices of each displayed feature, in feature order. */
     private members: number[][] = [];
     /** The map layer this instance loaded. A different layer under the id means it was removed or replaced. */
@@ -64,6 +67,7 @@ export class PointClusterLayer {
     private viewTimer: ReturnType<typeof setTimeout> | undefined;
     private readonly removeDestroyListener: () => void;
     private destroyed = false;
+    private replaced = false;
 
     /**
      * Initialize the map before creating this layer. Grouping starts once the view is available.
@@ -86,7 +90,11 @@ export class PointClusterLayer {
         { radius = 40, label, pointSize = 12, clusterSize = 27 }: PointClusterOptions = {},
     ) {
         if (!map.isInitialized) throw new Error('Initialize the map before clustering points.');
+        if (![pointSize, clusterSize].every(size => Number.isFinite(Math.fround(size)) && size > 0)) {
+            throw new Error('Point and cluster sizes must be positive, finite numbers.');
+        }
         this.points = copyPoints(collection);
+        this.projected = this.projectPoints(this.points);
         this.radius = validateRadius(radius);
         this.pointSize = pointSize;
         this.clusterSize = clusterSize;
@@ -114,16 +122,21 @@ export class PointClusterLayer {
      * layer update fails. The previous points and selection are kept.
      */
     setData(collection: FeatureCollection<Point>): void {
+        this.checkReplacement();
         if (this.destroyed) return;
         const points = copyPoints(collection);
+        const projected = this.projectPoints(points);
         const previous = this.points;
+        const previousProjected = this.projected;
         const previousSelection = this.selected;
         this.points = points;
+        this.projected = projected;
         this.selected = new Set();
         try {
             this.update(true);
         } catch (error) {
             this.points = previous;
+            this.projected = previousProjected;
             this.selected = previousSelection;
             throw error;
         }
@@ -136,6 +149,7 @@ export class PointClusterLayer {
      * @throws When the radius is negative or not finite.
      */
     setRadius(radius: number): void {
+        this.checkReplacement();
         if (this.destroyed) return;
         this.radius = validateRadius(radius);
         this.update();
@@ -215,6 +229,7 @@ export class PointClusterLayer {
     /** Regroups the points and replaces the layer's features when the groups changed or `force` is set. */
     private update(force = false): void {
         if (this.map.layerManager.searchByLayerId(this.id) !== this.layer) {
+            this.replaced = true;
             this.destroy();
             return;
         }
@@ -226,6 +241,24 @@ export class PointClusterLayer {
         this.layer = this.map.layerManager.searchByLayerId(this.id)!;
         this.members = members;
         if (this.selected.size) this.applySelection();
+    }
+
+    /**
+     * Destroys this instance if its map layer was removed or replaced.
+     * @throws Once the layer has been replaced, so public updates fail instead of doing nothing.
+     */
+    private checkReplacement(): void {
+        if (!this.destroyed && this.map.layerManager.searchByLayerId(this.id) !== this.layer) {
+            this.replaced = true;
+            this.destroy();
+        }
+        if (this.replaced) throw new Error(`Point cluster layer "${this.id}" was replaced or removed.`);
+    }
+
+    /** Converts source points from longitude and latitude to the map's workspace CRS. */
+    private projectPoints(points: readonly Feature<Point>[]): XY[] {
+        return points.map(({ geometry }) =>
+            lonLatToCrs(this.map.workspaceCrs, geometry.coordinates[0], geometry.coordinates[1]));
     }
 
     /** Selects every displayed feature that contains a selected source point. */
@@ -246,10 +279,13 @@ export class PointClusterLayer {
         const cells = new Map<string, Group[]>();
         const groups: Group[] = [];
         const radiusSquared = this.radius ** 2;
-        for (const [index, feature] of this.points.entries()) {
-            const [longitude, latitude] = feature.geometry.coordinates;
-            const point = this.map.lonLatToScreen(longitude, latitude);
-            if (!point) continue;
+        const project = this.map.workspaceToScreen();
+        for (const [index, coordinate] of this.projected.entries()) {
+            const point = project?.(...coordinate);
+            if (!point) {
+                groups.push({ anchor: [0, 0], indices: [index] });
+                continue;
+            }
             const column = Math.floor(point[0] / this.radius);
             const row = Math.floor(point[1] / this.radius);
             let nearest: Group | undefined;

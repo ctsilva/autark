@@ -12,25 +12,27 @@
 import type { VectorLayer } from './layer-vector';
 
 type Normal = readonly [number, number, number];
-/** Results keyed by the mesh's index array, so a new array triggers a rebuild. */
-const cached = new WeakMap<Uint32Array, Uint32Array<ArrayBuffer>>();
+const cached = new WeakMap<VectorLayer, {
+    revision: number; positions: Float32Array; indices: Uint32Array; lines: Uint32Array<ArrayBuffer>;
+}>();
 
 /**
  * Keeps exterior edges and creases, discarding shared coplanar triangulation edges.
  * Edges are matched by vertex position, not index, and only within a component.
  * Degenerate triangles are ignored.
  * @param mesh Layer whose `position` (xyz per vertex), `indices` and cumulative component triangle counts are read.
- * @returns Vertex index pairs for a line list. The same array is returned for the same `indices`.
+ * @returns Vertex index pairs for a line list. The result is reused until the layer marks its geometry dirty.
  */
 export function buildingWireframeIndices(mesh: VectorLayer): Uint32Array<ArrayBuffer> {
-    const previous = cached.get(mesh.indices);
-    if (previous) return previous;
     const { position, indices } = mesh;
+    const previous = cached.get(mesh);
+    if (previous && previous.revision === mesh.geometryRevision && previous.positions === position &&
+        previous.indices === indices) return previous.lines;
     const result: number[] = [];
     const vertexKey = (vertex: number) => `${position[vertex * 3]},${position[vertex * 3 + 1]},${position[vertex * 3 + 2]}`;
     let start = 0;
     for (const component of mesh.components) {
-        const edges = new Map<string, { a: number; b: number; normal: Normal; shared: boolean; crease: boolean }>();
+        const edges = new Map<string, { a: number; b: number; normals: Normal[]; shared: boolean; crease: boolean }>();
         for (let index = start; index < component.nTriangles * 3; index += 3) {
             const a = indices[index], b = indices[index + 1], c = indices[index + 2];
             const x = position[b * 3] - position[a * 3], y = position[b * 3 + 1] - position[a * 3 + 1], z = position[b * 3 + 2] - position[a * 3 + 2];
@@ -44,12 +46,13 @@ export function buildingWireframeIndices(mesh: VectorLayer): Uint32Array<ArrayBu
                 const key = low < high ? `${low}:${high}` : `${high}:${low}`;
                 const edge = edges.get(key);
                 if (!edge) {
-                    edges.set(key, { a: first, b: second, normal, shared: false, crease: false });
+                    edges.set(key, { a: first, b: second, normals: [normal], shared: false, crease: false });
                 } else {
                     edge.shared = true;
-                    const dot = normal[0] * edge.normal[0] + normal[1] * edge.normal[1] + normal[2] * edge.normal[2];
-                    // Compared with the edge's first triangle. Opposite normals on the same plane count as coplanar.
-                    edge.crease ||= Math.abs(dot) < 1 - 1e-6;
+                    if (edge.crease) continue;
+                    edge.crease = edge.normals.some(other =>
+                        normal[0] * other[0] + normal[1] * other[1] + normal[2] * other[2] < 1 - 1e-6);
+                    if (!edge.crease) edge.normals.push(normal);
                 }
             }
         }
@@ -57,6 +60,6 @@ export function buildingWireframeIndices(mesh: VectorLayer): Uint32Array<ArrayBu
         start = component.nTriangles * 3;
     }
     const lines = Uint32Array.from(result);
-    cached.set(indices, lines);
+    cached.set(mesh, { revision: mesh.geometryRevision, positions: position, indices, lines });
     return lines;
 }

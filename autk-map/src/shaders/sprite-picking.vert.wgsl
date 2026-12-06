@@ -29,7 +29,7 @@ fn main(
     vsOut.color = objectId;
     vsOut.local = inLocal;
     vsOut.edges = point.edges;
-    vsOut.opacity = vec3f(inSizeOpacity.y * pointStyle.shape.z,
+    vsOut.opacity = vec3f(inSizeOpacity.y,
         pointStyle.shape.y * select(1.0, inFillColor.a, inFillColor.a >= 0.0), point.stroke.a);
     return vsOut;
 }

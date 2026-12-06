@@ -11,14 +11,20 @@
  * draft or reverts a drag.
  *
  * Vertices are stored in longitude/latitude and projected to the screen again
- * on every map view change, so the overlay follows the camera. Positions snap
- * to the nearest snap target within a pixel distance. Wheel events on the
- * overlay are forwarded to the canvas so the map can still zoom while drawing.
+ * on every map view change, so the overlay follows the camera; redraws are
+ * coalesced to one per animation frame. Positions snap to the nearest snap
+ * target within `snapDistance` pixels, the same distance used to grab a vertex
+ * and to close a polygon. Wheel events on the overlay are forwarded to the
+ * canvas so the map can still zoom while drawing, and holding Space lets
+ * pointer events through to the map so it can be panned mid-drawing. Committed
+ * polygons have a counterclockwise outer ring and clockwise holes, as RFC 7946
+ * recommends.
  */
 
-import { EventEmitter, type LonLat } from '@urban-toolkit/autk-core';
+import { EventEmitter, lonLatToCrs, type LonLat } from '@urban-toolkit/autk-core';
 import type { LineString, Point, Polygon, Position } from 'geojson';
 
+import { DOUBLE_CLICK_DISTANCE, forwardDrawingWheel, isEditableTarget, projectDrawingPath } from './drawing-input';
 import type { AutkMap } from './map';
 import { MapRuntimeEvent } from './types-events';
 
@@ -29,7 +35,7 @@ export type GeometryEditorTool = 'none' | EditableGeometry['type'];
 
 /** Options for {@link GeometryEditor}. */
 export interface GeometryEditorOptions {
-    /** Maximum distance in displayed pixels for snapping to a target vertex. Defaults to 8. */
+    /** Hit distance in displayed pixels for snapping, grabbing a vertex, and closing the ring. Defaults to 8. */
     snapDistance?: number;
 }
 
@@ -63,10 +69,16 @@ export class GeometryEditor {
     private editing: EditableGeometry['type'] | null = null;
     /** Vertices in longitude/latitude, one array per line or ring. Rings are stored without the closing vertex. */
     private paths: Position[][] = [];
-    private snapTargets: LonLat[] = [];
+    private snapTargets: { coordinate: LonLat; projected: LonLat }[] = [];
     /** Ground position under the pointer while drawing, drawn as a preview of the next vertex. */
     private cursor: LonLat | null = null;
     private gesture: Gesture | null = null;
+    /** Time and position of the last vertex click, used to ignore the second click of a double-click. */
+    private lastClick?: { time: number; point: LonLat };
+    /** Whether Space is held, letting pointer events through to the map so it can be panned. */
+    private panning = false;
+    /** Pending animation frame for a coalesced redraw, or 0. */
+    private frame = 0;
     private destroyed = false;
 
     /**
@@ -99,9 +111,14 @@ export class GeometryEditor {
             this.render();
         });
         this.overlay.addEventListener('keydown', this.onKey);
-        this.overlay.addEventListener('dblclick', () => this.finish());
+        this.overlay.addEventListener('dblclick', event => {
+            event.preventDefault();
+            this.finish();
+        });
         this.overlay.addEventListener('wheel', this.onWheel, { passive: false });
-        this.map.events.on(MapRuntimeEvent.VIEW_CHANGE, this.render);
+        window.addEventListener('keyup', this.onKeyUp);
+        window.addEventListener('blur', this.stopPanning);
+        this.map.events.on(MapRuntimeEvent.VIEW_CHANGE, this.scheduleRender);
         this.removeDestroyListener = map.onDestroy(() => this.destroy());
     }
 
@@ -148,7 +165,14 @@ export class GeometryEditor {
      * @param targets Snap positions in longitude/latitude.
      */
     setSnapTargets(targets: readonly LonLat[]): void {
-        this.snapTargets = targets.map(([longitude, latitude]) => [longitude, latitude]);
+        this.snapTargets = targets.flatMap(([longitude, latitude]) => {
+            try {
+                const projected = lonLatToCrs(this.map.workspaceCrs, longitude, latitude);
+                return [{ coordinate: [longitude, latitude], projected }];
+            } catch {
+                return [];
+            }
+        });
     }
 
     /**
@@ -180,6 +204,8 @@ export class GeometryEditor {
      */
     cancel(): void {
         this.revertDrag();
+        this.lastClick = undefined;
+        this.stopPanning();
         if (!this.editing) this.paths = [[]];
         this.cursor = null;
         this.render();
@@ -189,7 +215,10 @@ export class GeometryEditor {
     destroy(): void {
         if (this.destroyed) return;
         this.destroyed = true;
-        this.map.events.off(MapRuntimeEvent.VIEW_CHANGE, this.render);
+        this.map.events.off(MapRuntimeEvent.VIEW_CHANGE, this.scheduleRender);
+        window.removeEventListener('keyup', this.onKeyUp);
+        window.removeEventListener('blur', this.stopPanning);
+        cancelAnimationFrame(this.frame);
         this.removeDestroyListener?.();
         this.overlay.remove();
     }
@@ -211,12 +240,12 @@ export class GeometryEditor {
     }
 
     /** Returns the entry whose screen position is nearest to `at` and within `limit` pixels. Ties keep the earlier entry. */
-    private closest<T>(at: LonLat, entries: Iterable<T>, position: (entry: T) => Position, limit = this.snapDistance): T | undefined {
+    private closest<T>(at: LonLat, entries: Iterable<T>, pixelFor: (entry: T) => LonLat | null | undefined,
+        limit = this.snapDistance): T | undefined {
         let nearest: T | undefined;
         let distance = limit;
         for (const entry of entries) {
-            const [longitude, latitude] = position(entry);
-            const pixel = this.map.lonLatToScreen(longitude, latitude);
+            const pixel = pixelFor(entry);
             if (!pixel) continue;
             const candidate = Math.hypot(pixel[0] - at[0], pixel[1] - at[1]);
             if (candidate > distance || (candidate === distance && nearest !== undefined)) continue;
@@ -230,7 +259,8 @@ export class GeometryEditor {
     private ground(at: LonLat): LonLat | null {
         const ground = this.map.screenToLonLat(...at);
         if (!ground) return null;
-        return this.closest(at, this.snapTargets, vertex => vertex) ?? ground;
+        const project = this.map.workspaceToScreen();
+        return this.closest(at, this.snapTargets, target => project?.(...target.projected))?.coordinate ?? ground;
     }
 
     private onDown = (event: PointerEvent): void => {
@@ -240,8 +270,10 @@ export class GeometryEditor {
         if (this.editing) {
             const vertices = this.paths.flatMap((path, ring) =>
                 path.map((_, index) => ({ path: ring, index })));
-            // Vertex hits use a fixed 8 px radius, not `snapDistance`.
-            const vertex = this.closest(start, vertices, ref => this.vertex(ref), 8);
+            const vertex = this.closest(start, vertices, ref => {
+                const [longitude, latitude] = this.vertex(ref);
+                return this.map.lonLatToScreen(longitude, latitude);
+            });
             if (!vertex) return;
             this.gesture = { id: event.pointerId, start, vertex, original: this.vertex(vertex) };
         } else {
@@ -256,7 +288,7 @@ export class GeometryEditor {
         const position = this.ground(this.screen(event));
         if (this.gesture?.vertex && position) this.moveVertex(this.gesture, position);
         if (this.tool !== 'none') this.cursor = position;
-        this.render();
+        this.scheduleRender();
     };
 
     private onUp = (event: PointerEvent): void => {
@@ -279,10 +311,14 @@ export class GeometryEditor {
             }
         // While drawing, a press that moves more than 6 px is not a click and adds no vertex.
         } else if (position && distance <= 6 && this.tool !== 'none') {
+            const previous = this.lastClick;
+            if (previous && event.timeStamp - previous.time < 500 &&
+                Math.hypot(at[0] - previous.point[0], at[1] - previous.point[1]) <= DOUBLE_CLICK_DISTANCE) return;
+            this.lastClick = { time: event.timeStamp, point: at };
             const path = this.paths[0];
             // A click on the first vertex closes the polygon.
             if (this.tool === 'Polygon' && path.length >= 3 &&
-                this.closest(at, [path[0]], vertex => vertex, 8)) {
+                this.closest(at, [path[0]], ([longitude, latitude]) => this.map.lonLatToScreen(longitude, latitude))) {
                 this.finish();
                 return;
             }
@@ -321,6 +357,14 @@ export class GeometryEditor {
     };
 
     private onKey = (event: KeyboardEvent): void => {
+        if (event.defaultPrevented || isEditableTarget(event.target)) return;
+        if (event.code === 'Space' && this.tool !== 'none' && !this.gesture) {
+            event.preventDefault();
+            this.panning = true;
+            this.overlay.style.pointerEvents = 'none';
+            this.cursor = null;
+            this.render();
+        }
         if (event.key === 'Enter' && this.finish()) event.preventDefault();
         if (event.key === 'Escape') {
             event.preventDefault();
@@ -328,14 +372,22 @@ export class GeometryEditor {
         }
     };
 
+    /** Ends Space panning. Listens on the window, since the overlay can lose focus while the map is dragged. */
+    private onKeyUp = (event: KeyboardEvent): void => {
+        if (event.code === 'Space') this.stopPanning();
+    };
+
+    /** Returns the pointer to the drawing tool and refocuses the overlay. Also runs when the window loses focus. */
+    private stopPanning = (): void => {
+        if (!this.panning) return;
+        this.panning = false;
+        this.overlay.style.pointerEvents = this.tool === 'none' ? 'none' : 'all';
+        if (this.tool !== 'none' && document.hasFocus()) this.overlay.focus({ preventScroll: true });
+    };
+
     /** Forwards wheel events to the canvas below, so the map still zooms. */
     private onWheel = (event: WheelEvent): void => {
-        event.preventDefault();
-        this.map.canvas.dispatchEvent(new WheelEvent('wheel', {
-            deltaX: event.deltaX, deltaY: event.deltaY, deltaMode: event.deltaMode,
-            clientX: event.clientX, clientY: event.clientY, cancelable: true,
-            ctrlKey: event.ctrlKey, shiftKey: event.shiftKey,
-        }));
+        forwardDrawingWheel(event, this.map.canvas);
     };
 
     /** Builds a GeoJSON copy of the paths. Polygon rings get their closing vertex back. */
@@ -343,8 +395,25 @@ export class GeometryEditor {
         const paths = this.paths.map(path => path.map(position => [...position]));
         if (type === 'Point') return { type, coordinates: paths[0][0] };
         if (type === 'LineString') return { type, coordinates: paths[0] };
-        return { type, coordinates: paths.map(path => [...path, [...path[0]]]) };
+        return { type, coordinates: paths.map((path, index) => {
+            const area = path.reduce((sum, [x, y], vertex) => {
+                const [nextX, nextY] = path[(vertex + 1) % path.length];
+                const dx = ((nextX - x + 540) % 360) - 180;
+                return sum - dx * (nextY + y);
+            }, 0);
+            if (area !== 0 && (area > 0) !== (index === 0)) path.reverse();
+            return [...path, [...path[0]]];
+        }) };
     }
+
+    /** Redraws in the next animation frame, at most once per frame. */
+    private scheduleRender = (): void => {
+        if (this.frame) return;
+        this.frame = requestAnimationFrame(() => {
+            this.frame = 0;
+            this.render();
+        });
+    };
 
     /** Positions the overlay on the canvas and redraws the shape and vertex handles for the current view. */
     private render = (): void => {
@@ -358,26 +427,35 @@ export class GeometryEditor {
         this.overlay.style.height = `${canvas.offsetHeight}px`;
         this.overlay.setAttribute('viewBox', `0 0 ${rect.width} ${rect.height}`);
         const isPolygon = (this.editing ?? this.tool) === 'Polygon';
-        const paths = this.paths.map(path => path.map(([x, y]) => this.map.lonLatToScreen(x, y)));
-        const vertices = paths.flat().filter(point => point !== null);
+        const screen = ([x, y]: LonLat) => this.map.lonLatToScreen(x, y);
+        const vertices = this.paths.flatMap(path => path.map(([x, y]) => screen([x, y])))
+            .filter(point => point !== null);
         // The pointer position previews the next segment.
-        if (this.cursor && this.tool !== 'Point') paths[0]?.push(this.map.lonLatToScreen(...this.cursor));
+        const paths = this.paths.map(path => path.map(([x, y]): LonLat => [x, y]));
+        if (this.cursor && this.tool !== 'Point') paths[0]?.push(this.cursor);
         this.shape.setAttribute('fill', isPolygon ? '#1671c938' : 'none');
-        this.shape.setAttribute('d', paths.map(path => {
+        this.shape.setAttribute('d', paths.map(vertices => {
+            const closed = isPolygon && vertices.length >= 3;
+            const path = projectDrawingPath(vertices, closed, this.map.hasTerrain ? 12 : 1, screen);
             // A vertex that cannot be projected breaks the path; the next one starts a new subpath.
             const visible = path.map((point, index) => point
                 ? `${index && path[index - 1] ? 'L' : 'M'}${point[0]} ${point[1]}` : '').join(' ');
-            return isPolygon && path.length >= 3 && path.every(Boolean) ? `${visible} Z` : visible;
+            return closed && path.every(Boolean) ? `${visible} Z` : visible;
         }).join(' '));
-        this.handles.replaceChildren(...vertices.map(([x, y]) => {
-            const handle = document.createElementNS(svgNamespace, 'circle');
+        for (const [index, [x, y]] of vertices.entries()) {
+            let handle = this.handles.children[index];
+            if (!handle) {
+                const circle = document.createElementNS(svgNamespace, 'circle');
+                circle.setAttribute('r', '4');
+                circle.setAttribute('fill', 'white');
+                circle.setAttribute('stroke', '#1671c9');
+                this.handles.append(circle);
+                handle = circle;
+            }
             handle.setAttribute('cx', String(x));
             handle.setAttribute('cy', String(y));
-            handle.setAttribute('r', '4');
-            handle.setAttribute('fill', 'white');
-            handle.setAttribute('stroke', '#1671c9');
-            handle.style.pointerEvents = 'all';
-            return handle;
-        }));
+            handle.setAttribute('pointer-events', this.panning ? 'none' : 'all');
+        }
+        while (this.handles.children.length > vertices.length) this.handles.lastElementChild?.remove();
     };
 }

@@ -35,6 +35,9 @@ export abstract class Layer {
     /** Indicates that geometry/data buffers must be refreshed on the GPU. */
     protected _dataIsDirty = false;
     private _pickingRevision = 0;
+    private _geometryRevision = 0;
+    /** @internal Version of the geometry uploaded by the layer. */
+    get geometryRevision(): number { return this._geometryRevision; }
 
     /** Changes when geometry or per-feature visibility changes picking pixels. */
     get pickingRevision(): number { return this._pickingRevision; }
@@ -163,6 +166,7 @@ export abstract class Layer {
      */
     makeLayerDataDirty(): void {
         this._dataIsDirty = true;
+        this._geometryRevision++;
         this.invalidatePicking();
         this.notifyChange();
     }

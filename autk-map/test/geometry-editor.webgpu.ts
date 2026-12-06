@@ -41,7 +41,9 @@ export async function runWebGpuCases() {
         editor.setSnapTargets([a, b, c, target]);
         editor.setTool('Point');
         click(a, 3);
+        click(a, 4);
         assert(JSON.stringify(drawn[0]) === JSON.stringify({ type: 'Point', coordinates: a }), 'Point must snap in screen pixels on a scaled canvas');
+        assert(drawn.length === 1, 'A point double-click must add one feature.');
         editor.setTool('LineString');
         click(a);
         key('Enter');

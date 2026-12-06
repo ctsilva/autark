@@ -95,7 +95,9 @@ import { MouseEvents } from './events-mouse';
 import { ResizeEvents } from './events-resize';
 
 import { Renderer } from './renderer';
-import type { LoadHeatmapParams } from './layer-heatmap';
+import { HeatmapLayer, type LoadHeatmapParams } from './layer-heatmap';
+import { featureProperty } from './feature-style';
+import { screenProjector } from './screen-projection';
 
 import { Layer } from './layer';
 import { LayerManager } from './layer-manager';
@@ -664,7 +666,7 @@ export class AutkMap {
 
     /**
      * The longitude and latitude under a position on the canvas, where the view ray meets the ground plane
-     * (elevation 0; terrain is not followed). For tools that work on the map, such as drawing a region.
+     * (elevation 0) or the loaded terrain surface. For tools that work on the map, such as drawing a region.
      *
      * @param px - Pixels from the canvas's left edge as displayed (`clientX - rect.left`).
      * @param py - Pixels from the canvas's top edge as displayed (`clientY - rect.top`).
@@ -719,27 +721,23 @@ export class AutkMap {
      *   `null` when the map has no origin, the canvas is empty, the coordinates are out of CRS domain, or the point is behind the camera.
      */
     lonLatToScreen(longitude: number, latitude: number): [number, number] | null {
-        if (!this._layerManager.hasOrigin) return null;
-        const rect = this._canvas.getBoundingClientRect();
-        if (!rect.width || !rect.height) return null;
-        let wx: number, wy: number;
+        const project = this.workspaceToScreen();
+        if (!project) return null;
         try {
-            [wx, wy] = lonLatToCrs(this._workspaceCrs, longitude, latitude);
+            return project(...lonLatToCrs(this._workspaceCrs, longitude, latitude));
         } catch {
             return null;
         }
-        const [ox, oy] = this._layerManager.origin;
-        const x = wx - ox, y = wy - oy;
-        const z = this._terrainRenderPath ? this._terrainRenderPath.sampleHeight(x, y) : 0;
-        const m = this._camera.getViewProjectionMatrix();   // column-major
-        const cx = m[0] * x + m[4] * y + m[8] * z + m[12];
-        const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
-        const cz = m[2] * x + m[6] * y + m[10] * z + m[14];
-        const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
-        if (!(cw > 1e-9)) return null;
-        if (this._camera.getProjection() === 'orthographic' && (cz < 0 || cz > 1)) return null;
-        const screen: [number, number] = [(cx / cw + 1) / 2 * rect.width, (1 - cy / cw) / 2 * rect.height];
-        return screen.every(Number.isFinite) ? screen : null;
+    }
+
+    /** @internal Captures a screen projection for a batch of coordinates in the workspace CRS. */
+    workspaceToScreen(): ((x: number, y: number) => LonLat | null) | null {
+        if (!this._layerManager.hasOrigin) return null;
+        const { width, height } = this._canvas.getBoundingClientRect();
+        if (!width || !height) return null;
+        const terrain = this._terrainRenderPath;
+        return screenProjector(this._camera.getViewProjectionMatrix(), this._layerManager.origin, width, height,
+            terrain ? (x, y) => terrain.sampleHeight(x, y) : undefined, this._camera.getProjection() === 'orthographic');
     }
 
     /** Whether 3D terrain mode is currently active on this map. */
@@ -1324,6 +1322,8 @@ export class AutkMap {
         const { sourceCrs, loadConfig, property, featureStyle } = {
             ...previousOptions, property: previousThematic?.property ?? previousOptions.property, ...options,
         };
+        // A layer loaded from an empty collection sets no origin, so the replacement may set it.
+        // A failed replacement must clear that origin along with the rolled-back data.
         const hadOrigin = this._layerManager.hasOrigin;
         const labelOverlay = this._labels?.hasLayer(id) ? this._labels : undefined;
         const useThematic = Boolean(property && collection.features.length > 0);
@@ -1601,6 +1601,7 @@ export class AutkMap {
      *
      * @param id Unique layer identifier.
      * @param options Points in WGS 84 and heatmap styling.
+     * The layer starts drawing once a view or another layer establishes the map origin.
      * @throws If the map is not initialized, the opacity is outside `[0, 1]`, the id already exists,
      * the options or points are invalid, or GPU pipeline setup fails.
      */
@@ -1713,10 +1714,13 @@ export class AutkMap {
      * @throws If the layer does not exist, does not support thematic updates, the collection is empty, feature ids are duplicated, or thematic values cannot be matched to layer components.
      */
     updateThematic(id: string, { collection, property }: UpdateThematicParams): void {
-        const layer = this._layerManager.searchByLayerId(id) as VectorLayer | SpriteLayer | null;
+        const layer = this._layerManager.searchByLayerId(id) as VectorLayer | SpriteLayer | HeatmapLayer | null;
 
         if (!layer) {
             throw new Error(`Layer "${id}" not found.`);
+        }
+        if (layer instanceof HeatmapLayer) {
+            throw new Error(`Layer "${id}": heatmaps use density weights. Set the weight property when loading the heatmap.`);
         }
         if (layer.layerInfo.typeLayer === 'raster' || layer.layerInfo.typeLayer === 'tiles') {
             throw new Error(`Layer "${id}": thematic updates are not supported for ${layer.layerInfo.typeLayer} layers.`);
@@ -1731,7 +1735,10 @@ export class AutkMap {
         if (components.length === 0) { return; }
 
         const colorMap = layer.layerRenderInfo.colormap.config;
-        const propertyResolver = (item: unknown) => valueAtPath(item, property);
+        const root = property.split('.', 1)[0];
+        const propertyResolver = (item: (typeof features)[number]) =>
+            Object.prototype.hasOwnProperty.call(item, root)
+                ? valueAtPath(item, property) : featureProperty(item, property);
         const sample = colorMap.explicitStops ? undefined : features
             .map(f => propertyResolver(f))
             .find(v => v !== undefined && v !== null);
@@ -1777,10 +1784,7 @@ export class AutkMap {
         if (dataType === 'number') {
             const rawValues = features.map((feature) => {
                 const resolved = propertyResolver(feature);
-                if (colorMap.explicitStops && !isNumericLike(resolved)) return undefined;
-                if (colorMap.type && (resolved === undefined || resolved === null)) return undefined;
-                const numeric = Number(resolved);
-                return Number.isFinite(numeric) ? numeric : undefined;
+                return isNumericLike(resolved) ? Number(resolved) : undefined;
             });
             const validValues = rawValues.filter((value): value is number => value !== undefined);
 
@@ -2012,6 +2016,9 @@ export class AutkMap {
         const layer = this._layerManager.searchByLayerId(id);
         if (!layer) {
             throw new Error(`Layer "${id}" not found.`);
+        }
+        if (layer instanceof HeatmapLayer) {
+            throw new Error(`Layer "${id}": heatmaps use a density gradient. Set it when loading the heatmap.`);
         }
         const rgb = layer.layerInfo.typeLayer === 'raster' && (layer as RasterLayer).rasterMode === 'rgb';
         if (rgb && colorMap.type !== 'categorical') { return; }
@@ -2551,12 +2558,14 @@ export class AutkMap {
      * IDs are compared as strings. The call replaces all previous overrides and applies
      * to loaded and future tiles.
      *
-     * @param id ID of a vector tile layer. Other layers are ignored.
+     * @param id ID of a loaded vector tile layer.
      * @param overrides Feature IDs to hide and colors by feature ID.
+     * @throws If the id does not refer to a vector tile layer.
      */
     setVectorTileFeatureOverrides(id: string, overrides: VectorTileFeatureOverrides): void {
         const layer = this._layerManager.searchByLayerId(id);
-        if (layer instanceof VectorTileLayer) layer.setFeatureOverrides(overrides);
+        if (!(layer instanceof VectorTileLayer)) throw new Error(`Layer "${id}" is not a vector tile layer.`);
+        layer.setFeatureOverrides(overrides);
     }
 
     /** Validates query arguments and reports whether the search window touches the canvas. */

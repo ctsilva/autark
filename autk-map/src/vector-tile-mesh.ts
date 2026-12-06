@@ -24,8 +24,10 @@ import {
 import type { LayerBorder, LayerGeometry } from '@urban-toolkit/autk-core';
 import type { FeatureCollection, Geometry } from 'geojson';
 
+import { authoredProperty } from './feature-style';
 import { readMvt, readMvtFeatureIds } from './mvt';
-import { tileMercatorBounds } from './tile-index';
+import { clipSegmentToBounds } from './screen-projection';
+import { tileMercatorBounds, tilesPerAxis } from './tile-index';
 import type { TileIndex } from './tile-index';
 import type { LayerData } from './types-layers';
 import type { VectorTileFeatureHit, VectorTileFeatureId, VectorTileGeometry } from './vector-tile-source';
@@ -69,31 +71,6 @@ function inTile([x, y]: Point, extent: number): boolean {
     return x >= 0 && y >= 0 && x <= extent && y <= extent;
 }
 
-/** Clip a segment to the unbuffered tile footprint, retaining its direction. */
-function clipSegment(a: Point, b: Point, extent: number): [Point, Point] | undefined {
-    const dx = b[0] - a[0];
-    const dy = b[1] - a[1];
-    let start = 0;
-    let end = 1;
-
-    for (const [p, q] of [[-dx, a[0]], [dx, extent - a[0]], [-dy, a[1]], [dy, extent - a[1]]]) {
-        if (p === 0) {
-            if (q < 0) return undefined;
-        } else if (p < 0) {
-            start = Math.max(start, q / p);
-        } else {
-            end = Math.min(end, q / p);
-        }
-    }
-
-    if (start >= end || (dx === 0 && dy === 0)) return undefined;
-    const clamp = (value: number) => Math.min(extent, Math.max(0, value));
-    return [
-        start === 0 ? a : [clamp(a[0] + start * dx), clamp(a[1] + start * dy)],
-        end === 1 ? b : [clamp(a[0] + end * dx), clamp(a[1] + end * dy)],
-    ];
-}
-
 /** Whether a segment runs along one edge of the tile, where it is a clipping artifact rather than a real outline. */
 function onSameTileEdge(a: Point, b: Point, extent: number): boolean {
     return (a[0] === b[0] && (a[0] === 0 || a[0] === extent)) ||
@@ -101,18 +78,24 @@ function onSameTileEdge(a: Point, b: Point, extent: number): boolean {
 }
 
 /** Clips paths to the tile, splitting a path wherever it leaves the tile (and, for borders, wherever it runs along an edge). */
-function clipPaths(paths: Point[][], extent: number, border: boolean): Point[][] {
+function clipPaths(paths: Point[][], extent: number, border: boolean, tile?: TileIndex): Point[][] {
     const clipped: Point[][] = [];
+    const side = tile ? tilesPerAxis(tile.z) - 1 : 0;
 
     for (const path of paths) {
         let current: Point[] = [];
         for (let i = 1; i < path.length; i++) {
-            const segment = clipSegment(path[i - 1], path[i], extent);
+            const segment = clipSegmentToBounds(path[i - 1], path[i], [0, 0, extent, extent]);
             if (!segment || (border && onSameTileEdge(...segment, extent))) {
                 current = [];
                 continue;
             }
             const [start, end] = segment;
+            if (tile && ((tile.x < side && start[0] === extent && end[0] === extent) ||
+                (tile.y < side && start[1] === extent && end[1] === extent))) {
+                current = [];
+                continue;
+            }
             const last = current[current.length - 1];
             if (last && last[0] === start[0] && last[1] === start[1]) {
                 current.push(end);
@@ -355,7 +338,7 @@ function decodeSourceLayer(
             if (coordinates.length === 0) continue;
             geometry = { type: 'MultiPoint', coordinates };
         } else if (options.type === 'polylines') {
-            const coordinates = clipPaths(paths.map(path => path.map(({ x, y }) => [x, y])), extent, false)
+            const coordinates = clipPaths(paths.map(path => path.map(({ x, y }) => [x, y])), extent, false, options.tile)
                 .map(path => path.map(project));
             if (coordinates.length === 0) continue;
             geometry = { type: 'MultiLineString', coordinates };
@@ -366,7 +349,7 @@ function decodeSourceLayer(
             geometry = { type: 'MultiPolygon', coordinates };
         }
         // Prefer the configured ID property when it holds a string or finite number.
-        const propertyId = options.featureIdProperty === undefined ? undefined : feature.properties[options.featureIdProperty];
+        const propertyId = options.featureIdProperty === undefined ? undefined : authoredProperty(feature.properties, options.featureIdProperty);
         const id = typeof propertyId === 'string' || (typeof propertyId === 'number' && Number.isFinite(propertyId))
             ? propertyId : nativeId(i, feature.id);
         features.push({
@@ -398,7 +381,7 @@ function decodeSourceLayer(
     const property = options.property?.replace(/^properties\./, '');
     if (property !== undefined) {
         data.thematic = data.components.map(({ featureIndex }) => {
-            const value = features[featureIndex].properties[property];
+            const value = authoredProperty(features[featureIndex].properties, property);
             // Values that become infinite as 32-bit floats are marked invalid.
             return typeof value === 'number' && Number.isFinite(Math.fround(value)) ? { value, valid: 1 } : { value: 0, valid: 0 };
         });

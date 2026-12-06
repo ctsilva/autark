@@ -38,6 +38,7 @@ import type { ResolvedRasterTileSource } from './tile-source';
 import { TileStore } from './tile-store';
 import type { TileStoreStats } from './tile-store';
 import type { LayerColormap, LayerInfo, LayerRenderInfo, LayerThematic } from './types-layers';
+import { DEFAULT_LINE_WIDTH, DEFAULT_POINT_MARKER_SIZE, DEFAULT_POINT_SIZE } from './types-layers';
 import { vectorTileBuffers } from './vector-tile-buffers';
 import type { VectorTileDecoder } from './vector-tile-decoder';
 import type { VectorTileMesh } from './vector-tile-mesh';
@@ -122,7 +123,7 @@ export class VectorTileLayer extends Layer {
         private readonly getOrigin: () => readonly number[] | undefined,
     ) {
         super(layerInfo, renderInfo);
-        if (!ADVANCED_TILE_SOURCES) throw new Error('Vector tiles require the Autark ESM build.');
+        if (!ADVANCED_TILE_SOURCES) throw new Error('Vector tiles require the ESM or CJS build of Autark.');
         if (options.sourceLayer !== undefined && !options.sourceLayer.trim()) throw new Error('The vector tile sourceLayer name must be nonempty.');
         if (layerInfo.typeLayer !== options.type) throw new Error('The vector tile geometry does not match its layer type.');
         if (options.maxCachedTiles !== undefined && (!Number.isInteger(options.maxCachedTiles) || options.maxCachedTiles < 1)) {
@@ -170,7 +171,9 @@ export class VectorTileLayer extends Layer {
             const config = this.options.source;
             const minZoom = Math.max(config.minZoom ?? 0, header.minZoom ?? this.source.grid.minZoom);
             const maxZoom = Math.min(config.maxZoom ?? this.source.grid.maxZoom, header.maxZoom ?? this.source.grid.maxZoom);
-            if (minZoom > maxZoom) throw new Error('Vector tile zoom limits do not overlap the archive.');
+            if (minZoom > maxZoom) {
+                throw new TileLoadError('Vector tile zoom limits do not overlap the archive.', { permanent: true });
+            }
             this.createStore({
                 ...this.source.grid, minZoom, maxZoom, bounds: config.bounds ?? header.bounds,
             }, renderer);
@@ -197,7 +200,7 @@ export class VectorTileLayer extends Layer {
                 const { type, sourceLayer, property, featureIdProperty, crs = 'EPSG:3857' } = this.options;
                 let mesh: VectorTileMesh;
                 try {
-                    if (!ADVANCED_TILE_SOURCES) throw new Error('Vector tile decoding requires the Autark ESM build.');
+                    if (!ADVANCED_TILE_SOURCES) throw new Error('Vector tile decoding requires the ESM or CJS build of Autark.');
                     const module = await import('./vector-tile-decoder');
                     signal.throwIfAborted();
                     this.decoder ??= new module.VectorTileDecoder();
@@ -480,8 +483,8 @@ export class VectorTileLayer extends Layer {
     /**
      * Resolves visible GPU picking hits to stable IDs and original feature metadata.
      *
-     * Each drawn tile is queried through `queryChild`; for polygons, tiles whose
-     * bounds miss the picked ground area are skipped. Hidden features are
+     * Each drawn tile is queried through `queryChild`. Bounds and their symbol
+     * extents skip nonintersecting tiles before GPU readback. Hidden features are
      * dropped, and a feature split across tiles is returned once.
      *
      * @param x Canvas x in CSS pixels.
@@ -500,7 +503,9 @@ export class VectorTileLayer extends Layer {
         queryChild: (layer: Layer) => Promise<number[]>,
     ): Promise<VectorTileFeatureHit[]> {
         if (this.destroyed || this._layerRenderInfo.isSkip) return [];
-        const window = this.options.type === 'polygons' ? this.pickGroundBounds(x, y, tolerance, camera) : undefined;
+        const padding = this.pickPadding();
+        const window = padding && this.pickGroundBounds(x, y, tolerance + padding.pixels, camera);
+        const worldPadding = padding?.world ?? 0;
         const seen = new Set<string>();
         const hits: VectorTileFeatureHit[] = [];
         const requests = this.visibleTiles.flatMap(tile => {
@@ -508,7 +513,8 @@ export class VectorTileLayer extends Layer {
             if (!layer || !mesh) return [];
             const bounds = mesh.bounds;
             if (window && bounds &&
-                (window[0] > bounds[2] || window[1] > bounds[3] || window[2] < bounds[0] || window[3] < bounds[1])) return [];
+                (window[0] > bounds[2] + worldPadding || window[1] > bounds[3] + worldPadding ||
+                 window[2] < bounds[0] - worldPadding || window[3] < bounds[1] - worldPadding)) return [];
 
             this.syncTile(tile);
             // Submit reads before the next animation frame can retire or restyle these meshes.
@@ -529,6 +535,41 @@ export class VectorTileLayer extends Layer {
             }
         }
         return hits;
+    }
+
+    /**
+     * How far drawn symbols extend beyond feature geometry, so tile culling during picking stays conservative.
+     * Pixel padding widens the picked window; world padding widens each tile's bounds.
+     * @returns `undefined` when per-feature sizes make the extent unknown, so no tile is skipped.
+     */
+    private pickPadding(): { pixels: number; world: number } | undefined {
+        const info = this._layerRenderInfo;
+        const style = info.featureStyle;
+        if (style?.polylinesWidth || style?.pointSize || style?.pointStrokeWidth || style?.borderWidth ||
+            info.polylinesWidthByComponent) return undefined;
+        if (this.options.type === 'polygons') {
+            const width = info.showBorders === false ? 0 : info.borderWidth ?? 1;
+            return info.borderUnits === 'meters' && info.borderWidth !== undefined
+                ? { pixels: 0, world: width } : { pixels: width, world: 0 };
+        }
+        if (this.options.type === 'polylines') {
+            // The miter extends at most four half-widths from the centerline.
+            const margin = 2 * (info.polylinesWidth ?? DEFAULT_LINE_WIDTH);
+            return info.sizeUnits === 'pixels' ? { pixels: margin, world: 0 } : { pixels: 0, world: margin };
+        }
+        const size = info.pointSize ?? DEFAULT_POINT_SIZE;
+        const stroke = info.pointStrokeWidth ?? 0;
+        const marker = info.pointMarker;
+        if (marker) {
+            const anchor = marker.anchor ?? [0.5, 1];
+            const [width, height] = marker.size ?? DEFAULT_POINT_MARKER_SIZE;
+            const extent = Math.max(width * Math.max(Math.abs(anchor[0]), Math.abs(1 - anchor[0])),
+                height * Math.max(Math.abs(anchor[1]), Math.abs(1 - anchor[1])));
+            // Invalid marker images can fall back to an ordinary circle.
+            return info.sizeUnits === 'pixels' ? { pixels: Math.max(extent, size + stroke), world: 0 }
+                : { pixels: Math.max(extent, stroke), world: size };
+        }
+        return info.sizeUnits === 'pixels' ? { pixels: size + stroke, world: 0 } : { pixels: stroke, world: size };
     }
 
     /**

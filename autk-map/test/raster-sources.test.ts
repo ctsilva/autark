@@ -368,6 +368,24 @@ describe('georeferenced images, hillshade and terrain framing', () => {
         expect([positionAt(0, 0), positionAt(1, 0), positionAt(1, 1), positionAt(0, 1)]).toEqual(projectImageOverlay(corners, crs));
     });
 
+    it('splits an image at the antimeridian while keeping both halves connected in texture space', () => {
+        const { positions, texCoords, indices } = buildImageOverlayGrid(
+            [[170, 10], [-170, 10], [-170, -10], [170, -10]], 'EPSG:4326',
+        );
+        let east = false, west = false;
+        for (let index = 0; index < positions.length; index += 2) {
+            const longitude = positions[index];
+            expect(Math.abs(longitude)).toBeGreaterThanOrEqual(170);
+            if (longitude === 180 && texCoords[index] === 0.5) east = true;
+            if (longitude === -180 && texCoords[index] === 0.5) west = true;
+        }
+        for (let index = 0; index < indices.length; index += 3) {
+            const longitudes = [0, 1, 2].map(offset => positions[2 * indices[index + offset]]);
+            expect(Math.max(...longitudes) - Math.min(...longitudes)).toBeLessThanOrEqual(10);
+        }
+        expect(east && west).toBe(true);
+    });
+
     it('darkens slopes away from the sun and retains transparent no-data cells', () => {
         const dem = { size: 3, heights: new Float32Array([0, 10, 20, 0, NaN, 20, 0, 10, 20]), min: 0, max: 20 };
         const tile = { z: 18, x: 1024, y: 131072 };

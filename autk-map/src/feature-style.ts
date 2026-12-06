@@ -63,10 +63,16 @@ export interface LayerFeatureScales {
  * @returns The value found, or `undefined` for an empty name or a missing value.
  */
 export function featureProperty(feature: Feature<Geometry | null>, property: string): unknown {
-    const properties = feature.properties;
     if (!property) return undefined;
-    if (properties && Object.prototype.hasOwnProperty.call(properties, property)) return properties[property];
-    return property.startsWith('properties.') ? valueAtPath(feature, property) : valueAtPath(properties, property);
+    if (feature.properties && Object.prototype.hasOwnProperty.call(feature.properties, property)) return feature.properties[property];
+    return property.startsWith('properties.') ? valueAtPath(feature, property) : authoredProperty(feature.properties, property);
+}
+
+/** Gives a literal key priority over dot traversal within a feature's properties. */
+export function authoredProperty(properties: unknown, property: string): unknown {
+    if (!property || properties === null || typeof properties !== 'object') return undefined;
+    if (Object.prototype.hasOwnProperty.call(properties, property)) return (properties as Record<string, unknown>)[property];
+    return valueAtPath(properties, property);
 }
 
 /** Validates a scalar scale and returns a function mapping a raw value to its output. */

@@ -410,7 +410,7 @@ export abstract class Pipeline {
         this._colorData[0] = colors.color.r;
         this._colorData[1] = colors.color.g;
         this._colorData[2] = colors.color.b;
-        this._colorData[3] = this.useLayerColorAlpha() ? colors.color.alpha : 1.0;
+        this._colorData[3] = this.useLayerColorAlpha() ? (colors.color.alpha ?? 1.0) : 1.0;
 
         this._highlightColorData[0] = colors.highlightColor.r;
         this._highlightColorData[1] = colors.highlightColor.g;

@@ -16,9 +16,10 @@
  * changes. The shaders are in `shaders/heatmap.wgsl`.
  */
 
-import { lonLatToCrs, valueAtPath, type Camera } from '@urban-toolkit/autk-core';
+import { isNumericLike, lonLatToCrs, type Camera } from '@urban-toolkit/autk-core';
 import type { FeatureCollection, MultiPoint, Point } from 'geojson';
 
+import { authoredProperty } from './feature-style';
 import { Layer } from './layer';
 import type { Renderer } from './renderer';
 import { symbolViewport } from './screen-units';
@@ -117,9 +118,9 @@ export class HeatmapLayer extends Layer {
             if (geometry?.type !== 'Point' && geometry?.type !== 'MultiPoint') {
                 throw new Error('Heatmaps require point or multipoint features.');
             }
-            // Missing or non-numeric weights count as one. Zero weights add nothing, so those features are skipped.
-            const value = weightProperty ? valueAtPath(properties, weightProperty) : 1;
-            const weight = typeof value === 'number' && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
+            // Keep the default weight for missing fields and accept numeric strings like other styles.
+            const value = weightProperty ? authoredProperty(properties, weightProperty) : 1;
+            const weight = isNumericLike(value) ? Math.min(1, Math.max(0, Number(value))) : 1;
             if (!weight) continue;
             const coordinates = geometry.type === 'Point' ? [geometry.coordinates] : geometry.coordinates;
             for (const [longitude, latitude] of coordinates) {
@@ -152,6 +153,7 @@ export class HeatmapLayer extends Layer {
         if (bytes > device.limits.maxBufferSize || this.gradient.byteLength > device.limits.maxStorageBufferBindingSize) {
             throw new Error('The heatmap exceeds the GPU buffer size limit.');
         }
+        this.destroy();
         this.renderer = renderer;
         this.pointsBuffer = device.createBuffer({ size: bytes, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
         this.matrixBuffer = device.createBuffer({ size: this.uniforms.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -205,7 +207,8 @@ export class HeatmapLayer extends Layer {
         if (!width || !height) return;
         const { device } = renderer;
         // The density texture matches the target so the color pass reads one texel per pixel.
-        if (!this.density || this.density.width !== width || this.density.height !== height) {
+        const resized = !this.density || this.density.width !== width || this.density.height !== height;
+        if (resized) {
             const density = device.createTexture({
                 label: 'Heatmap density',
                 size: [width, height], format: 'r16float',
@@ -222,7 +225,8 @@ export class HeatmapLayer extends Layer {
                 ],
             });
         }
-        if (origin !== this.origin) {
+        const movedOrigin = origin !== this.origin;
+        if (movedOrigin) {
             const local = new Float32Array(this.points.length);
             for (let offset = 0; offset < this.points.length; offset += 3) {
                 local[offset] = this.points[offset] - origin[0];
@@ -234,17 +238,22 @@ export class HeatmapLayer extends Layer {
         }
         // The shader scales kernels by the CSS viewport, so their size does not depend on the texture size.
         const [cssWidth, cssHeight] = symbolViewport(camera);
-        this.uniforms.set(camera.getViewProjectionMatrix());
-        this.uniforms.set([Math.max(cssWidth, 1), Math.max(cssHeight, 1), this.radius, this.blur], 16);
-        device.queue.writeBuffer(matrixBuffer, 0, this.uniforms);
         if (this._renderInfoIsDirty) {
             device.queue.writeBuffer(opacityBuffer, 0, new Float32Array([this.layerRenderInfo.opacity]));
             this._renderInfoIsDirty = false;
         }
+        const matrix = camera.getViewProjectionMatrix();
+        const kernelWidth = Math.max(cssWidth, 1);
+        const kernelHeight = Math.max(cssHeight, 1);
+        if (!resized && !movedOrigin && this.uniforms[16] === kernelWidth && this.uniforms[17] === kernelHeight
+            && matrix.every((value, index) => value === this.uniforms[index])) return;
+        this.uniforms.set(matrix);
+        this.uniforms.set([kernelWidth, kernelHeight, this.radius, this.blur], 16);
+        device.queue.writeBuffer(matrixBuffer, 0, this.uniforms);
         const pass = renderer.commandEncoder.beginRenderPass({
             label: 'Heatmap kernel accumulation',
             colorAttachments: [{
-                view: this.density.createView(), loadOp: 'clear', storeOp: 'store',
+                view: this.density!.createView(), loadOp: 'clear', storeOp: 'store',
                 clearValue: { r: 0, g: 0, b: 0, a: 0 },
             }],
         });
@@ -276,5 +285,9 @@ export class HeatmapLayer extends Layer {
         this.matrixBuffer?.destroy();
         this.gradientBuffer?.destroy();
         this.opacityBuffer?.destroy();
+        this.density = this.pointsBuffer = this.matrixBuffer = this.gradientBuffer = this.opacityBuffer = undefined;
+        this.kernelGroup = this.colorGroup = this.kernelPipeline = this.colorPipeline = undefined;
+        this.renderer = this.origin = undefined;
+        this._renderInfoIsDirty = true;
     }
 }

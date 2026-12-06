@@ -475,7 +475,7 @@ export class PipelineTrianglePicking extends Pipeline {
         const wireframe = this._dimension === 3 && this._mesh.layerRenderInfo.wireframe;
         const indices = wireframe ? this.wireframeBuffer() : this._indicesBuffer;
         const info = this._mesh.layerRenderInfo;
-        if (!indices?.size || info.opacity * (info.fillOpacity ?? 1) <= 0) {
+        if (!indices?.size || (info.fillOpacity ?? 1) <= 0) {
             if (ownsPass) passEncoder.end();
             return;
         }

@@ -26,15 +26,15 @@ struct ExplicitColorStop {
 
 fn sampleLayerColorMap(value: f32) -> vec4f {
     let mode = domainParams.z;
-    var t = value;
-    if (mode > 1.5) {
-        t = clamp(value / max(1.0, domainParams.w - 1.0), 0.0, 1.0);
-    } else if (mode > 0.5) {
-        let range = domainParams.y - domainParams.x;
-        t = select(0.0, clamp((value - domainParams.x) / range, 0.0, 1.0), range > 0.0);
-    }
-    let paletteColor = textureSample(cMapTex, cMapSampler, vec2f(t, 0.0));
     if (mode < 2.5) {
+        var t = value;
+        if (mode > 1.5) {
+            t = clamp(value / max(1.0, domainParams.w - 1.0), 0.0, 1.0);
+        } else if (mode > 0.5) {
+            let range = domainParams.y - domainParams.x;
+            t = select(0.0, clamp((value - domainParams.x) / range, 0.0, 1.0), range > 0.0);
+        }
+        let paletteColor = textureSampleLevel(cMapTex, cMapSampler, vec2f(t, 0.0), 0.0);
         return vec4f(paletteColor.rgb, 1.0);
     }
 

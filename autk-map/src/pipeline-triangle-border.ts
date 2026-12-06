@@ -443,6 +443,7 @@ export class PipelineTriangleBorder extends Pipeline {
         const indexCount = this._borderIndicesBuffer.size / Uint32Array.BYTES_PER_ELEMENT;
         if (indexCount === 0) return;
         const info = this._border.layerRenderInfo;
+        if (picking && (info.strokeOpacity ?? 1) <= 0) return;
         const style = info.featureStyle;
         const hasStyledBorder = info.borderWidth !== undefined || style?.opacity || style?.strokeColor || style?.borderWidth;
         if (picking || hasStyledBorder) {

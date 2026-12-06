@@ -178,8 +178,7 @@ export class PipelinePolyline extends Pipeline {
 
     protected override resolveLayerOpacity(layer: PolylineLayer): number {
         const { opacity, strokeOpacity } = layer.layerRenderInfo;
-        // Before stroke opacity was supported for polylines, callers used fill opacity.
-        return strokeOpacity === undefined ? super.resolveLayerOpacity(layer) : opacity * strokeOpacity;
+        return opacity * (strokeOpacity ?? 1);
     }
 
     renderPass(camera: Camera, passEncoder?: GPURenderPassEncoder): void {
@@ -191,7 +190,7 @@ export class PipelinePolyline extends Pipeline {
         });
         this.updateCameraUniforms(camera);
         const info = this._layer.layerRenderInfo;
-        if (this.picking && this.resolveLayerOpacity(this._layer) <= 0) {
+        if (this.picking && (this._layer.layerRenderInfo.strokeOpacity ?? 1) <= 0) {
             if (ownsPass) passEncoder.end();
             return;
         }

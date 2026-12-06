@@ -267,6 +267,8 @@ map.loadTiles('imagery', { source: TILE_SOURCES.esriWorldImagery });
 
 URL sources can supply `headers`, `query`, and geographic `bounds`. A `CustomTileSource` provides `loadTile(z, x, y, signal)` and returns an image, an image with numeric bands, or `null` for an empty tile. The map owns returned bitmaps. `map.sampleRasterTile(id, x, y)` samples a loaded display tile and includes its address, sample pixel, and band values. `await map.identifyRasterTile(id, x, y, signal)` uses native-resolution data when the source provides an Identify reader. Both use `null` for no-data bands. Custom rasters retain up to 64 MiB by default, with tiles needed for the current view protected from eviction. Set `maxCachedBytes` to choose a different limit.
 
+Custom sources can also implement `loadRawTile(z, x, y, signal)`. A layer with GPU `colorStyle` uses it to read numeric bands without preparing an image.
+
 Set the tile source's `sampling` option to `nearest` to preserve sharp cell boundaries when scaling tile images. The default is `linear`. This setting affects the displayed image. Identify samples the stored numeric bands.
 
 `createWmsTileSource` issues WMS 1.1.1 or 1.3.0 `GetMap` requests. `createPmtilesRasterSource` reads a raster archive with byte-range requests. `createHillshadeTileSource` shades a raster DEM using the chosen sun azimuth, elevation, and shadow color. `createCogTileSource` reads windows from the appropriate GeoTIFF overview and can combine bands from multiple files. `createGeoZarrTileSource` reads named arrays from a multiscale GeoZarr store. Remote archive and chunk requests require a server that permits browser access.
@@ -415,6 +417,8 @@ editor.setTool('Polygon');
 
 A point commits on click. Use Enter or double-click to finish a line or polygon, or click the first polygon vertex to close the ring. Escape clears a draft or cancels the current vertex drag. `setTool('none')` exits editing. The map destroys the editor with its canvas.
 
+Hold Space and drag to pan while drawing. `snapDistance` controls the hit radius for snapping, grabbing a vertex, and closing a polygon at its first vertex.
+
 ### Transient geometry highlight
 
 Call `map.setGeometryHighlight(geometry, { sourceCrs: 'EPSG:4326' })` after initialization and view setup to show a GeoJSON point, line, polygon, or geometry collection. The highlight uses the map's overlay pass and follows the camera in flat and terrain views. It has no layer ID and leaves layer order and selection unchanged. Call `map.setGeometryHighlight(null)` to clear it.
@@ -452,7 +456,7 @@ map.loadHeatmap('station-density', {
 });
 ```
 
-Radius and blur are in CSS pixels. Weights are clamped to zero through one and default to one when the property is missing or nonnumeric. Gradient colors use evenly spaced normalized RGBA values. Use `updateRenderInfo` to change layer opacity or visibility and `removeLayer` to release its resources. Keep the source as a separate point layer when you need to pick individual features.
+Radius and blur are in CSS pixels. Weights accept numeric values and numeric strings, are clamped to zero through one, and default to one when missing or nonnumeric. Gradient colors use evenly spaced normalized RGBA values. Use `updateRenderInfo` to change layer opacity or visibility and `removeLayer` to release its resources. Keep the source as a separate point layer when you need to pick individual features.
 
 ## API summary
 

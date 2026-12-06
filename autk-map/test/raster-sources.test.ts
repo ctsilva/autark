@@ -329,6 +329,24 @@ describe('COG bands and GPU styling', () => {
         expect(fetch).not.toHaveBeenCalled();
     });
 
+    it('registers a resolved definition for a CRS code that Proj4js lacks', async () => {
+        const bytes = writeArrayBuffer(new Uint8Array([1, 2, 3, 4]), {
+            width: 2, height: 2, ModelPixelScale: [1000, 1000, 0],
+            ModelTiepoint: [0, 0, 0, 4321000, 3212000, 0], ProjectedCSTypeGeoKey: 3035,
+        });
+        serveCog(bytes);
+        await expect(createCogTileSource({ attribution: 'Test', files: [{ url: '/laea.tif' }] }))
+            .rejects.toThrow('EPSG:3035');
+        const laea = '+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +units=m +no_defs';
+        const resolveCrs = vi.fn(() => laea);
+        const source = await createCogTileSource({ attribution: 'Test', files: [{ url: '/laea.tif' }], resolveCrs });
+        expect(resolveCrs).toHaveBeenCalledWith('EPSG:3035');
+        // The grid's lower-left corner is the projection's natural origin, 52 N 10 E.
+        const [west, south] = source.bounds!;
+        expect(west).toBeCloseTo(10, 4);
+        expect(south).toBeCloseTo(52, 4);
+    });
+
     it('compiles deduplicated band references and float32 stop data, and keeps Identify input intact', () => {
         const program = compileRasterColorStyle({
             expression: ['/', ['-', ['band', 2], ['band', 0]], ['+', ['band', 2], ['band', 0]]],

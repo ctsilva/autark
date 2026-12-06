@@ -16,7 +16,7 @@
  * the full-resolution image of each file.
  */
 
-import { createCoordinateTransform, reprojectBounds } from '@urban-toolkit/autk-core';
+import { createCoordinateTransform, isSupportedCrs, registerCrs, reprojectBounds } from '@urban-toolkit/autk-core';
 import type GeoTIFF from 'geotiff';
 import type { TypedArray } from 'geotiff';
 
@@ -65,6 +65,11 @@ export interface CogTileSourceOptions extends Omit<CustomTileSource, 'loadTile' 
     colorBands?: readonly [number] | readonly [number, number, number];
     /** Cancels the initial metadata requests when the source is no longer needed. */
     signal?: AbortSignal;
+    /**
+     * Supplies a PROJ string or WKT for a CRS code that a file declares but Proj4js does not define, such as
+     * `EPSG:3035`. The definition is registered under the code with autk-core's `registerCrs`.
+     */
+    resolveCrs?: (code: string) => string | undefined;
 }
 
 /** One resolution level of a file. Pixel sizes are positive, in the file's CRS units. */
@@ -103,7 +108,7 @@ interface CogFile {
  * fewer than three bands, and bands 0-2 as RGB otherwise. Without `bounds`,
  * the source bounds are the union of the files' WGS 84 footprints.
  *
- * @param options Files, display bands and common tile source options.
+ * @param options Files, display bands, a resolver for CRS codes Proj4js lacks, and common tile source options.
  * @returns A custom tile source whose tiles include raw band samples.
  * @throws When the build excludes advanced tile sources, no file is given,
  * `options.signal` aborts, a file cannot be opened or is not a north-up grid
@@ -115,7 +120,7 @@ export async function createCogTileSource(options: CogTileSourceOptions): Promis
     if (!options.files.length) throw new Error('A COG tile source requires at least one GeoTIFF URL.');
     options.signal?.throwIfAborted();
     const { fromUrl } = await import('geotiff');
-    const files = await Promise.all(options.files.map(file => openCog(file, fromUrl, options.signal)));
+    const files = await Promise.all(options.files.map(file => openCog(file, fromUrl, options.signal, options.resolveCrs)));
     options.signal?.throwIfAborted();
     const ranges = files.flatMap(file => file.ranges);
     const display = resolveDisplayBands(options.colorBands, ranges.length,
@@ -147,6 +152,7 @@ export async function createCogTileSource(options: CogTileSourceOptions): Promis
 /** Reads a file's header, grid, selected bands, ranges and usable overviews. */
 async function openCog(
     file: CogTileFileOptions, fromUrl: typeof import('geotiff').fromUrl, signal?: AbortSignal,
+    resolveCrs?: CogTileSourceOptions['resolveCrs'],
 ): Promise<CogFile> {
     requireHttpUrl(file.url, 'A COG file needs an HTTP, HTTPS, or root-relative URL.');
     const headers = file.headers === undefined ? undefined : Object.fromEntries(new Headers(file.headers));
@@ -156,6 +162,10 @@ async function openCog(
     const code = geoKeys?.ProjectedCSTypeGeoKey ?? geoKeys?.GeographicTypeGeoKey;
     const crs = file.crs ?? (typeof code === 'number' && code > 0 && code < 32767 ? `EPSG:${code}` : undefined);
     if (!crs) throw new Error('A COG must declare a standard CRS or provide a CRS override.');
+    if (!file.crs && resolveCrs && !isSupportedCrs(crs)) {
+        const definition = resolveCrs(crs);
+        if (definition) registerCrs(crs, definition);
+    }
     const matrix = base.getFileDirectory().getValue('ModelTransformation');
     if (matrix && (matrix[1] !== 0 || matrix[4] !== 0)) {
         throw new Error('Rotated and sheared GeoTIFF grids cannot be used as COG tile sources.');

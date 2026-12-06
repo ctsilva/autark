@@ -12,6 +12,7 @@
  */
 
 import type { AsyncDuckDB, AsyncDuckDBConnection } from '@duckdb/duckdb-wasm';
+import { mapGeometryTypeToLayerType } from '@urban-toolkit/autk-core';
 
 import { DEFAULT_SOURCE_CRS } from '../consts';
 import type { UserTable } from '../interfaces';
@@ -25,8 +26,7 @@ export type LoadParquetParams = {
     /** Table to create in the workspace. An existing table with this name is replaced. */
     outputTableName: string;
     /**
-     * Selects a WKB or DuckDB GEOMETRY column explicitly. In a file with GeoParquet metadata, a column the
-     * metadata does not describe requires sourceCrs.
+     * Selects a WKB or DuckDB GEOMETRY column explicitly. A column without GeoParquet metadata requires sourceCrs.
      */
     geometryColumn?: string;
     /** Overrides the source CRS. GeoParquet without a CRS entry defaults to WGS 84 longitude/latitude. */
@@ -46,10 +46,19 @@ interface GeoColumn {
     /** Declared geometry types. Used to pick the layer type when the table has no geometries. */
     geometry_types?: string[];
     /** CRS of the column. Missing means WGS 84; null, or a CRS without an id, is rejected. */
-    crs?: { id?: { authority?: string; code?: string | number } } | null;
+    crs?: GeoCrs | null;
     /** Covering columns. Only a bbox covering is read, to leave its column out of the attributes. */
     covering?: { bbox?: Record<string, unknown> };
 }
+
+interface GeoCrs {
+    id?: GeoCrsId;
+    ids?: GeoCrsId[];
+    source_crs?: GeoCrs;
+    type?: string;
+}
+
+interface GeoCrsId { authority?: string; code?: string | number }
 
 /** The GeoParquet `geo` file metadata. */
 interface GeoMetadata {
@@ -77,7 +86,7 @@ export async function readParquetInput(params: LoadParquetParams): Promise<Uint8
     }
     if (parquetBuffer !== undefined) {
         // DuckDB transfers ownership of the registered buffer to its worker.
-        return Uint8Array.from(parquetBuffer instanceof Uint8Array ? parquetBuffer : new Uint8Array(parquetBuffer));
+        return parquetBuffer instanceof Uint8Array ? new Uint8Array(parquetBuffer) : new Uint8Array(parquetBuffer.slice(0));
     }
     const response = await fetch(parquetFileUrl!);
     if (!response.ok) throw new Error(`Could not load Parquet file. HTTP status ${response.status}.`);
@@ -112,9 +121,22 @@ export async function loadParquetTable(
     const input = `read_parquet(${file})`;
     const table = qualifySqlTable(workspace, options.outputTableName);
     await db.registerFileBuffer(filename, bytes);
+    let restoreGeoConversion = false;
     try {
+        // Read the footer without DuckDB interpreting malformed spatial metadata.
+        const state = await conn.query("SELECT current_setting('enable_geoparquet_conversion')::BOOLEAN AS enabled");
+        restoreGeoConversion = state.toArray()[0]?.enabled === true;
+        if (restoreGeoConversion) await conn.query('SET enable_geoparquet_conversion = false');
+        const geo = await readGeoMetadata(conn, file);
+        if (geo === null && options.geometryColumn && !options.sourceCrs) {
+            throw new Error('Invalid GeoParquet metadata. Set sourceCrs for the selected geometry column.');
+        }
+        if (geo !== null && restoreGeoConversion) {
+            await conn.query('SET enable_geoparquet_conversion = true');
+            restoreGeoConversion = false;
+        }
+        const metadata = geo ?? undefined;
         const rawColumns = getColumnsFromDuckDbTableDescribe((await conn.query(`DESCRIBE SELECT * FROM ${input}`)).toArray());
-        const metadata = await readGeoMetadata(conn, file);
         // Prefer the option, then the GeoParquet primary column, then the first DuckDB GEOMETRY column.
         const geometryColumn = options.geometryColumn ?? metadata?.primary_column
             ?? rawColumns.find(({ type }) => isGeometryType(type))?.name;
@@ -131,7 +153,7 @@ export async function loadParquetTable(
         if (!isGeometryType(sourceColumn.type) && (sourceColumn.type !== 'BLOB' || (geoColumn?.encoding && geoColumn.encoding !== 'WKB'))) {
             throw new Error(`Parquet geometry column "${geometryColumn}" requires WKB or DuckDB geometry values.`);
         }
-        if (metadata && !geoColumn && options.sourceCrs === undefined) {
+        if (!geoColumn && options.sourceCrs === undefined) {
             throw new Error(`Set sourceCrs for Parquet geometry column "${geometryColumn}" because the GeoParquet metadata does not describe it.`);
         }
         // Keep only the chosen geometry, renamed to `geometry`; other geometry and bbox covering columns are dropped.
@@ -159,12 +181,16 @@ export async function loadParquetTable(
         if (families.size > 1 || (options.layerType && families.size && !families.has(options.layerType))) {
             throw new Error('A Parquet map layer requires a single point, line, or polygon geometry family.');
         }
-        // Undefined when the table is empty and neither the metadata nor the options give a type.
         const type = options.layerType ?? families.values().next().value;
+        if (!type) throw new Error('Set layerType for a Parquet layer without populated geometries or declared geometry types.');
         const columns = getColumnsFromDuckDbTableDescribe((await conn.query(`DESCRIBE ${table}`)).toArray());
         return { source: 'user', name: options.outputTableName, columns, type, layerAttributes: 'columns' };
     } finally {
-        await db.dropFile(filename);
+        try {
+            if (restoreGeoConversion) await conn.query('SET enable_geoparquet_conversion = true');
+        } finally {
+            await db.dropFile(filename);
+        }
     }
 }
 
@@ -181,14 +207,20 @@ function coveringColumn(column: GeoColumn): string | undefined {
     }) ? name : undefined;
 }
 
-/** Reads the GeoParquet `geo` metadata, or undefined when the file has none. Throws when it is malformed. */
-async function readGeoMetadata(conn: AsyncDuckDBConnection, file: string): Promise<GeoMetadata | undefined> {
+/** Returns null for malformed metadata and undefined for files without the GeoParquet key. */
+async function readGeoMetadata(conn: AsyncDuckDBConnection, file: string): Promise<GeoMetadata | null | undefined> {
     const rows = (await conn.query(`SELECT decode(value) AS metadata FROM parquet_kv_metadata(${file}) WHERE key = 'geo'::BLOB`)).toArray();
     if (!rows.length) return undefined;
-    const metadata = JSON.parse(String(rows[0].metadata)) as Partial<GeoMetadata>;
+    let metadata: Partial<GeoMetadata>;
+    try {
+        metadata = JSON.parse(String(rows[0].metadata));
+    } catch (error) {
+        if (error instanceof SyntaxError) return null;
+        throw error;
+    }
     if (!metadata || typeof metadata.primary_column !== 'string' || !metadata.columns ||
         !Object.prototype.hasOwnProperty.call(metadata.columns, metadata.primary_column) || !metadata.columns[metadata.primary_column]) {
-        throw new Error('Invalid GeoParquet spatial metadata.');
+        return null;
     }
     return metadata as GeoMetadata;
 }
@@ -196,8 +228,13 @@ async function readGeoMetadata(conn: AsyncDuckDBConnection, file: string): Promi
 /** Returns the column CRS as `AUTHORITY:CODE`. A missing CRS means WGS 84; one without an id throws. */
 function metadataCrs(column?: GeoColumn): string {
     if (column?.crs === undefined) return DEFAULT_SOURCE_CRS;
-    const id = column.crs?.id;
-    if (id?.authority && id.code !== undefined) return `${id.authority}:${id.code}`;
+    const crs = column.crs;
+    const candidates = [crs?.id, ...(Array.isArray(crs?.ids) ? crs.ids : [])];
+    if (crs?.type === 'BoundCRS') {
+        candidates.push(crs.source_crs?.id, ...(Array.isArray(crs.source_crs?.ids) ? crs.source_crs.ids : []));
+    }
+    const id = candidates.find(id => id?.authority && id.code !== undefined);
+    if (id) return `${id.authority}:${id.code}`;
     throw new Error('GeoParquet has no registered CRS identifier. Set sourceCrs explicitly.');
 }
 
@@ -207,14 +244,15 @@ function isGeometryType(type: string): boolean {
 }
 
 /** Maps a geometry type name, ignoring a Z, M or ZM suffix, to its layer family. Throws for other types. */
+const geometryNames = {
+    POINT: 'Point', MULTIPOINT: 'MultiPoint',
+    LINESTRING: 'LineString', MULTILINESTRING: 'MultiLineString',
+    POLYGON: 'Polygon', MULTIPOLYGON: 'MultiPolygon', GEOMETRYCOLLECTION: 'GeometryCollection',
+} as const;
+
 function vectorFamily(type: string): VectorFamily {
-    switch (type.toUpperCase().replace(/\s+Z?M?$/, '')) {
-        case 'POINT':
-        case 'MULTIPOINT': return 'points';
-        case 'LINESTRING':
-        case 'MULTILINESTRING': return 'polylines';
-        case 'POLYGON':
-        case 'MULTIPOLYGON': return 'polygons';
-        default: throw new Error(`Unsupported Parquet geometry type "${type}".`);
-    }
+    const name = type.toUpperCase().replace(/\s+Z?M?$/, '').replace(/_/g, '');
+    const normalized = geometryNames[name as keyof typeof geometryNames];
+    if (!normalized) throw new Error(`Unsupported Parquet geometry type "${type}".`);
+    return mapGeometryTypeToLayerType(normalized);
 }

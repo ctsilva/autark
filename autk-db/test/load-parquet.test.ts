@@ -60,6 +60,26 @@ it('infers the primary geometry and CRS of a projected GeoParquet file and retur
     expect(collection.features[0].properties).toMatchObject({ name: 'Review Region' });
 });
 
+it('loads GeoParquet from a URL through the same spatial import path', async () => {
+    await db.setWorkspace('parquet_url', { crs: 'EPSG:4326', precisionGrid: 1e-7 });
+    await db.loadParquet({
+        outputTableName: 'url_regions',
+        parquetFileUrl: `data:application/octet-stream;base64,${region.toString('base64')}`,
+    });
+    expect((await db.getLayer('url_regions')).features[0].properties).toMatchObject({ name: 'Review Region' });
+});
+
+it('ignores malformed GeoParquet metadata for tabular and explicitly described spatial imports', async () => {
+    const blob = await parquet('parquet-invalid-geo.parquet', `SELECT ST_AsWKB(ST_Point(1, 2)) AS wkb`, {});
+    await db.setWorkspace('parquet_invalid_geo', { crs: 'EPSG:4326', precisionGrid: 1e-7 });
+    const table = await db.loadParquet({ outputTableName: 'plain', parquetBuffer: blob });
+    expect(table.type).toBeUndefined();
+    await expect(db.loadParquet({ outputTableName: 'points', parquetBuffer: blob, geometryColumn: 'wkb' }))
+        .rejects.toThrow(/Set sourceCrs/);
+    await db.loadParquet({ outputTableName: 'points', parquetBuffer: blob, geometryColumn: 'wkb', sourceCrs: 'EPSG:4326' });
+    expect((await db.getLayer('points')).features[0].geometry).toEqual({ type: 'Point', coordinates: [1, 2] });
+});
+
 it('supports an explicitly named WKB column and keeps a text properties column as a feature attribute', async () => {
     const bytes = await parquet('parquet-tests-wkb.parquet', `SELECT 7 AS id, 'feature label' AS "properties", ST_AsWKB(ST_Point(1, 2)) AS wkb`);
     await db.setWorkspace('parquet_wkb', { crs: 'EPSG:4326', precisionGrid: 1e-7 });

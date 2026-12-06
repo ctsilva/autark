@@ -141,7 +141,9 @@ import type { TerrainDebugOptions } from './renderer-terrain';
 
 /** Elevation tile failures written to the console before further ones are muted. */
 const MAX_REPORTED_TERRAIN_ERRORS = 5;
+/** Minimum time between layer error events for one layer, unless a permanent error follows a transient one. */
 const TILE_ERROR_INTERVAL_MS = 1000;
+/** Clip for unlisted layers while any layer clip is set: the whole canvas. */
 const FULL_LAYER_CLIP: LayerClipBounds = [0, 0, 1, 1];
 
 /**
@@ -166,7 +168,12 @@ export class AutkMap {
     static readonly supportsBuildingFeatureStyle = true;
     /** Whether raster sources can select nearest or linear texture filtering. */
     static readonly supportsRasterTileSampling = true;
-    /** Whether the browser can supply a WebGPU adapter. Canvas and device setup happen in init(). */
+    /**
+     * Whether the browser can supply a WebGPU adapter. Canvas and device setup happen in init().
+     *
+     * @returns True when `navigator.gpu.requestAdapter()` returns an adapter; false when it
+     * returns none, throws, or WebGPU is missing.
+     */
     static async isSupported(): Promise<boolean> {
         try {
             return !!(await globalThis.navigator?.gpu?.requestAdapter());
@@ -220,8 +227,11 @@ export class AutkMap {
     private _removeDeviceLossListener?: () => void;
     private _inputSetupStarted = false;
     private _navigationEnabled = true;
+    /** Latest view requested while the canvas had no size, applied on the next resize. */
     private _pendingView?: SetViewParams;
+    /** Whether a geographic view was applied, so resizes keep its center and zoom. */
     private _hasGeographicView = false;
+    /** Animation frame and resolver of the running flyTo, if any. */
     private _flight?: { frame: number; resolve: () => void };
     /** Indicates whether this map instance has been destroyed. */
     protected _isDestroyed: boolean = false;
@@ -257,11 +267,15 @@ export class AutkMap {
     /** Shared picking coordinator used by both render paths. */
     private _picking!: MapPickingController;
     private _labels?: LabelOverlay;
+    /** Latest pending setLayerLabels request per layer, used to drop superseded calls. */
     private readonly _labelRequests = new Map<string, object>();
+    /** Cached visible feature indices per layer, keyed by picking revision, for hiding labels of skipped features. */
     private readonly _labelMasks = new WeakMap<Layer, { revision: number; visible?: Set<number> }>();
+    /** Time and kind of the last layer error event per layer, for rate limiting. */
     private readonly _tileErrorTimes = new WeakMap<Layer, { time: number; permanent: boolean }>();
     /** Thematic source used to re-encode vector values when a colormap's domain or kind changes. */
     private _thematicSources?: WeakMap<VectorLayer | SpriteLayer, UpdateThematicParams>;
+    /** Load options of vector collections, reused by updateCollection. */
     private _collectionOptions?: Map<string, UpdateCollectionOptions>;
 
     /**
@@ -319,7 +333,13 @@ export class AutkMap {
     /** Whether the canvas accepts camera drags, wheel zoom, and the reset shortcut. */
     get navigationEnabled(): boolean { return this._navigationEnabled; }
 
-    /** Enables or disables user navigation, leaving view APIs and picking available. */
+    /**
+     * Enables or disables user navigation, leaving view APIs and picking available.
+     *
+     * Disabling navigation cancels a drag or gesture in progress.
+     *
+     * @param enabled Whether camera drags, wheel zoom, and the reset shortcut are accepted.
+     */
     setNavigationEnabled(enabled: boolean): void {
         if (this._navigationEnabled === enabled) return;
         this._navigationEnabled = enabled;
@@ -332,6 +352,15 @@ export class AutkMap {
      * On an empty map the projected center establishes the shared origin.
      * Omitting the projection keeps the camera's persistent projection.
      * A hidden canvas applies the latest requested view once its layout is available.
+     * The call stops a running {@link AutkMap.flyTo} and cancels in-progress navigation.
+     * Does nothing after the map is destroyed.
+     *
+     * @param params View parameters.
+     * @param params.center Longitude and latitude of the view center.
+     * @param params.zoom Web Mercator zoom from 0 to the maximum tile zoom. Defaults to 12.
+     * @param params.bearing Clockwise angle from grid north in degrees. Defaults to 0.
+     * @param params.pitch Tilt from straight down in degrees, strictly between -90 and 90. Defaults to 0.
+     * @param params.projection Camera projection. Omit to keep the current one.
      * @throws If the center, zoom, bearing, pitch, or projection is invalid.
      */
     setView(params: SetViewParams): void {
@@ -348,6 +377,7 @@ export class AutkMap {
         this.notifyViewSettled('api');
     }
 
+    /** Validates view parameters and computes the camera placement without applying it. */
     private prepareView({ center, zoom = 12, bearing = 0, pitch = 0, projection }: SetViewParams, height = this.canvas.clientHeight) {
         if (projection !== undefined && projection !== 'perspective' && projection !== 'orthographic') {
             throw new Error('Unsupported camera projection.');
@@ -359,6 +389,7 @@ export class AutkMap {
         return { view, bearing, pitch, projection };
     }
 
+    /** Sets the map origin at the view point when no layer has set it. */
     private ensureViewOrigin([x, y]: readonly [number, number]): void {
         if (!this._layerManager.hasOrigin) {
             this._layerManager.initializeOrigin({ type: 'FeatureCollection', features: [], bbox: [x, y, x, y] });
@@ -381,7 +412,18 @@ export class AutkMap {
         this._camera.update();
     }
 
-    /** @internal Updates render targets and applies a view deferred while the canvas was hidden. */
+    /**
+     * @internal Updates render targets and applies a view deferred while the canvas was hidden.
+     *
+     * When the height of a geographic view changes and no flight is running, the view is
+     * reapplied so the map keeps its center and zoom. Without a pending view, an `'api'`
+     * view change is published.
+     * Does nothing after destruction or device loss.
+     *
+     * @param width Canvas width in CSS pixels.
+     * @param height Canvas height in CSS pixels.
+     * @param devicePixelRatio Device pixels per CSS pixel.
+     */
     resizeViewport(width: number, height: number, devicePixelRatio: number): void {
         if (this._isDestroyed || this._deviceLost) return;
         const previousHeight = this._camera.getViewportHeight();
@@ -405,6 +447,18 @@ export class AutkMap {
     /**
      * Animates to a geographic view. The promise resolves at the destination
      * or when navigation, another view call, or destruction interrupts it.
+     *
+     * Center, zoom, and pitch are interpolated linearly by the eased progress; bearing
+     * turns the shorter way. Without a current view, or with a zero duration, this
+     * calls {@link AutkMap.setView} instead. A canvas that becomes hidden mid-flight
+     * also ends the flight through `setView`.
+     *
+     * @param params Destination view, with the same fields and defaults as {@link AutkMap.setView}.
+     * @param options Animation options.
+     * @param options.duration Duration in milliseconds. Defaults to 300.
+     * @param options.easing Maps normalized time to progress; results are clamped to `[0, 1]`. Defaults to smoothstep.
+     * @returns A promise that settles when the flight ends.
+     * @throws The promise rejects if the duration is negative or not finite, or the destination view is invalid.
      */
     async flyTo(params: SetViewParams, {
         duration = 300,
@@ -476,7 +530,14 @@ export class AutkMap {
         flight.resolve();
     }
 
-    /** Returns the current geographic camera pose, or null when the center ray misses the reference plane. */
+    /**
+     * Returns the current geographic camera pose, or null when the center ray misses the reference plane.
+     *
+     * Zoom is derived from the resolution at the view center, so it can be fractional.
+     *
+     * @returns The center, zoom, bearing, and pitch, or null when the map has no origin, a view
+     * is pending, the canvas has no size, or the pose cannot be computed.
+     */
     getView(): MapView | null {
         const point = this.viewGroundPoint(0.5, 0.5);
         const resolution = this.getResolution();
@@ -497,7 +558,12 @@ export class AutkMap {
         }
     }
 
-    /** Returns projected units per CSS pixel across the center of the view. */
+    /**
+     * Returns projected units per CSS pixel across the center of the view.
+     *
+     * @returns Workspace CRS units per CSS pixel, or null when the map has no origin, a view is
+     * pending, the canvas has no size, or the camera does not look down at the reference plane from above.
+     */
     getResolution(): number | null {
         const { direction, eye, projection, framingDistance, orthographicBounds } = this._camera.saveState();
         const height = this._camera.getViewportHeight() || this._canvas.clientHeight;
@@ -508,13 +574,19 @@ export class AutkMap {
         return 2 * distance * Math.tan(this._camera.getFovyRadians() / 2) / height;
     }
 
+    /** Current geographic zoom when any layer has a zoom range, otherwise null to skip zoom checks. */
     private visibilityZoom(): number | null {
         const hasZoomRange = this._layerManager.layers.some(({ layerRenderInfo }) =>
             layerRenderInfo.minZoom !== undefined || layerRenderInfo.maxZoom !== undefined);
         return hasZoomRange ? this.getView()?.zoom ?? null : null;
     }
 
-    /** Returns the bounds of the reference plane in the workspace CRS, or null if a corner misses it. */
+    /**
+     * Returns the bounds of the reference plane in the workspace CRS, or null if a corner misses it.
+     *
+     * @returns The `[minX, minY, maxX, maxY]` box around the four canvas corners on the
+     * reference plane, or null when the map has no origin, a view is pending, or the canvas has no size.
+     */
     getBounds(): MapBounds | null {
         const corners = [this.viewGroundPoint(0, 0), this.viewGroundPoint(0, 1),
             this.viewGroundPoint(1, 0), this.viewGroundPoint(1, 1)];
@@ -523,6 +595,7 @@ export class AutkMap {
         return [Math.min(...x), Math.min(...y), Math.max(...x), Math.max(...y)];
     }
 
+    /** Workspace CRS point where the ray through normalized canvas coordinates meets the reference plane. */
     private viewGroundPoint(x: number, y: number): [number, number] | null {
         if (!this._layerManager.hasOrigin || this._pendingView || !this._canvas.clientHeight || !this._canvas.clientWidth) return null;
         if (this._camera.getWorldRayDirection(x, y)[2] >= -1e-6 || this._camera.getEye()[2] <= 0) return null;
@@ -531,7 +604,13 @@ export class AutkMap {
         return Number.isFinite(gx + gy) ? [gx + ox, gy + oy] : null;
     }
 
-    /** @internal Publishes a view change from the input controller and schedules its redraw. */
+    /**
+     * @internal Publishes a view change from the input controller and schedules its redraw.
+     *
+     * A `'user'` change stops a running {@link AutkMap.flyTo}.
+     *
+     * @param source Whether user navigation or an API call changed the view.
+     */
     notifyViewChange(source: MapViewEventData['source']): void {
         if (this._isDestroyed) return;
         if (source === 'user') this.stopFlight();
@@ -539,12 +618,21 @@ export class AutkMap {
         this._mapEvents.emit(MapRuntimeEvent.VIEW_CHANGE, { source });
     }
 
-    /** @internal Publishes the end of a view change. */
+    /**
+     * @internal Publishes the end of a view change.
+     *
+     * @param source Whether user navigation or an API call changed the view.
+     */
     notifyViewSettled(source: MapViewEventData['source']): void {
         if (!this._isDestroyed) this._mapEvents.emit(MapRuntimeEvent.VIEW_SETTLED, { source });
     }
 
-    /** @internal Publishes a primary click that did not end a drag. */
+    /**
+     * @internal Publishes a primary click that did not end a drag.
+     *
+     * @param x Canvas x in CSS pixels.
+     * @param y Canvas y in CSS pixels.
+     */
     notifyPointerClick(x: number, y: number): void {
         if (!this._isDestroyed) this._mapEvents.emit(MapRuntimeEvent.POINTER_CLICK, { x, y });
     }
@@ -843,6 +931,7 @@ export class AutkMap {
         this._selectionLayers = [];
     }
 
+    /** Selection overlay layers followed by any geometry highlight layers. */
     private getSceneOverlayLayers(outlineWidthWorld: number): readonly Layer[] {
         const selection = this.getSelectionOverlayLayers(outlineWidthWorld);
         return this._geometryHighlight.length ? [...selection, ...this._geometryHighlight] : selection;
@@ -1016,7 +1105,12 @@ export class AutkMap {
         }
     }
 
-    /** Public typed map-event bus (e.g., picking). */
+    /**
+     * Public typed map-event bus (e.g., picking).
+     *
+     * Carries the {@link MapEvent} picking and selection events and the
+     * {@link MapRuntimeEvent} view, tile, device, and render events.
+     */
     get events(): EventEmitter<MapEventRecord & MapRuntimeEventRecord> {
         return this._mapEvents;
     }
@@ -1202,7 +1296,24 @@ export class AutkMap {
         this._ui.refreshLayerList();
     }
 
-    /** Replaces a vector collection while retaining its id, order, layer style and colormap configuration. */
+    /**
+     * Replaces a vector collection while retaining its id, order, layer style and colormap configuration.
+     *
+     * The layer is rebuilt with its original layer type. Options not given reuse the
+     * values from the previous load; the thematic property defaults to the one last
+     * applied. Per-feature styles are cleared unless `options.featureStyle` is given.
+     * Labels on the layer are updated to the new features. If the rebuild fails, the
+     * previous layer is restored.
+     *
+     * @param id ID of a layer loaded with {@link AutkMap.loadCollection}.
+     * @param collection Replacement GeoJSON features.
+     * @param options Optional overrides.
+     * @param options.sourceCrs Input CRS of the replacement features.
+     * @param options.loadConfig Geometry-building configuration.
+     * @param options.property Thematic property. Use null to clear it.
+     * @param options.featureStyle Style arrays indexed by the replacement features.
+     * @throws If the id is not a vector collection layer, or loading or thematic mapping of the replacement fails.
+     */
     updateCollection(id: string, collection: FeatureCollection<Geometry | null>, options: UpdateCollectionOptions = {}): void {
         const current = this._layerManager.searchByLayerId(id);
         const collections = this._collectionOptions;
@@ -1307,6 +1418,13 @@ export class AutkMap {
      *
      * @param id Unique layer identifier.
      * @param params Tile source and options.
+     * @param params.source Tile preset, URL template source, or custom tile loader.
+     * @param params.opacity Layer opacity from 0 to 1. Defaults to 1.
+     * @param params.colorStyle Optional shader expression and color map for raw raster bands.
+     * @param params.maxCachedTiles Soft limit on cached tiles. Defaults to 256.
+     * @param params.maxCachedBytes Soft memory limit for decoded raster tiles, in bytes.
+     * @param params.zoomBias Adjusts the zoom chosen for the view.
+     * @param params.maxTiles Limit on tiles selected for one view.
      * @throws If the map origin is not initialized, the layer id already exists, the tile source/options are invalid, or GPU pipeline setup fails.
      * @example
      * map.setView({ center: { latitude: 40.7831, longitude: -73.9712 }, zoom: 12 });
@@ -1370,13 +1488,36 @@ export class AutkMap {
         return layer instanceof TileLayer ? layer.stats : null;
     }
 
-    /** Reads the original raster bands beneath a point in canvas CSS pixels, if available. */
+    /**
+     * Reads the original raster bands beneath a point in canvas CSS pixels, if available.
+     *
+     * Only tiles already loaded with raw samples are read; no request is made.
+     *
+     * @param id ID of a layer loaded with {@link AutkMap.loadTiles}.
+     * @param x Canvas x in CSS pixels.
+     * @param y Canvas y in CSS pixels.
+     * @returns The sampled tile, pixel, and band values, or null when the layer is not a visible tile
+     * layer, the point is off the canvas or outside its clip or source bounds, or no loaded tile has raw samples there.
+     */
     sampleRasterTile(id: string, x: number, y: number): RasterTileSample | null {
         const target = this.rasterSamplingTarget(id, x, y);
         return target ? target.layer.sampleAt(...target.position) : null;
     }
 
-    /** Identifies raster bands, using native-resolution data when the source provides it. */
+    /**
+     * Identifies raster bands, using native-resolution data when the source provides it.
+     *
+     * Calls the custom source's `identify` when it has one; otherwise reads loaded raw
+     * samples as {@link AutkMap.sampleRasterTile} does.
+     *
+     * @param id ID of a layer loaded with {@link AutkMap.loadTiles}.
+     * @param x Canvas x in CSS pixels.
+     * @param y Canvas y in CSS pixels.
+     * @param signal Optional signal that cancels the query.
+     * @returns Band values, with null for no data, or null when nothing can be identified at the
+     * point or the layer was removed, hidden, or clipped away while the query ran.
+     * @throws The promise rejects if `signal` is aborted, or the source's `identify` fails while the layer is still loaded.
+     */
     async identifyRasterTile(
         id: string, x: number, y: number, signal?: AbortSignal,
     ): Promise<readonly (number | null)[] | null> {
@@ -1396,6 +1537,7 @@ export class AutkMap {
         }
     }
 
+    /** Resolves a visible tile layer and the longitude and latitude under a canvas point, or null. */
     private rasterSamplingTarget(id: string, x: number, y: number) {
         const layer = this._layerManager.searchByLayerId(id);
         if (!(layer instanceof TileLayer) || !this.isInitialized
@@ -1407,6 +1549,7 @@ export class AutkMap {
         return position ? { layer, position } : null;
     }
 
+    /** Whether a canvas point lies inside the layer's flat-map clip. Always true in terrain mode. */
     private pointInLayerClip(id: string, x: number, y: number): boolean {
         const clip = this._terrainRenderPath ? undefined : this._layerClips.get(id);
         if (!clip) return true;
@@ -1415,7 +1558,21 @@ export class AutkMap {
         return x >= left * cssWidth && y >= top * cssHeight && x < right * cssWidth && y < bottom * cssHeight;
     }
 
-    /** Places an image at four WGS 84 corners. Set the view before loading on an empty map. */
+    /**
+     * Places an image at four WGS 84 corners. Set the view before loading on an empty map.
+     *
+     * The promise resolves once the image is fetched and uploaded. If the image fails to
+     * load, the layer is removed.
+     *
+     * @param id Unique layer identifier.
+     * @param params Image source and options.
+     * @param params.opacity Layer opacity from 0 to 1. Defaults to 1.
+     * @param params.url HTTP, root-relative, blob, or image data URL.
+     * @param params.coordinates Four `[longitude, latitude]` corners.
+     * @param params.headers Optional headers for the image request.
+     * @throws The promise rejects if the map has no origin, the id already exists, the URL, opacity,
+     * or corners are invalid, GPU pipeline setup fails, or the image cannot be loaded.
+     */
     async loadImage(id: string, { opacity = 1, ...source }: LoadImageParams): Promise<void> {
         if (!this._layerManager.hasOrigin) {
             throw new Error(`Layer "${id}": set the view before loading an image on an empty map.`);
@@ -1439,7 +1596,14 @@ export class AutkMap {
         this.requestRender();
     }
 
-    /** Adds a GPU-accumulated point density layer. The point kernels use CSS pixel sizes. */
+    /**
+     * Adds a GPU-accumulated point density layer. The point kernels use CSS pixel sizes.
+     *
+     * @param id Unique layer identifier.
+     * @param options Points in WGS 84 and heatmap styling.
+     * @throws If the map is not initialized, the opacity is outside `[0, 1]`, the id already exists,
+     * the options or points are invalid, or GPU pipeline setup fails.
+     */
     loadHeatmap(id: string, options: LoadHeatmapParams): void {
         if (!this.isInitialized) throw new Error('Initialize the map before loading a heatmap.');
         const { opacity = 1 } = options;
@@ -1464,8 +1628,18 @@ export class AutkMap {
     }
 
     /**
-     * Streams one source layer and geometry family from a Web Mercator MVT endpoint or PMTiles archive.
+     * Streams one geometry family, from one source layer or all of them, from a Web Mercator MVT endpoint or PMTiles archive.
      * Set the view before calling this on an empty map.
+     *
+     * The source attribution is shown on the map. Tile load failures are reported
+     * through the {@link MapRuntimeEvent.LAYER_ERROR} event.
+     *
+     * @param params Layer ID, source, and options.
+     * @param params.id Unique layer identifier.
+     * @param params.opacity Layer opacity. Defaults to 1.
+     * @param params.colorMap Optional color map used with `params.property`.
+     * @throws If the build lacks vector tile support, the map has no origin, the id already exists,
+     * the options or color map are invalid, or GPU pipeline setup fails.
      */
     loadVectorTiles({ id, opacity = 1, colorMap, ...options }: LoadVectorTilesParams): void {
         if (!ADVANCED_TILE_SOURCES) throw new Error('Vector tiles require the ESM or CJS build of Autark.');
@@ -1495,6 +1669,7 @@ export class AutkMap {
         this.requestRender();
     }
 
+    /** Emits a rate-limited layer error event for a layer that is still registered. */
     private emitTileError(layer: Layer, message: string, permanent: boolean): void {
         const layerId = layer.layerInfo.id;
         if (this._isDestroyed || this._deviceLost || this._layerManager.searchByLayerId(layerId) !== layer) return;
@@ -2150,7 +2325,16 @@ export class AutkMap {
         }
     }
 
-    /** Creates or clears a text label overlay for a loaded vector layer. */
+    /**
+     * Creates or clears a text label overlay for a loaded vector layer.
+     *
+     * Labels are drawn on a separate overlay and are removed with the layer. When calls
+     * for the same layer overlap, a later call supersedes an earlier one that has not finished.
+     *
+     * @param id ID of a loaded vector layer.
+     * @param params Label features, source CRS, and style, or null to clear the labels.
+     * @throws The promise rejects if the layer is not a vector layer or the label features cannot be reprojected.
+     */
     async setLayerLabels(id: string, params: SetLayerLabelsParams | null): Promise<void> {
         this._labelRequests.delete(id);
         if (params === null) {
@@ -2184,6 +2368,13 @@ export class AutkMap {
     /**
      * Highlights a GeoJSON geometry above the map without registering a layer or changing its selection.
      * Pass `null` to clear it. Set the view or load a layer first to establish the map origin.
+     * A new geometry replaces the previous highlight. Does nothing after the map is destroyed.
+     *
+     * @param geometry GeoJSON geometry to highlight, or null to clear.
+     * @param options Highlight options.
+     * @param options.sourceCrs Input CRS of the geometry. Defaults to the workspace CRS.
+     * @param options.color Highlight color. Defaults to blue.
+     * @throws If a geometry is given before the map is initialized and has an origin, or building the highlight fails.
      */
     setGeometryHighlight(geometry: Geometry | null, options: GeometryHighlightOptions = {}): void {
         if (this._isDestroyed) return;
@@ -2240,7 +2431,14 @@ export class AutkMap {
         this.requestRender();
     }
 
-    /** Replaces the flat-map layer clips. Pass an empty map to restore the full viewport. */
+    /**
+     * Replaces the flat-map layer clips. Pass an empty map to restore the full viewport.
+     *
+     * Clips apply to drawing, picking, labels, and raster sampling. Terrain mode ignores them.
+     *
+     * @param clips Clip rectangle per layer ID, as fractions of the canvas from its top-left corner.
+     * @throws {RangeError} If a clip does not have four finite values in `[0, 1]` with left <= right and top <= bottom.
+     */
     setLayerClips(clips: ReadonlyMap<string, LayerClipBounds>): void {
         const next = new Map<string, LayerClipBounds>();
         for (const [id, clip] of clips) {
@@ -2286,6 +2484,16 @@ export class AutkMap {
     /**
      * Queries the visible fragments of one vector layer in a flat map. Returns
      * source feature indices and leaves the map's selection and hover unchanged.
+     *
+     * @param x Canvas x in CSS pixels.
+     * @param y Canvas y in CSS pixels.
+     * @param options Query options.
+     * @param options.layer ID of the vector layer to query.
+     * @param options.tolerance Radius of the square search window in CSS pixels. Defaults to 0.
+     * @returns Sorted, unique source feature indices. Empty when the map is not initialized, the window
+     * is off the canvas, the layer is not a visible vector layer, or the layer changed during the query.
+     * @throws The promise rejects if the coordinates are not finite, the tolerance is negative or not finite,
+     * or the map is in terrain mode.
      */
     async queryFeatures(x: number, y: number, { layer: id, tolerance = 0 }: QueryFeaturesOptions): Promise<number[]> {
         if (!this.canQueryFeatures(x, y, tolerance)) return [];
@@ -2296,7 +2504,19 @@ export class AutkMap {
         return this._layerManager.searchByLayerId(id) === layer ? features : [];
     }
 
-    /** Queries visible features in a streamed vector tile layer using canvas CSS pixels. */
+    /**
+     * Queries visible features in a streamed vector tile layer using canvas CSS pixels.
+     *
+     * @param x Canvas x in CSS pixels.
+     * @param y Canvas y in CSS pixels.
+     * @param options Query options.
+     * @param options.layer ID of the vector tile layer to query.
+     * @param options.tolerance Radius of the square search window in CSS pixels. Defaults to 0.
+     * @returns Feature hits. Empty when the map is not initialized, the window is off the canvas, the
+     * layer is not a visible vector tile layer, or the layer was removed or hidden during the query.
+     * @throws The promise rejects if the coordinates are not finite, the tolerance is negative or not finite,
+     * or the map is in terrain mode.
+     */
     async queryVectorTileFeatures(
         x: number, y: number, { layer: id, tolerance = 0 }: QueryFeaturesOptions,
     ): Promise<VectorTileFeatureHit[]> {
@@ -2312,18 +2532,34 @@ export class AutkMap {
             && isLayerVisible(layer.layerRenderInfo, this.visibilityZoom()) ? hits : [];
     }
 
-    /** Highlights features with matching IDs or configured feature identity property values. */
+    /**
+     * Highlights features with matching IDs or configured feature identity property values.
+     *
+     * IDs are compared as strings. The call replaces the previous selection.
+     *
+     * @param id ID of a vector tile layer. Other layers are ignored.
+     * @param features Feature IDs to highlight; an empty array clears the selection.
+     */
     setVectorTileSelection(id: string, features: readonly VectorTileFeatureId[]): void {
         const layer = this._layerManager.searchByLayerId(id);
         if (layer instanceof VectorTileLayer) layer.setFeatureSelection(features);
     }
 
-    /** Sets hidden features and per-feature colors on a streamed vector tile layer. */
+    /**
+     * Sets hidden features and per-feature colors on a streamed vector tile layer.
+     *
+     * IDs are compared as strings. The call replaces all previous overrides and applies
+     * to loaded and future tiles.
+     *
+     * @param id ID of a vector tile layer. Other layers are ignored.
+     * @param overrides Feature IDs to hide and colors by feature ID.
+     */
     setVectorTileFeatureOverrides(id: string, overrides: VectorTileFeatureOverrides): void {
         const layer = this._layerManager.searchByLayerId(id);
         if (layer instanceof VectorTileLayer) layer.setFeatureOverrides(overrides);
     }
 
+    /** Validates query arguments and reports whether the search window touches the canvas. */
     private canQueryFeatures(x: number, y: number, tolerance: number): boolean {
         if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(tolerance) || tolerance < 0) {
             throw new Error('Picking coordinates must be finite and tolerance must be nonnegative.');
@@ -2333,6 +2569,7 @@ export class AutkMap {
             && x - tolerance < this._renderer.cssWidth && y - tolerance < this._renderer.cssHeight;
     }
 
+    /** Renders one layer's picking pass and reads the source feature indices under the search window. */
     private async readFeatureIndices(
         layer: VectorLayer | SpriteLayer, x: number, y: number, tolerance: number, snapshot = false, clipLayerId?: string,
     ): Promise<number[]> {
@@ -2346,20 +2583,36 @@ export class AutkMap {
         return [...new Set(components.map(index => sourceComponents[index]?.featureIndex ?? index))].sort((a, b) => a - b);
     }
 
-    /** Highlights source feature indices in a collection loaded into a vector layer. */
+    /**
+     * Highlights source feature indices in a collection loaded into a vector layer.
+     *
+     * Every component built from a listed feature is selected, replacing the previous
+     * selection as {@link AutkMap.setSelection} does.
+     *
+     * @param id Layer identifier. Non-vector layers are ignored.
+     * @param features Feature indices in the loaded collection; an empty array clears the selection.
+     */
     setFeatureSelection(id: string, features: number[]): void {
         const layer = this._layerManager.searchByLayerId(id);
         if (!(layer instanceof VectorLayer) && !(layer instanceof SpriteLayer)) return;
         this.setSelection(id, this.featureComponentIndices(layer, features));
     }
 
-    /** Hides all components of the supplied collection feature indices. */
+    /**
+     * Hides all components of the supplied collection feature indices.
+     *
+     * Replaces the previous hidden set as {@link AutkMap.setSkipped} does.
+     *
+     * @param id Layer identifier. Non-vector layers are ignored.
+     * @param features Feature indices in the loaded collection; an empty array shows all features.
+     */
     setFeatureSkipped(id: string, features: readonly number[]): void {
         const layer = this._layerManager.searchByLayerId(id);
         if (!(layer instanceof VectorLayer) && !(layer instanceof SpriteLayer)) return;
         this.setSkipped(id, this.featureComponentIndices(layer, features));
     }
 
+    /** Maps source feature indices to the layer's component indices. */
     private featureComponentIndices(layer: VectorLayer | SpriteLayer, features: readonly number[]): number[] {
         if (features.length === 0) return [];
         const selected = new Set(features);
@@ -2896,6 +3149,7 @@ export class AutkMap {
         );
     }
 
+    /** Visibility, opacity, clip, and hidden-feature test used to draw a layer's labels. */
     private labelRenderState(layer: Layer, zoom: number | null): LabelRenderState {
         const { layerRenderInfo } = layer;
         const state: LabelRenderState = {
@@ -2920,6 +3174,7 @@ export class AutkMap {
         return state;
     }
 
+    /** Emits tile progress when the counts or the set of non-skipped tile layers changed since the last emission. */
     private publishTileProgress(): void {
         if (this._isDestroyed) return;
         const progress: TileProgress[] = [];

@@ -1,3 +1,16 @@
+/**
+ * @module ImageOverlayLayer
+ * Map layer that draws one image placed by its four corners.
+ *
+ * `AutkMap.loadImage` creates this layer through the layer manager. The image
+ * is fetched once and uploaded as a single texture, then drawn with the tile
+ * pipeline (`PipelineTiles`). To follow the map projection, the quadrilateral
+ * between the corners is split into a 32 by 32 grid: grid points are
+ * interpolated in longitude and latitude and then projected, so straight
+ * edges in WGS 84 may bend on the map. Vertex positions are kept in double
+ * precision and made relative to the map origin when the frame is built.
+ */
+
 import { isSupportedCrs, lonLatToCrs } from '@urban-toolkit/autk-core';
 import type { Camera } from '@urban-toolkit/autk-core';
 
@@ -16,12 +29,24 @@ export type ImageOverlayCoordinates = readonly [Coordinate, Coordinate, Coordina
 
 /** One image and its corners in WGS 84. */
 export interface ImageOverlaySource {
+    /** HTTP(S), root-relative, blob or `data:image/` URL of the image. */
     url: string;
+    /** Corners of the image on the map. */
     coordinates: ImageOverlayCoordinates;
+    /** Extra HTTP headers sent with the image request. */
     headers?: HeadersInit;
 }
 
-/** Projects the corners and rejects crossed or collapsed edges. */
+/**
+ * Projects the corners and rejects crossed or collapsed edges.
+ *
+ * @param coordinates Corners in WGS 84.
+ * @param crs Map CRS to project into.
+ * @returns The four projected corners, in input order.
+ * @throws When a corner is not a finite `[longitude, latitude]` within range,
+ * the CRS is unsupported, a corner cannot be projected, or the projected
+ * corners do not form a convex quadrilateral.
+ */
 export function projectImageOverlay(coordinates: ImageOverlayCoordinates, crs: string): readonly Coordinate[] {
     if (!Array.isArray(coordinates) || coordinates.length !== 4 || coordinates.some(coordinate =>
         !Array.isArray(coordinate) || coordinate.length !== 2 || !coordinate.every(Number.isFinite)
@@ -33,6 +58,7 @@ export function projectImageOverlay(coordinates: ImageOverlayCoordinates, crs: s
     if (points.some(point => !point.every(Number.isFinite))) {
         throw new Error('Image overlay corners are outside the map projection.');
     }
+    // Convex and non-degenerate when every turn between consecutive edges has the same sign.
     const crosses = points.map(([ax, ay], index) => {
         const [bx, by] = points[(index + 1) % 4]!;
         const [cx, cy] = points[(index + 2) % 4]!;
@@ -44,15 +70,27 @@ export function projectImageOverlay(coordinates: ImageOverlayCoordinates, crs: s
     return points;
 }
 
+/** Triangle grid covering the image. */
 interface ImageOverlayGrid {
+    /** Projected `x, y` pairs in the map CRS. */
     positions: Float64Array;
+    /** Texture `u, v` pairs, one per position. */
     texCoords: Float32Array;
     indices: Uint32Array;
 }
 
+// Grid cells per side of the image.
 const IMAGE_OVERLAY_DIVISIONS = 32;
 
-/** Interpolates image coordinates in WGS 84 and then projects the sampled grid. */
+/**
+ * Interpolates image coordinates in WGS 84 and then projects the sampled grid.
+ *
+ * @param coordinates Corners in WGS 84.
+ * @param crs Map CRS to project into.
+ * @returns The projected grid and its triangles.
+ * @throws When the corners are invalid (see {@link projectImageOverlay}) or a
+ * grid point cannot be projected.
+ */
 export function buildImageOverlayGrid(coordinates: ImageOverlayCoordinates, crs: string): ImageOverlayGrid {
     const corners = projectImageOverlay(coordinates, crs);
     const [topLeft, topRight, bottomRight, bottomLeft] = coordinates;
@@ -79,6 +117,7 @@ export function buildImageOverlayGrid(coordinates: ImageOverlayCoordinates, crs:
             texCoords[index + 1] = v;
         }
     }
+    // Use the corners projected once, as validated, for the grid's four corners.
     positions.set(corners[0]!, 0);
     positions.set(corners[1]!, divisions * 2);
     positions.set(corners[2]!, positions.length - 2);
@@ -93,6 +132,7 @@ export function buildImageOverlayGrid(coordinates: ImageOverlayCoordinates, crs:
     return { positions, texCoords, indices };
 }
 
+/** Builds a one-draw tile frame with positions relative to `origin`, as float32. */
 function imageOverlayFrame(grid: ImageOverlayGrid, origin: Coordinate, texture: TileTexture): TileFrame<TileTexture> {
     const { positions: world, texCoords, indices } = grid;
     const positions = new Float32Array(world.length);
@@ -109,12 +149,25 @@ function imageOverlayFrame(grid: ImageOverlayGrid, origin: Coordinate, texture: 
 /** A single RGB image, positioned on the map by its corners. */
 export class ImageOverlayLayer extends Layer {
     private readonly grid: ImageOverlayGrid;
+    /** Aborts the image request when the layer is destroyed. */
     private readonly controller = new AbortController();
     private pipeline: PipelineTiles | null = null;
     private texture: TileTexture | null = null;
+    /** Cached frame, rebuilt when the texture or map origin changes. */
     private frame: TileFrame<TileTexture> | null = null;
     private frameOrigin: Coordinate | null = null;
 
+    /**
+     * Validates the source and builds the projected grid. The image is not fetched until {@link load}.
+     *
+     * @param layerInfo Layer metadata.
+     * @param layerRenderInfo Render settings; `opacity` must be between 0 and 1.
+     * @param source Image URL, corners and request headers.
+     * @param crs Map CRS.
+     * @param getOrigin Returns the map's current origin in the map CRS.
+     * @throws When the URL scheme is not allowed, the opacity is out of range,
+     * or the corners are invalid.
+     */
     constructor(
         layerInfo: LayerInfo, layerRenderInfo: LayerRenderInfo,
         private readonly source: ImageOverlaySource, crs: string,
@@ -131,14 +184,26 @@ export class ImageOverlayLayer extends Layer {
         this.grid = buildImageOverlayGrid(source.coordinates, crs);
     }
 
+    /** Image overlays are drawn with their own colors. */
     override get supportsColorMap(): boolean { return false; }
 
+    /**
+     * Creates the tile pipeline that draws the image.
+     *
+     * @param renderer The map renderer.
+     */
     createPipeline(renderer: Renderer): void {
         const pipeline = new PipelineTiles(renderer);
         this.pipeline = pipeline;
         pipeline.build(this);
     }
 
+    /**
+     * Fetches the image and uploads it as the layer's texture.
+     *
+     * @throws When {@link createPipeline} has not run, the image cannot be
+     * fetched or decoded, or the layer is destroyed while loading.
+     */
     async load(): Promise<void> {
         const pipeline = this.pipeline;
         if (!pipeline) throw new Error('Image overlay pipeline is unavailable.');
@@ -156,6 +221,12 @@ export class ImageOverlayLayer extends Layer {
         }
     }
 
+    /**
+     * Draws the image once it has loaded and the map has an origin.
+     *
+     * @param camera The map camera.
+     * @param passEncoder The active render pass.
+     */
     renderPass(camera: Camera, passEncoder: GPURenderPassEncoder): void {
         const origin = this.getOrigin();
         if (!this.pipeline || !this.texture || !origin || origin.length < 2) return;
@@ -168,6 +239,7 @@ export class ImageOverlayLayer extends Layer {
         this.pipeline.renderFrame(camera, passEncoder, this.frame);
     }
 
+    /** Cancels a pending load and releases the texture and pipeline. */
     override destroy(): void {
         this.controller.abort();
         this.texture?.texture.destroy();

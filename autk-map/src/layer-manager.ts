@@ -151,7 +151,15 @@ export class LayerManager {
         return this._register(layer);
     }
 
-    /** Adds a layer of streamed vector meshes in the slot for its geometry type. */
+    /**
+     * Adds a layer of streamed vector meshes in the slot for its geometry type.
+     *
+     * @param layerInfo Layer identity; `typeLayer` must match `options.type`.
+     * @param layerRender Initial render configuration.
+     * @param options Vector tile source and tuning.
+     * @returns The created layer, or `null` when the id is already used.
+     * @throws If the layer constructor rejects the options.
+     */
     addVectorTileLayer(
         layerInfo: LayerInfo, layerRender: LayerRenderInfo, options: VectorTileLayerOptions,
     ): VectorTileLayer | null {
@@ -159,7 +167,16 @@ export class LayerManager {
         return this._register(new VectorTileLayer(layerInfo, layerRender, options, () => this._origin));
     }
 
-    /** Registers a georeferenced image in the raster imagery stack. */
+    /**
+     * Registers a georeferenced image in the raster imagery stack.
+     *
+     * @param layerInfo Layer identity.
+     * @param layerRender Initial render configuration.
+     * @param source Image URL, corner coordinates, and optional request headers.
+     * @param crs Workspace CRS the corners are projected to.
+     * @returns The created layer, or `null` when the id is already used.
+     * @throws If the URL, opacity, CRS, or corner coordinates are invalid.
+     */
     addImageLayer(
         layerInfo: LayerInfo, layerRender: LayerRenderInfo, source: ImageOverlaySource, crs: string,
     ): ImageOverlayLayer | null {
@@ -167,7 +184,16 @@ export class LayerManager {
         return this._register(new ImageOverlayLayer(layerInfo, layerRender, source, crs, () => this._origin));
     }
 
-    /** Adds a point density layer to the ordered stack. */
+    /**
+     * Adds a point density layer to the ordered stack.
+     *
+     * @param layerInfo Layer identity.
+     * @param layerRender Initial render configuration.
+     * @param options Heatmap points and styling.
+     * @param crs Workspace CRS the points are projected to.
+     * @returns The created layer, or `null` when the id is already used.
+     * @throws If the layer constructor rejects the options or points.
+     */
     addHeatmapLayer(
         layerInfo: LayerInfo, layerRender: LayerRenderInfo, options: LoadHeatmapParams, crs: string,
     ): HeatmapLayer | null {
@@ -226,7 +252,17 @@ export class LayerManager {
         this._rebuildLayerOrder();
     }
 
-    /** Replaces one layer in its original slot and restores it if building the replacement fails. */
+    /**
+     * Replaces one layer in its original slot and restores it if building the replacement fails.
+     *
+     * The old layer is unregistered while `build` runs. On success the replacement
+     * takes the old layer's position and the old layer is destroyed. On failure any
+     * layer `build` registered under the same id is removed and the old layer is restored.
+     *
+     * @param layer Registered layer to replace.
+     * @param build Registers the replacement under the same id.
+     * @throws If `layer` is not registered, `build` throws, or `build` registers no layer with the id.
+     */
     replaceLayer(layer: Layer, build: () => void): void {
         const index = this._added.indexOf(layer);
         if (index < 0) throw new Error(`Layer "${layer.layerInfo.id}" is no longer registered.`);

@@ -1,3 +1,22 @@
+/**
+ * @module GeoZarrTileSource
+ * Raster tile source that reads named bands from a GeoZarr group.
+ *
+ * `createGeoZarrTileSource` returns a `CustomTileSource` for
+ * `AutkMap.loadTiles`. It opens the group with `zarrita`, imported on first
+ * use, trying Zarr v3 and then v2. Resolution levels come from the group's
+ * multiscales metadata, or the group itself is the only level. Each level's
+ * grid comes from a shared bounding box or a per-level axis-aligned affine
+ * transform.
+ *
+ * For each XYZ tile the source picks the coarsest level that is at least as
+ * fine as the tile's pixels, maps tile pixels to source pixels (reprojecting
+ * from Web Mercator when needed) and fetches only the chunks those pixels
+ * fall in. Decoded chunks are kept in a small LRU cache shared by all tiles of
+ * the source. Tiles carry the resampled band values as raw samples for GPU
+ * coloring and identify.
+ */
+
 import { createCoordinateTransform, isSupportedCrs, lonLatToCrs, reprojectBounds } from '@urban-toolkit/autk-core';
 import type { Array as ZarrArray, Attributes, Chunk, DataType, NumberDataType } from 'zarrita';
 
@@ -11,11 +30,13 @@ import type { RasterBounds, RasterRange } from './tiled-raster-utils';
 
 /** A Zarr group with named two-dimensional numeric arrays and regular spatial grids. */
 export interface GeoZarrTileSourceOptions extends Omit<CustomTileSource, 'loadTile' | 'identify' | 'theme'> {
+    /** HTTP(S) or root-relative URL of the Zarr group. */
     url: string;
     /** Array names in output order; each resolution level must contain these bands. */
     bands: readonly string[];
     /** Overrides the CRS in the group's geospatial metadata. */
     crs?: string;
+    /** Extra HTTP headers sent with each store request. */
     headers?: HeadersInit;
     /** One display range per band. A null entry uses metadata or the array's numeric data type. */
     ranges?: readonly (RasterRange | null)[];
@@ -27,36 +48,46 @@ export interface GeoZarrTileSourceOptions extends Omit<CustomTileSource, 'loadTi
     signal?: AbortSignal;
 }
 
+/** A resolution level as declared in the group attributes. */
 interface LevelMetadata {
+    /** Group-relative path of the level; empty for the group itself. */
     path: string;
     bounds?: RasterBounds;
     transform?: readonly number[];
     crs?: string;
 }
 
+/** One band array at one level. */
 interface Band {
     array: ZarrArray<NumberDataType>;
+    /** Array dimension index of the spatial rows. */
     row: number;
+    /** Array dimension index of the spatial columns. */
     column: number;
     noData: number | null;
 }
 
+/** An opened resolution level and its grid in the source CRS. */
 interface Level {
     bands: readonly Band[];
     width: number;
     height: number;
+    /** Grid origin: the outer corner of pixel (0, 0). */
     x: number;
     y: number;
+    /** Signed pixel size along columns and rows. */
     dx: number;
     dy: number;
     bounds: RasterBounds;
 }
 
+/** Source row and column for each tile pixel; a row of -1 means no source pixel. */
 interface PixelMap {
     rows: Float64Array;
     columns: Float64Array;
 }
 
+/** The part of a tile covered by one source footprint, in Web Mercator. */
 interface RasterOverlap {
     bounds: RasterBounds;
     longitudeOffset: number;
@@ -70,6 +101,16 @@ const MAX_CACHED_BYTES = 16 * 1024 * 1024;
  * Opens named bands from a GeoZarr v2/v3 group. The spatial metadata may declare
  * a bounding box shared by a multiscales layout, or per-level axis-aligned
  * affine transforms. Each XYZ tile requests only chunks used by its pixels.
+ *
+ * Without `colorBands`, the image shows band 0 as grayscale when there are
+ * fewer than three bands, and bands 0-2 as RGB otherwise.
+ *
+ * @param options Group URL, band names, display options and common tile source options.
+ * @returns A custom tile source whose tiles include raw band samples.
+ * @throws When the build excludes advanced tile sources, the URL, band names,
+ * ranges, no-data values or `colorBands` are invalid, `options.signal`
+ * aborts, the group cannot be opened, or its levels, arrays or CRS cannot be
+ * used.
  */
 export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions): Promise<CustomTileSource> {
     if (!ADVANCED_TILE_SOURCES) throw new Error('GeoZarr sources require the ESM or CJS build.');
@@ -90,6 +131,8 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
     }
     options.signal?.throwIfAborted();
     const zarr = await import('zarrita');
+    // The caller's signal cancels store requests only while the source opens;
+    // tile reads afterwards use their own signals.
     let openingSignal = options.signal;
     const extraHeaders = new Headers(options.headers);
     const remote = new zarr.FetchStore(new URL(options.url, globalThis.location?.href), {
@@ -135,6 +178,7 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
         openingSignal = undefined;
     }
     options.signal?.throwIfAborted();
+    // Coarsest first, so the first level fine enough for a tile is also the cheapest.
     levels.sort((a, b) => Math.abs(b.dx * b.dy) - Math.abs(a.dx * a.dy));
     const finest = levels[levels.length - 1]!;
     const ranges = finest.bands.map((band, index) => displayRange(band.array, options.ranges?.[index]));
@@ -143,6 +187,7 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
     const footprints = crs === 'EPSG:4326' ? geographicRasterFootprints(bounds) : undefined;
     const geographic = footprints ? unionGeographicRasterBounds(footprints.map(part => part.bounds))
         : reprojectBounds(bounds, crs, 'EPSG:4326');
+    // Web Mercator areas that may hold data, used to skip tiles outside the source.
     const envelopes = footprints?.map(({ mercator, longitudeOffset }) => ({ bounds: mercator, longitudeOffset })) ?? [{
         bounds: fromMercator ? [
             ...lonLatToCrs('EPSG:3857', geographic[0], geographic[1]),
@@ -171,6 +216,7 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
             if (!overlaps.length) return null;
             const mx = (tileBounds[2] - tileBounds[0]) / size;
             const my = (tileBounds[3] - tileBounds[1]) / size;
+            // Tile pixel size in source units, estimated from each overlap's projected extent.
             let sourceDx = Infinity, sourceDy = Infinity;
             for (const { bounds: overlap } of overlaps) {
                 const projected = fromMercator ? reprojectBounds(overlap, 'EPSG:3857', crs) : overlap;
@@ -197,11 +243,13 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
     return source;
 }
 
+/** True for a relative path of nonempty segments that are not `.` or `..` and contain no `\`, `?`, `#` or `%`. */
 function isRelativeZarrPath(path: unknown): path is string {
     return typeof path === 'string' && path.split('/').every(segment =>
         segment.length > 0 && segment !== '.' && segment !== '..' && !/[\\?#%]/.test(segment));
 }
 
+/** The value as an attribute object, or an empty object when it is not one. */
 function record(value: unknown): Attributes {
     return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Attributes : {};
 }
@@ -217,6 +265,10 @@ function rasterBounds(value: unknown): RasterBounds | undefined {
     return [values[0], values[1], values[2], values[3]];
 }
 
+/**
+ * Lists the resolution levels from `multiscales.layout`, from the first
+ * `multiscales[].datasets`, or, without either, the group itself.
+ */
 function readLevels(attrs: Attributes): LevelMetadata[] {
     const multi = attrs.multiscales;
     const layout = record(multi).layout;
@@ -240,6 +292,7 @@ function readLevels(attrs: Attributes): LevelMetadata[] {
     });
 }
 
+/** Checks a level's band arrays and derives its grid from the transform or bounding box. */
 function buildLevel(
     metadata: LevelMetadata, arrays: readonly ZarrArray<DataType>[], dimensions: unknown,
     noData?: readonly (number | null)[],
@@ -250,6 +303,7 @@ function buildLevel(
             throw new Error(`GeoZarr band '${array.path}' must be a nonempty two-dimensional numeric array.`);
         }
         const attributes = record(array.attrs);
+        // Locate the declared spatial dimensions by name; otherwise assume [row, column].
         const names = array.dimensionNames ?? attributes._ARRAY_DIMENSIONS;
         const row = Array.isArray(dimensions) && dimensions.length === 2 && Array.isArray(names) ? names.indexOf(dimensions[0]) : 0;
         const column = Array.isArray(dimensions) && dimensions.length === 2 && Array.isArray(names) ? names.indexOf(dimensions[1]) : 1;
@@ -281,6 +335,10 @@ function buildLevel(
     };
 }
 
+/**
+ * Picks the CRS from the override or the group metadata. Without a declared
+ * CRS, bounds that fit [-180, 180] or [0, 360] by [-90, 90] are taken as WGS 84.
+ */
 function readCrs(attrs: Attributes, metadata: LevelMetadata[], levels: Level[], override?: string): string {
     const declared = override ?? attrs['proj:code'] ?? attrs['proj:wkt2'] ?? attrs.crs ?? metadata.find(level => level.crs)?.crs ??
         attrs.spatial_ref ?? attrs.proj4 ?? attrs.proj4_params;
@@ -298,6 +356,7 @@ function unionBounds(bounds: readonly RasterBounds[]): RasterBounds {
     ];
 }
 
+/** Display range from the override, then `valid_range` or `valid_min`/`valid_max`, then the data type. */
 function displayRange(array: ZarrArray<NumberDataType>, override?: RasterRange | null): RasterRange {
     const attrs = record(array.attrs);
     const metadata = numericArray(attrs.valid_range, 2) ?? numericArray([attrs.valid_min, attrs.valid_max], 2);
@@ -310,6 +369,7 @@ function displayRange(array: ZarrArray<NumberDataType>, override?: RasterRange |
     return integer[1] ? [0, 2 ** bits - 1] : [-(2 ** (bits - 1)), 2 ** (bits - 1) - 1];
 }
 
+/** Finds the level pixel under the center of each tile pixel. */
 function mapPixels(
     level: Level, tile: RasterBounds, overlaps: readonly RasterOverlap[], size: number,
     project?: ReturnType<typeof createCoordinateTransform>,
@@ -338,6 +398,10 @@ function mapPixels(
     return { rows, columns };
 }
 
+/**
+ * Reads one band for the mapped tile pixels. Pixels are grouped by chunk, and
+ * chunks are fetched in batches of MAX_PARALLEL_CHUNKS unless cached.
+ */
 async function readBand(band: Band, pixels: PixelMap, signal: AbortSignal, cache: ChunkCache): Promise<Float32Array> {
     const { array, row, column } = band;
     const chunkRows = array.chunks[row]!;
@@ -380,7 +444,10 @@ async function readBand(band: Band, pixels: PixelMap, signal: AbortSignal, cache
     return output;
 }
 
-/** Shares completed chunks between nearby XYZ tiles without coupling their cancellation. */
+/**
+ * Shares completed chunks between nearby XYZ tiles without coupling their cancellation.
+ * Least recently used chunks are evicted past MAX_CACHED_CHUNKS or MAX_CACHED_BYTES.
+ */
 class ChunkCache {
     private readonly chunks = new Map<string, Chunk<NumberDataType>>();
     private bytes = 0;

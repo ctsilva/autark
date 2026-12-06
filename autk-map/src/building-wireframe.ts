@@ -1,9 +1,27 @@
+/**
+ * @module BuildingWireframe
+ * Line indices outlining the visible edges of 3D building meshes.
+ *
+ * Building meshes are triangulated, so a plain wireframe would show every
+ * diagonal across flat walls and roofs. `buildingWireframeIndices` keeps only
+ * the edges that outline the shape: edges used by one triangle (open borders)
+ * and edges where the adjoining triangles are not coplanar (creases). The
+ * triangle picking and SSAO pipelines draw the result as a line list.
+ */
+
 import type { VectorLayer } from './layer-vector';
 
 type Normal = readonly [number, number, number];
+/** Results keyed by the mesh's index array, so a new array triggers a rebuild. */
 const cached = new WeakMap<Uint32Array, Uint32Array<ArrayBuffer>>();
 
-/** Keeps exterior edges and creases, discarding shared coplanar triangulation edges. */
+/**
+ * Keeps exterior edges and creases, discarding shared coplanar triangulation edges.
+ * Edges are matched by vertex position, not index, and only within a component.
+ * Degenerate triangles are ignored.
+ * @param mesh Layer whose `position` (xyz per vertex), `indices` and cumulative component triangle counts are read.
+ * @returns Vertex index pairs for a line list. The same array is returned for the same `indices`.
+ */
 export function buildingWireframeIndices(mesh: VectorLayer): Uint32Array<ArrayBuffer> {
     const previous = cached.get(mesh.indices);
     if (previous) return previous;
@@ -30,6 +48,7 @@ export function buildingWireframeIndices(mesh: VectorLayer): Uint32Array<ArrayBu
                 } else {
                     edge.shared = true;
                     const dot = normal[0] * edge.normal[0] + normal[1] * edge.normal[1] + normal[2] * edge.normal[2];
+                    // Compared with the edge's first triangle. Opposite normals on the same plane count as coplanar.
                     edge.crease ||= Math.abs(dot) < 1 - 1e-6;
                 }
             }

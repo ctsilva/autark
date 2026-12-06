@@ -1,3 +1,21 @@
+/**
+ * @module VectorTileMesh
+ * Decodes one Mapbox Vector Tile into render-ready layer data.
+ *
+ * `decodeVectorTile` reads the selected source layers, keeps the features of
+ * one geometry family, and builds the same point, polyline or triangle data
+ * the vector layers draw. Coordinates are converted from tile units to Web
+ * Mercator, then to the map CRS when it differs, relative to the map origin.
+ * Geometry is clipped to the tile's own square, so the buffer that MVT tiles
+ * carry beyond their edges is not drawn twice where neighboring tiles meet;
+ * polygon outlines also drop the segments that lie on the tile edge.
+ *
+ * Each feature keeps its properties and an identity (the `featureIdProperty`
+ * value or the MVT ID), so the layer can match the parts of one feature
+ * across tiles and zoom levels. The decoder worker runs this module; the
+ * main thread loads it only as a fallback when the worker cannot decode a tile.
+ */
+
 import type { VectorTileLayer } from '@mapbox/vector-tile';
 import { classifyRings } from '@mapbox/vector-tile';
 import {
@@ -13,25 +31,38 @@ import type { LayerData } from './types-layers';
 import type { VectorTileFeatureHit, VectorTileFeatureId, VectorTileGeometry } from './vector-tile-source';
 
 type Point = [number, number];
+/** Converts a point in tile units to map coordinates relative to the origin. */
 type Project = (point: Point) => Point;
 
+/** What to decode from a tile and how to place it on the map. */
 export interface VectorTileDecodeOptions {
+    /** Address of the tile, used to place its coordinates. */
     tile: TileIndex;
+    /** Source layer to read. Omit to read all source layers. */
     sourceLayer?: string;
+    /** Geometry family to keep. */
     type: VectorTileGeometry;
+    /** Map origin, subtracted from every coordinate. */
     origin: readonly [number, number];
+    /** Map CRS to project to. */
     crs: string;
+    /** Numeric feature property copied into the thematic values. A `properties.` prefix is ignored. */
     property?: string;
+    /** Feature property to use as the feature ID instead of the MVT ID. */
     featureIdProperty?: string;
 }
 
+/** Decoded geometry of one tile with the metadata of its features. */
 export interface VectorTileMesh {
+    /** Geometry, components and thematic values, in the form the vector layers take. */
     data: LayerData;
     /** Metadata indexed by the component's original feature index in this mesh. */
     features: VectorTileFeatureHit[];
+    /** Extent of the projected coordinates, relative to the origin. Absent when the tile had no matching features. */
     bounds?: [minX: number, minY: number, maxX: number, maxY: number];
 }
 
+/** MVT geometry type codes: 1 point, 2 line string, 3 polygon. */
 const mvtTypes: Record<VectorTileGeometry, 1 | 2 | 3> = { points: 1, polylines: 2, polygons: 3 };
 
 function inTile([x, y]: Point, extent: number): boolean {
@@ -63,11 +94,13 @@ function clipSegment(a: Point, b: Point, extent: number): [Point, Point] | undef
     ];
 }
 
+/** Whether a segment runs along one edge of the tile, where it is a clipping artifact rather than a real outline. */
 function onSameTileEdge(a: Point, b: Point, extent: number): boolean {
     return (a[0] === b[0] && (a[0] === 0 || a[0] === extent)) ||
         (a[1] === b[1] && (a[1] === 0 || a[1] === extent));
 }
 
+/** Clips paths to the tile, splitting a path wherever it leaves the tile (and, for borders, wherever it runs along an edge). */
 function clipPaths(paths: Point[][], extent: number, border: boolean): Point[][] {
     const clipped: Point[][] = [];
 
@@ -116,6 +149,10 @@ function clipTriangle(vertices: Point[], extent: number): Point[] {
     return vertices;
 }
 
+/**
+ * Projects a triangulated polygon mesh, clipping triangles that extend past the tile.
+ * Triangles that are fully inside keep shared vertices; clipped ones are fanned with new vertices.
+ */
 function polygonMesh(mesh: LayerGeometry, extent: number, project: Project): LayerGeometry {
     const points: Point[] = [];
     const indices = mesh.indices ?? new Uint32Array(0);
@@ -152,6 +189,7 @@ function polygonMesh(mesh: LayerGeometry, extent: number, project: Project): Lay
     return { ...mesh, position: new Float32Array(position), indices: new Uint32Array(clippedIndices) };
 }
 
+/** Triangulates polygons in tile units, then clips and projects their fills and outlines. */
 function polygonData(collection: FeatureCollection, extent: number, project: Project): LayerData {
     const [geometry, components] = TriangulatorPolygons.buildMesh(collection, [0, 0]);
     const data: LayerData = { geometry: [], components: [], border: [], borderComponents: [] };
@@ -168,6 +206,7 @@ function polygonData(collection: FeatureCollection, extent: number, project: Pro
     const border: LayerBorder[] = data.border!;
     for (const component of components) {
         const meshes = meshByFeature.get(component.featureIndex);
+        // Skip features whose fill lies entirely outside the tile.
         if (!meshes) continue;
         data.geometry.push(...meshes);
         data.components.push({
@@ -193,11 +232,24 @@ function polygonData(collection: FeatureCollection, extent: number, project: Pro
     return data;
 }
 
-/** Render-ready geometry and identity for the selected Web Mercator tile layers. */
+/**
+ * Render-ready geometry and identity for the selected Web Mercator tile layers.
+ *
+ * When `sourceLayer` is omitted, every source layer is read, their meshes are
+ * merged into one, and each feature records its source layer and a
+ * `selectionId`.
+ *
+ * @param bytes Uncompressed MVT bytes.
+ * @param options Tile, source layer, geometry family and projection.
+ * @returns The decoded mesh. Its feature list is indexed by component `featureIndex`.
+ * @throws When the tile is malformed, a source layer's extent is not positive,
+ * or projecting to the CRS fails.
+ */
 export function decodeVectorTile(bytes: ArrayBuffer, options: VectorTileDecodeOptions): VectorTileMesh {
     const selected = Object.entries(readMvt(bytes).layers).filter(([name]) => options.sourceLayer === undefined || name === options.sourceLayer);
     let originalIds: ReturnType<typeof readMvtFeatureIds> | undefined;
     const meshes = selected.map(([name, layer]) => decodeSourceLayer(layer, options, (index, value) => {
+        // IDs above 2^53 lose precision as numbers; reread them as strings, once per tile.
         if (value === undefined || Number.isSafeInteger(value)) return value;
         originalIds ??= readMvtFeatureIds(bytes);
         return originalIds.get(name)?.get(index);
@@ -258,6 +310,10 @@ function concatenate(arrays: Float32Array[]): Float32Array {
     return output;
 }
 
+/**
+ * Decodes the features of one source layer that match the requested geometry family.
+ * `nativeId` maps a feature's index and MVT ID to the ID to report.
+ */
 function decodeSourceLayer(
     layer: VectorTileLayer, options: VectorTileDecodeOptions,
     nativeId: (index: number, value?: number) => VectorTileFeatureId | undefined,
@@ -275,6 +331,7 @@ function decodeSourceLayer(
 
     const project = ([x, y]: Point): Point => {
         const mercatorX = minX + (maxX - minX) * x / extent;
+        // Tile y grows downward; Mercator y grows northward.
         const mercatorY = maxY - (maxY - minY) * y / extent;
         const world = options.crs === 'EPSG:3857' ? [mercatorX, mercatorY] :
             lonLatToCrs(options.crs, ...crsToLonLat('EPSG:3857', mercatorX, mercatorY));
@@ -292,6 +349,7 @@ function decodeSourceLayer(
         const paths = feature.loadGeometry();
         let geometry: Geometry;
         if (options.type === 'points') {
+            // Half-open bounds, so a point on a shared edge belongs to only one tile.
             const coordinates = paths.flat().filter(({ x, y }) => x >= 0 && y >= 0 && x < extent && y < extent)
                 .map(({ x, y }) => project([x, y]));
             if (coordinates.length === 0) continue;
@@ -302,10 +360,12 @@ function decodeSourceLayer(
             if (coordinates.length === 0) continue;
             geometry = { type: 'MultiLineString', coordinates };
         } else {
+            // Polygons are clipped after triangulation, in polygonData.
             const coordinates = classifyRings(paths).map(polygon => polygon.map(ring => ring.map(({ x, y }) => [x, y])));
             if (coordinates.length === 0) continue;
             geometry = { type: 'MultiPolygon', coordinates };
         }
+        // Prefer the configured ID property when it holds a string or finite number.
         const propertyId = options.featureIdProperty === undefined ? undefined : feature.properties[options.featureIdProperty];
         const id = typeof propertyId === 'string' || (typeof propertyId === 'number' && Number.isFinite(propertyId))
             ? propertyId : nativeId(i, feature.id);
@@ -339,6 +399,7 @@ function decodeSourceLayer(
     if (property !== undefined) {
         data.thematic = data.components.map(({ featureIndex }) => {
             const value = features[featureIndex].properties[property];
+            // Values that become infinite as 32-bit floats are marked invalid.
             return typeof value === 'number' && Number.isFinite(Math.fround(value)) ? { value, valid: 1 } : { value: 0, valid: 0 };
         });
     }

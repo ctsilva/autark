@@ -89,25 +89,38 @@ export interface MapEventRecord extends Record<string, unknown> {
 
 /** Payloads supplied by the map for its runtime events. */
 export interface MapRuntimeEventRecord extends Record<string, unknown> {
+    /** Whether the user or an API call moved the camera. */
     [MapRuntimeEvent.VIEW_CHANGE]: MapViewEventData;
+    /** Whether the user or an API call finished moving the camera. */
     [MapRuntimeEvent.VIEW_SETTLED]: MapViewEventData;
+    /** Click position in canvas CSS pixels from the top-left corner. */
     [MapRuntimeEvent.POINTER_CLICK]: { x: number; y: number };
+    /** Reason and message reported by the WebGPU device-lost promise. */
     [MapRuntimeEvent.DEVICE_LOST]: { reason: GPUDeviceLostReason; message: string };
+    /** One entry per raster tile layer that is not skipped, in layer order. */
     [MapRuntimeEvent.TILE_PROGRESS]: readonly TileProgress[];
+    /** Failing layer, error message, and whether the tile will not be retried. */
     [MapRuntimeEvent.LAYER_ERROR]: { layerId: string; message: string; permanent: boolean };
+    /** Number of frames rendered so far. */
     [MapRuntimeEvent.RENDER]: { frameCount: number };
 }
 
 /** Current raster tile coverage for one visible layer. */
 export interface TileProgress {
+    /** ID of the raster tile layer. */
     layerId: string;
+    /** Tiles in the layer's current selection. */
     total: number;
+    /** Selected tiles drawn with their own image. */
     ready: number;
+    /** Selected tiles drawn with an ancestor's image while their own loads. */
     fallback: number;
+    /** True when no tile requests are active, queued, or waiting to retry. */
     idle: boolean;
 }
 
 /** The origin of a view change, for consumers that synchronize multiple maps. */
 export interface MapViewEventData {
+    /** `'user'` for pointer, wheel, and keyboard navigation; `'api'` for view method calls and viewport resizes. */
     source: 'user' | 'api';
 }

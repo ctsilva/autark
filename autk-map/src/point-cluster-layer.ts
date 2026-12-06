@@ -1,3 +1,22 @@
+/**
+ * @module PointClusterLayer
+ * Groups geographic points into clusters on screen and draws them as a points layer.
+ *
+ * `PointClusterLayer` owns an ordinary points layer that it loads into the map
+ * under its id. Points are grouped greedily in source order: each point joins
+ * the nearest cluster whose first point lies within the radius on screen, or
+ * starts a new cluster. A grid of radius-sized screen cells limits that search
+ * to the neighbouring cells. Each cluster is drawn at the mean position of its
+ * points, larger than a single point, and can be labelled with its count.
+ *
+ * Grouping depends on the view, so it runs again in an animation frame after
+ * the view settles, or after a short quiet period following a view change. The
+ * map layer is only replaced when the groups change. Points that cannot be
+ * projected to the screen are left out until the next grouping. If the map
+ * layer under the id is removed or replaced by another, the instance destroys
+ * itself at the next regroup.
+ */
+
 import type { Feature, FeatureCollection, Point } from 'geojson';
 
 import type { Layer } from './layer';
@@ -5,6 +24,7 @@ import type { LayerLabelStyle } from './label-overlay';
 import type { AutkMap } from './map';
 import { MapRuntimeEvent } from './types-events';
 
+/** Options for {@link PointClusterLayer}. */
 export interface PointClusterOptions {
     /** Maximum displayed distance from a cluster's first point. Defaults to 40 CSS pixels. */
     radius?: number;
@@ -16,27 +36,49 @@ export interface PointClusterOptions {
     clusterSize?: number;
 }
 
+/** A screen position in CSS pixels. */
 type XY = [number, number];
+/** A cluster being built: screen position of its first point and the source indices of its members. */
 interface Group { anchor: XY; indices: number[] }
+// Cells are one radius wide, so any first point within the radius lies in the 3x3 block of cells around the point.
 const neighborOffsets = [-1, 0, 1];
+/** Delay after the last view change before regrouping when no settle event arrives. */
 const viewQuietMs = 120;
 
 /** Groups a geographic point collection in screen space and draws it as an ordinary point layer. */
 export class PointClusterLayer {
     private points: Feature<Point>[];
+    /** Source point indices of each displayed feature, in feature order. */
     private members: number[][] = [];
+    /** The map layer this instance loaded. A different layer under the id means it was removed or replaced. */
     private layer: Layer;
     private radius: number;
     private readonly pointSize: number;
     private readonly clusterSize: number;
+    /** Selected source point indices. */
     private selected = new Set<number>();
     private label?: LayerLabelStyle;
+    /** Pending regroup animation frame. */
     private frame: number | undefined;
+    /** Fallback regroup timer started by view changes. */
     private viewTimer: ReturnType<typeof setTimeout> | undefined;
     private readonly removeDestroyListener: () => void;
     private destroyed = false;
 
-    /** Initialize the map before creating this layer. Grouping starts once the view is available. */
+    /**
+     * Initialize the map before creating this layer. Grouping starts once the view is available.
+     *
+     * Loads a points layer under `id` and keeps it grouped as the view changes.
+     * The instance destroys itself when the map is destroyed.
+     *
+     * @param map Initialized map that will hold the layer.
+     * @param id Layer id for the map layer.
+     * @param collection Source points in WGS 84 longitude/latitude. The features are copied.
+     * @param options Clustering radius, symbol sizes and count label style.
+     * @throws When the map is not initialized, the radius is negative or not
+     * finite, a feature is not a finite geographic Point, or the map cannot
+     * load the layer.
+     */
     constructor(
         private readonly map: AutkMap,
         private readonly id: string,
@@ -62,7 +104,15 @@ export class PointClusterLayer {
         this.removeDestroyListener = map.onDestroy(() => this.destroy());
     }
 
-    /** Replaces the geographic source features while keeping the map layer ID and style. */
+    /**
+     * Replaces the geographic source features while keeping the map layer ID and style.
+     *
+     * Clears the selection. Does nothing after `destroy`.
+     *
+     * @param collection New source points in WGS 84 longitude/latitude. The features are copied.
+     * @throws When a feature is not a finite geographic Point, or the map
+     * layer update fails. The previous points and selection are kept.
+     */
     setData(collection: FeatureCollection<Point>): void {
         if (this.destroyed) return;
         const points = copyPoints(collection);
@@ -79,30 +129,50 @@ export class PointClusterLayer {
         }
     }
 
-    /** Sets the clustering radius in displayed pixels. Zero draws each point separately. */
+    /**
+     * Sets the clustering radius in displayed pixels. Zero draws each point separately.
+     *
+     * @param radius Radius in CSS pixels.
+     * @throws When the radius is negative or not finite.
+     */
     setRadius(radius: number): void {
         if (this.destroyed) return;
         this.radius = validateRadius(radius);
         this.update();
     }
 
-    /** Resolves a feature index from queryFeatures to the original points in that symbol. */
+    /**
+     * Resolves a feature index from queryFeatures to the original points in that symbol.
+     *
+     * @param featureIndex Index of the displayed feature.
+     * @returns Copies of the source points, or an empty array for an unknown index.
+     */
     getMembers(featureIndex: number): Feature<Point>[] {
         return (this.members[featureIndex] ?? []).map(index => structuredClone(this.points[index]));
     }
 
-    /** Resolves a displayed symbol to indices in the current source point collection. */
+    /**
+     * Resolves a displayed symbol to indices in the current source point collection.
+     *
+     * @param featureIndex Index of the displayed feature.
+     * @returns A copy of the source indices, or an empty array for an unknown index.
+     */
     getMemberIndices(featureIndex: number): readonly number[] {
         return this.members[featureIndex]?.slice() ?? [];
     }
 
-    /** Highlights clusters containing the given source indices, including after reclustering. */
+    /**
+     * Highlights clusters containing the given source indices, including after reclustering.
+     *
+     * @param members Indices into the current source point collection. An empty list clears the selection.
+     */
     setSelection(members: readonly number[]): void {
         if (this.destroyed) return;
         this.selected = new Set(members);
         this.applySelection();
     }
 
+    /** Stops regrouping and removes the map layer if it is still the one this instance loaded. Later calls do nothing. */
     destroy(): void {
         if (this.destroyed) return;
         this.destroyed = true;
@@ -131,6 +201,7 @@ export class PointClusterLayer {
         });
     };
 
+    /** Sets the count labels. Label setup is asynchronous; if the groups changed meanwhile, the labels are set again. */
     private prepareLabels(collection: FeatureCollection<Point>): void {
         if (!this.label) return;
         const current = this.members;
@@ -141,6 +212,7 @@ export class PointClusterLayer {
         }).catch(error => console.warn('Could not display point cluster counts.', error));
     }
 
+    /** Regroups the points and replaces the layer's features when the groups changed or `force` is set. */
     private update(force = false): void {
         if (this.map.layerManager.searchByLayerId(this.id) !== this.layer) {
             this.destroy();
@@ -156,6 +228,7 @@ export class PointClusterLayer {
         if (this.selected.size) this.applySelection();
     }
 
+    /** Selects every displayed feature that contains a selected source point. */
     private applySelection(): void {
         if (this.map.layerManager.searchByLayerId(this.id) !== this.layer) return;
         const selected: number[] = [];
@@ -167,6 +240,7 @@ export class PointClusterLayer {
         this.map.setFeatureSelection(this.id, selected);
     }
 
+    /** Groups the projected points in source order. Returns the source indices of each group. */
     private groups(): number[][] {
         if (this.radius === 0) return this.points.map((_, index) => [index]);
         const cells = new Map<string, Group[]>();
@@ -204,12 +278,14 @@ export class PointClusterLayer {
         return groups.map(group => group.indices);
     }
 
+    /** Builds the displayed features. Singletons keep their source properties and position; clusters are placed at the mean of their members. */
     private collection(members: number[][]): FeatureCollection<Point> {
         return {
             type: 'FeatureCollection',
             features: members.map(indices => {
                 const anchor = this.points[indices[0]];
                 const origin = anchor.geometry.coordinates[0];
+                // Longitudes are averaged as offsets from the first point so a cluster across the antimeridian is not placed on the far side of the globe.
                 const [lon, lat] = indices.reduce(([x, y], index) => {
                     const [longitude, latitude] = this.points[index].geometry.coordinates;
                     const delta = ((longitude - origin + 540) % 360) - 180;
@@ -230,16 +306,19 @@ export class PointClusterLayer {
         };
     }
 
+    /** Per-feature point sizes: `clusterSize` for clusters, `pointSize` for singletons. */
     private sizes(members: number[][]) {
         return { pointSize: Float32Array.from(members, indices => indices.length > 1 ? this.clusterSize : this.pointSize) };
     }
 }
 
+/** Returns the radius, or throws when it is negative or not finite. */
 function validateRadius(radius: number): number {
     if (!Number.isFinite(radius) || radius < 0) throw new Error('Cluster radius must be finite and nonnegative.');
     return radius;
 }
 
+/** Deep-copies the features. Throws unless each is a Point with finite longitude within ±180 and latitude within ±90. */
 function copyPoints({ features }: FeatureCollection<Point>): Feature<Point>[] {
     return features.map(feature => {
         const coordinates = feature.geometry?.coordinates;

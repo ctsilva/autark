@@ -1,5 +1,20 @@
+/**
+ * @module VectorTileBuffers
+ * Lists the typed-array buffers that hold a decoded vector tile mesh.
+ *
+ * The decoder worker passes this list as the transfer list when it posts a
+ * mesh back, and the vector tile layer sums the byte lengths to estimate the
+ * memory each cached tile uses.
+ */
+
 import type { LayerData } from './types-layers';
 
+/**
+ * Collects the underlying buffers of every typed array in decoded layer data.
+ *
+ * @param data Geometry, borders, point instances and polyline attributes of one tile.
+ * @returns The buffers, in no particular order.
+ */
 export function vectorTileBuffers(data: LayerData): ArrayBufferLike[] {
     const buffers: ArrayBufferLike[] = [];
     for (const mesh of data.geometry) {

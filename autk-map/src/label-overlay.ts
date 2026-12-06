@@ -1,3 +1,21 @@
+/**
+ * @module LabelOverlay
+ * Text labels for vector layers, drawn on a 2D canvas above the map.
+ *
+ * The map creates one `LabelOverlay` the first time a layer asks for labels
+ * (the module is loaded on demand), and calls `render` after each frame. For
+ * every feature the overlay reads the label text from a property and picks one
+ * anchor: the point itself, the middle of the longest line, or an interior
+ * point of the largest polygon. The anchors are computed once when a layer's
+ * labels are set; each render only projects them with the current camera.
+ *
+ * Labels go on a separate transparent canvas placed over the map canvas, which
+ * ignores pointer events and is created only while some layer has labels. A
+ * label is skipped when its box overlaps one already drawn in the same frame.
+ * Labels on lines are drawn glyph by glyph along the projected line, unless the
+ * layer asks for horizontal placement.
+ */
+
 import type { Camera } from '@urban-toolkit/autk-core';
 import type { FeatureCollection, Geometry, Position } from 'geojson';
 import type { LayerClipBounds } from './api';
@@ -13,28 +31,44 @@ export interface LayerLabelStyle {
     font?: string;
     /** Font size in CSS pixels. Defaults to 13. */
     fontSize?: number;
+    /** CSS text color. Defaults to `#222`. */
     fillColor?: string;
+    /** CSS color of an outline drawn around each glyph. No outline when omitted. */
     haloColor?: string;
     /** Thickness outside each glyph in CSS pixels. Defaults to 2 when a halo color is supplied. */
     haloWidth?: number;
+    /** Horizontal alignment of horizontal labels at their anchor. Defaults to `center`. */
     align?: CanvasTextAlign;
+    /** Vertical alignment at the anchor. Defaults to `middle`. */
     baseline?: CanvasTextBaseline;
     /** By default line labels follow the line, and other labels are horizontal. */
     placement?: 'point' | 'line';
 }
 
+/** Per-frame state of a labeled layer, supplied by the map for each render. */
 export interface LabelRenderState {
+    /** Fractions of the viewport, `[left, top, right, bottom]`, outside which no label is drawn. */
     clip?: LayerClipBounds;
+    /** `false` skips the layer's labels for this frame. */
     visible: boolean;
+    /** Text opacity, clamped to 0..1. Labels are skipped at 0 or below. */
     opacity: number;
+    /** Returns `true` for a source feature index whose label should not be drawn. */
     isFeatureHidden?: (index: number) => boolean;
 }
 
 type Point = readonly [x: number, y: number];
+/** Axis-aligned screen rectangle in CSS pixels. */
 type Box = readonly [left: number, top: number, right: number, bottom: number];
+/**
+ * Where a label goes. `path` is set for lines so the text can follow them;
+ * `weight` (line length or polygon area) picks the largest part of a multi-geometry.
+ */
 interface Anchor { point: Point; path?: Position[]; weight: number }
+/** A placed label. `sourceIndex` is the feature's index in the source collection. */
 interface Label extends Anchor { sourceIndex: number; text: string }
 
+/** Anchors a label at the point halfway along the line's length. */
 function lineAnchor(line: Position[]): Anchor | undefined {
     const lengths = line.slice(1).map(([x, y], i) => Math.hypot(x - line[i][0], y - line[i][1]));
     const total = lengths.reduce((sum, length) => sum + length, 0);
@@ -52,9 +86,15 @@ function lineAnchor(line: Position[]): Anchor | undefined {
     return undefined;
 }
 
+/**
+ * Anchors a label inside a polygon: at its area centroid when that lies inside,
+ * otherwise at the middle of the widest of a few horizontal sections.
+ */
 function polygonAnchor(rings: Position[][]): Anchor | undefined {
     const outer = rings[0];
     if (!outer?.length) return undefined;
+    // Coordinates are taken relative to the first vertex to limit precision loss
+    // with large projected values.
     const [x0, y0] = outer[0];
     let twiceArea = 0, sumX = 0, sumY = 0, minY = y0, maxY = y0;
     for (let index = 0; index < outer.length; index++) {
@@ -96,6 +136,7 @@ function polygonAnchor(rings: Position[][]): Anchor | undefined {
     return best && { point: best.point, weight };
 }
 
+/** Returns the candidate anchor with the largest weight. */
 function bestAnchor<T>(values: readonly T[], evaluate: (value: T) => Anchor | undefined): Anchor | undefined {
     let best: Anchor | undefined;
     for (const value of values) {
@@ -110,6 +151,7 @@ function pointAnchor([x, y]: Position): Anchor | undefined {
     return { point: [x, y], weight: 1 };
 }
 
+/** Picks one label anchor for any GeoJSON geometry, or `undefined` when none fits. */
 function geometryAnchor(geometry: Geometry | null): Anchor | undefined {
     switch (geometry?.type) {
         case 'Point': return pointAnchor(geometry.coordinates);
@@ -122,6 +164,7 @@ function geometryAnchor(geometry: Geometry | null): Anchor | undefined {
     }
 }
 
+/** Screen bounds of text drawn at `(x, y)` and rotated by `angle`, grown by `padding` on each side. */
 function labelBox(metrics: TextMetrics, x: number, y: number, angle: number, padding: number): Box {
     const left = -metrics.actualBoundingBoxLeft - padding, right = metrics.actualBoundingBoxRight + padding;
     const top = -metrics.actualBoundingBoxAscent - padding, bottom = metrics.actualBoundingBoxDescent + padding;
@@ -132,6 +175,12 @@ function labelBox(metrics: TextMetrics, x: number, y: number, angle: number, pad
     return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
 }
 
+/**
+ * Draws text glyph by glyph along a projected line, centered on its length.
+ * Draws nothing when any vertex fails to project, the text is longer than the
+ * line, adjacent glyphs would turn by more than 45 degrees, or the label's
+ * bounds collide with an earlier label.
+ */
 function curvedLabel(context: CanvasRenderingContext2D, text: string, path: Position[], project: (point: Point) => Point | undefined,
     halo: number, collisions: LabelCollisions): void {
     const points: Point[] = [];
@@ -142,9 +191,11 @@ function curvedLabel(context: CanvasRenderingContext2D, text: string, path: Posi
         if (!previous || point[0] !== previous[0] || point[1] !== previous[1]) points.push(point);
     }
     if (points.length < 2) return;
+    // Run left to right so the text is not drawn upside down.
     if (points[0][0] > points[points.length - 1][0]) points.reverse();
     const lengths = points.slice(1).map(([x, y], i) => Math.hypot(x - points[i][0], y - points[i][1]));
     const total = lengths.reduce((sum, length) => sum + length, 0);
+    // Split into characters, keeping combining marks with their base character.
     const glyphs = text.match(/\P{Mark}\p{Mark}*|\p{Mark}+/gu) ?? [];
     context.save();
     context.textAlign = 'center';
@@ -196,6 +247,7 @@ class LabelCollisions {
         this.columns = Math.ceil(width / 64) + 1;
     }
 
+    /** Records the box and returns `true` unless it overlaps a box already added. */
     add(box: Box): boolean {
         const [left, top, right, bottom] = box;
         const startX = Math.floor(Math.max(0, left) / 64), endX = Math.floor(Math.min(this.width, right) / 64);
@@ -226,15 +278,34 @@ export class LabelOverlay {
 
     constructor(private readonly mapCanvas: HTMLCanvasElement) {}
 
+    /** Whether any layer has at least one label to draw. */
     get hasLabels(): boolean { return [...this.labels.values()].some(layer => layer.features.length > 0); }
 
+    /**
+     * Whether labels were set for a layer.
+     * @param id Layer id.
+     * @returns `true` when the layer has a label entry, even an empty one.
+     */
     hasLayer(id: string): boolean { return this.labels.has(id); }
 
+    /**
+     * Rebuilds a layer's labels from new features, keeping its style.
+     * Does nothing when the layer has no labels.
+     * @param id Layer id.
+     * @param collection Features in workspace coordinates.
+     */
     updateCollection(id: string, collection: FeatureCollection<Geometry | null>): void {
         const layer = this.labels.get(id);
         if (layer) this.set(id, collection, layer.style);
     }
 
+    /**
+     * Sets or replaces a layer's labels. Features whose property is not a
+     * non-blank string or number, or whose geometry has no anchor, get no label.
+     * @param id Layer id.
+     * @param collection Features in workspace coordinates.
+     * @param style Text style and the property to read.
+     */
     set(id: string, collection: FeatureCollection<Geometry | null>, style: LayerLabelStyle): void {
         const features: Label[] = [];
         for (const [sourceIndex, feature] of collection.features.entries()) {
@@ -247,11 +318,16 @@ export class LabelOverlay {
         if (!this.hasLabels) this.releaseCanvas();
     }
 
+    /**
+     * Removes a layer's labels. The canvas is released when no labels remain.
+     * @param id Layer id.
+     */
     remove(id: string): void {
         this.labels.delete(id);
         if (!this.hasLabels) this.releaseCanvas();
     }
 
+    /** Removes all labels and the overlay canvas. */
     destroy(): void {
         this.labels.clear();
         this.releaseCanvas();
@@ -263,6 +339,18 @@ export class LabelOverlay {
         this.context = undefined;
     }
 
+    /**
+     * Redraws all labels for the current view. The overlay canvas is created
+     * and attached to the map canvas's parent on first use.
+     * @param camera Map camera.
+     * @param origin Workspace origin subtracted from label coordinates before projection.
+     * @param width Viewport width in CSS pixels.
+     * @param height Viewport height in CSS pixels.
+     * @param pixelRatio Device pixels per CSS pixel.
+     * @param orderedLayers Layer ids in draw order. Later layers place their labels first.
+     * @param resolveState Returns a layer's state for this frame, or `undefined` to skip it.
+     * @param heightAt Terrain height at a point relative to `origin`. Labels sit at height 0 when omitted.
+     */
     render(
         camera: Camera, origin: readonly number[], width: number, height: number, pixelRatio: number,
         orderedLayers: readonly string[], resolveState: (id: string) => LabelRenderState | undefined,
@@ -297,12 +385,14 @@ export class LabelOverlay {
             const z = heightAt?.(x, y) ?? 0;
             const w = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15];
             const depth = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14];
+            // Drop points behind the camera or outside the near/far range.
             if (!(w > 0 && depth >= 0 && depth <= w)) return undefined;
             return [width * (0.5 + 0.5 * (matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) / w),
                 height * (0.5 - 0.5 * (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) / w)];
         };
 
         const collisions = new LabelCollisions(width, height);
+        // Walk from the last layer so later layers' labels win collisions.
         for (let index = orderedLayers.length - 1; index >= 0; index--) {
             const id = orderedLayers[index];
             const layer = this.labels.get(id);

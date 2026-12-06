@@ -96,6 +96,7 @@ export interface LayerRenderInfo {
     pickedComps?: number[];
 }
 
+/** Default point marker width and height in CSS pixels. */
 export const DEFAULT_POINT_MARKER_SIZE = [24, 24] as const;
 
 /** A bitmap point symbol with dimensions in CSS pixels. */
@@ -110,16 +111,29 @@ export interface PointMarkerStyle {
 
 /** Resolved, per-feature symbols. Missing entries inherit the layer's render style. */
 export interface LayerFeatureStyle {
+    /** Point radius per feature, in the layer's size units. */
     pointSize?: ArrayLike<number>;
+    /** Full point outline width per feature, in CSS pixels. */
     pointStrokeWidth?: ArrayLike<number>;
+    /** Full line width per feature, in the layer's size units. */
     polylinesWidth?: ArrayLike<number>;
+    /** Full polygon outline width per feature, in the layer's border units. */
     borderWidth?: ArrayLike<number>;
+    /** Opacity per feature. */
     opacity?: ArrayLike<number>;
+    /** Fill color per feature. */
     color?: readonly (ColorRGB | undefined)[];
+    /** Outline color per feature. */
     strokeColor?: readonly (ColorRGB | undefined)[];
 }
 
-/** Whether a layer is visible in the current geographic view. */
+/**
+ * Whether a layer is visible in the current geographic view.
+ *
+ * @param renderInfo Render state with the layer's skip flag and zoom range.
+ * @param zoom Current geographic zoom. `null` or omitted ignores the zoom range.
+ * @returns False when the layer is skipped or the zoom is outside `[minZoom, maxZoom]`.
+ */
 export function isLayerVisible(renderInfo: LayerRenderInfo, zoom?: number | null): boolean {
     if (renderInfo.isSkip) return false;
     return zoom == null || (zoom >= (renderInfo.minZoom ?? -Infinity) && zoom <= (renderInfo.maxZoom ?? Infinity));

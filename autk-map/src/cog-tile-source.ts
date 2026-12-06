@@ -1,3 +1,21 @@
+/**
+ * @module CogTileSource
+ * Raster tile source that reads Cloud Optimized GeoTIFF files.
+ *
+ * `createCogTileSource` returns a `CustomTileSource` for `AutkMap.loadTiles`.
+ * Each file is opened once with `geotiff`, which is imported on first use. The
+ * file's CRS, grid, overviews and display ranges are read up front. For each
+ * XYZ tile the source picks the coarsest overview that is at least as fine as
+ * the tile's pixels, maps every tile pixel to a source pixel (reprojecting
+ * from Web Mercator when the file uses another CRS), and reads only the pixel
+ * windows it needs, with a bounded number of reads in flight. The bands of all
+ * files are concatenated, so one tile can combine bands from several files.
+ *
+ * Tiles carry the resampled band values as raw samples, so a layer can color
+ * them on the GPU or report them on identify. `identify` reads one pixel from
+ * the full-resolution image of each file.
+ */
+
 import { createCoordinateTransform, reprojectBounds } from '@urban-toolkit/autk-core';
 import type GeoTIFF from 'geotiff';
 import type { TypedArray } from 'geotiff';
@@ -14,12 +32,16 @@ import type { GeographicRasterFootprint, RasterBounds as Bounds, RasterRange as 
 type CogImage = Awaited<ReturnType<GeoTIFF['getImage']>>;
 type PixelWindow = [left: number, top: number, right: number, bottom: number];
 
+// Lets an overview whose resolution equals the target, up to rounding, still be chosen.
 const OVERVIEW_TOLERANCE = 1.000001;
+// A source window up to this many times the tile size is read in one request;
+// larger windows are read block by block, aligned to the file's internal tiles.
 const MAX_WINDOW_SCALE = 4;
 const MAX_PARALLEL_BLOCKS = 8;
 
 /** One file contributing bands to a raster tile source. */
 export interface CogTileFileOptions {
+    /** HTTP(S) or root-relative URL of the GeoTIFF. */
     url: string;
     /** Overrides the CRS declared in the GeoTIFF. */
     crs?: string;
@@ -29,11 +51,13 @@ export interface CogTileFileOptions {
     ranges?: readonly (Range | null)[];
     /** Override the file's no-data sample. Null means only non-finite values are no data. */
     noData?: number | null;
+    /** Extra HTTP headers sent with each range request. */
     headers?: HeadersInit;
 }
 
 /** Cloud Optimized GeoTIFF files composed as one tiled raster with concatenated bands. */
 export interface CogTileSourceOptions extends Omit<CustomTileSource, 'loadTile' | 'identify' | 'theme'> {
+    /** The files, in band order. Their selected bands are concatenated. */
     files: readonly CogTileFileOptions[];
     /** Zero-based grayscale or RGB channels from the concatenated bands. */
     colorBands?: readonly [number] | readonly [number, number, number];
@@ -41,27 +65,47 @@ export interface CogTileSourceOptions extends Omit<CustomTileSource, 'loadTile' 
     signal?: AbortSignal;
 }
 
+/** One resolution level of a file. Pixel sizes are positive, in the file's CRS units. */
 interface CogOverview {
     image: CogImage;
     pixelX: number;
     pixelY: number;
 }
 
+/** An opened file and the metadata needed to read tiles from it. */
 interface CogFile {
     crs: string;
+    /** Grid extent in the file's CRS. */
     bounds: Bounds;
+    /** Extent in WGS 84 and Web Mercator; geographic files may have two pieces. */
     footprints: readonly GeographicRasterFootprint[];
     fromMercator: ReturnType<typeof createCoordinateTransform> | null;
     fromLonLat: ReturnType<typeof createCoordinateTransform> | null;
+    /** Upper-left corner of the grid in the file's CRS. */
     origin: readonly [number, number];
+    /** Selected sample indices. */
     bands: number[];
     ranges: readonly Range[];
     base: CogOverview;
+    /** All levels including `base`, coarsest first. */
     overviews: readonly CogOverview[];
     noData: number | null;
 }
 
-/** Opens each file once. Subsequent XYZ requests read the relevant overview and internal tile ranges. */
+/**
+ * Opens each file once. Subsequent XYZ requests read the relevant overview and internal tile ranges.
+ *
+ * Without `colorBands`, the image shows band 0 as grayscale when there are
+ * fewer than three bands, and bands 0-2 as RGB otherwise. Without `bounds`,
+ * the source bounds are the union of the files' WGS 84 footprints.
+ *
+ * @param options Files, display bands and common tile source options.
+ * @returns A custom tile source whose tiles include raw band samples.
+ * @throws When the build excludes advanced tile sources, no file is given,
+ * `options.signal` aborts, a file cannot be opened or is not a north-up grid
+ * with a known CRS, band or range options are invalid, or `colorBands` does
+ * not name one or three existing bands.
+ */
 export async function createCogTileSource(options: CogTileSourceOptions): Promise<CustomTileSource> {
     if (!ADVANCED_TILE_SOURCES) throw new Error('Cloud Optimized GeoTIFF sources require the ESM or CJS build.');
     if (!options.files.length) throw new Error('A COG tile source requires at least one GeoTIFF URL.');
@@ -104,6 +148,7 @@ export async function createCogTileSource(options: CogTileSourceOptions): Promis
     return source;
 }
 
+/** Reads a file's header, grid, selected bands, ranges and usable overviews. */
 async function openCog(
     file: CogTileFileOptions, fromUrl: typeof import('geotiff').fromUrl, signal?: AbortSignal,
 ): Promise<CogFile> {
@@ -123,6 +168,7 @@ async function openCog(
     }
     const [tieX, tieY] = base.getOrigin();
     const [pixelX, pixelY] = base.getResolution();
+    // PixelIsPoint ties the origin to the first pixel's center; shift it to the corner.
     const pixelIsPoint = geoKeys?.GTRasterTypeGeoKey === 2;
     const originX = pixelIsPoint ? tieX - pixelX / 2 : tieX;
     const originY = pixelIsPoint ? tieY - pixelY / 2 : tieY;
@@ -149,6 +195,7 @@ async function openCog(
         const image = await tiff.getImage(index);
         const directory = image.getFileDirectory();
         const flags = directory.getValue('NewSubfileType') ?? 0;
+        // Keep reduced-resolution images only; skip masks (bit 4).
         if ((flags & 4) !== 0 || (!(flags & 1) && directory.getValue('SubfileType') !== 2)) continue;
         if (image.getSamplesPerPixel() !== base.getSamplesPerPixel()) continue;
         const [x, y] = image.getResolution(base);
@@ -163,6 +210,7 @@ async function openCog(
     };
 }
 
+/** Display range from the override, then GDAL statistics, then the sample data type. */
 async function cogRange(image: CogImage, sample: number, override?: Range | null): Promise<Range> {
     if (override) {
         if (!override.every(Number.isFinite) || override[1] <= override[0]) throw new Error('COG band ranges must be finite and increasing.');
@@ -180,17 +228,21 @@ async function cogRange(image: CogImage, sample: number, override?: Range | null
     }
 }
 
+/** A sample value, or null when it is not finite or equals the no-data value. */
 function sourceValue(values: TypedArray, index: number, noData: number | null): number | null {
     const value = values[index]!;
+    // Float32 samples hold the no-data value rounded to float32.
     const missing = noData !== null && values instanceof Float32Array ? Math.fround(noData) : noData;
     return Number.isFinite(value) && value !== missing ? value : null;
 }
 
+/** Reads one full-resolution pixel of a file, or null outside its grid. */
 async function identifyCogFile(file: CogFile, longitude: number, latitude: number, signal: AbortSignal): Promise<(number | null)[] | null> {
     if (!Number.isFinite(longitude + latitude)) return null;
     const contains = (lon: number) => file.footprints.find(({ bounds: [west, south, east, north] }) =>
         lon >= west && lon <= east && latitude >= south && latitude <= north);
     let footprint = contains(longitude);
+    // -180 and 180 are the same meridian; try the other spelling.
     if (!footprint && file.crs === 'EPSG:4326' && Math.abs(longitude) === 180) {
         longitude = -longitude;
         footprint = contains(longitude);
@@ -206,6 +258,7 @@ async function identifyCogFile(file: CogFile, longitude: number, latitude: numbe
     return pixels.map(band => sourceValue(band, 0, file.noData));
 }
 
+/** Resamples a file's selected bands into one tile; pixels outside the file are NaN. */
 async function readCogBands(file: CogFile, tile: Bounds, size: number, signal: AbortSignal): Promise<Float32Array[]> {
     const output = file.bands.map(() => new Float32Array(size * size).fill(NaN));
     for (const { mercator, longitudeOffset } of file.footprints) {
@@ -215,6 +268,11 @@ async function readCogBands(file: CogFile, tile: Bounds, size: number, signal: A
     return output;
 }
 
+/**
+ * Fills the tile pixels inside `overlap` (Web Mercator) from one footprint of a file.
+ * Tile pixels are grouped by the source block they fall in, and each block is
+ * read once over the smallest window covering its pixels.
+ */
 async function readCogWindow(
     file: CogFile, tile: Bounds, size: number, overlap: Bounds, longitudeOffset: number, output: Float32Array[], signal: AbortSignal,
 ): Promise<void> {
@@ -223,6 +281,7 @@ async function readCogWindow(
     const clipped = intersectRasterBounds(projected, file.bounds);
     if (!clipped) return;
 
+    // Approximate the tile's pixel size in source units from the overlap's projected extent.
     const tilePixelX = (tile[2] - tile[0]) / size, tilePixelY = (tile[3] - tile[1]) / size;
     const resolutionX = (projected[2] - projected[0]) / (overlap[2] - overlap[0]) * tilePixelX;
     const resolutionY = (projected[3] - projected[1]) / (overlap[3] - overlap[1]) * tilePixelY;
@@ -260,6 +319,7 @@ async function readCogWindow(
             }
         }
     }
+    // Workers share one iterator, so at most MAX_PARALLEL_BLOCKS reads run at once.
     const pending = blocks.values();
     const readBlocks = async () => {
         for (const { window, pixels } of pending) {

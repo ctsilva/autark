@@ -1,3 +1,17 @@
+/**
+ * @module RasterColorStyle
+ * Compiles a raster color style into a WGSL fragment shader.
+ *
+ * A `RasterColorStyle` combines tile bands with a small arithmetic expression
+ * and maps the result through an explicit color map. `TileLayer` compiles the
+ * style once with `compileRasterColorStyle`: the expression becomes WGSL code
+ * spliced into `shaders/raster-bands.frag.wgsl`, and the color stops become a
+ * float array for a storage buffer. Only fixed operators and validated float32
+ * literals reach the shader text. For each loaded tile with raw samples,
+ * `rasterBandsForGpu` resamples the bands the expression uses onto the tile's
+ * Web Mercator pixel grid for upload as a texture array.
+ */
+
 import { ColorMap, createCoordinateTransform } from '@urban-toolkit/autk-core';
 import type { ColorHEX, ExplicitColorMap } from '@urban-toolkit/autk-core';
 
@@ -10,13 +24,19 @@ import { TileLoadError } from './tile-loader';
 type Binary = '+' | '-' | '*' | '/' | 'min' | 'max' | 'pow';
 type Unary = 'abs' | 'sqrt' | 'neg';
 
-/** Arithmetic over zero-based band indices and finite constants. */
+/**
+ * Arithmetic over zero-based band indices and finite constants.
+ * Division by zero, square roots of negatives and undefined powers produce NaN,
+ * and a non-finite result is drawn with the color map's fallback color.
+ */
 export type RasterBandExpression = number | readonly ['band', number]
     | readonly [Binary, RasterBandExpression, RasterBandExpression] | readonly [Unary, RasterBandExpression];
 
 /** Colors raw tile bands on the GPU. Tiles that supply only an image use that image. */
 export interface RasterColorStyle {
+    /** Value computed per pixel from the tile's bands. */
     expression: RasterBandExpression;
+    /** Stops that map the value to a color. Values with no data use its fallback, or transparent. */
     colorMap: ExplicitColorMap;
     /** Gamma applied to the position within the stop range. Defaults to 1. */
     gamma?: number;
@@ -24,13 +44,26 @@ export interface RasterColorStyle {
     sampling?: 'nearest' | 'linear';
 }
 
+/** A compiled raster color style. */
 export interface RasterColorProgram {
+    /** Complete WGSL fragment shader source. */
     shader: string;
+    /** Source band indices, in texture layer order. `[0]` when the expression uses no band. */
     bands: readonly number[];
+    /** Eight floats per stop: value, three padding floats, then RGBA. */
     stops: Float32Array<ArrayBuffer>;
 }
 
-/** Compiles only a fixed set of expression operators and finite WGSL literals. */
+/**
+ * Compiles only a fixed set of expression operators and finite WGSL literals.
+ *
+ * @param style The style to compile.
+ * @returns The shader, the bands it reads and the packed color stops.
+ * @throws When the color map is invalid, its stop values are not strictly
+ * increasing in float32, gamma is not a finite positive value, sampling is not
+ * `nearest` or `linear`, or the expression is malformed, uses an unknown
+ * operator or a non-finite constant, or has more than 128 terms.
+ */
 export function compileRasterColorStyle(style: RasterColorStyle): RasterColorProgram {
     const { colorMap, gamma = 1, sampling = 'nearest' } = style;
     ColorMap.validateExplicitStops(colorMap);
@@ -52,6 +85,7 @@ export function compileRasterColorStyle(style: RasterColorStyle): RasterColorPro
         throw new Error('The raster color stop range exceeds float32.');
     }
 
+    // Each distinct band index gets one texture layer, in order of first use.
     const bands: number[] = [];
     let nodeCount = 0;
     const compile = (node: RasterBandExpression): string => {
@@ -103,18 +137,32 @@ export function compileRasterColorStyle(style: RasterColorStyle): RasterColorPro
     return { shader, bands: bands.length ? bands : [0], stops };
 }
 
+/** Color as RGBA floats in [0, 1]. */
 function rgba(hex: ColorHEX): number[] {
     const { r, g, b, alpha } = ColorMap.hexToRgba(hex);
     return [r / 255, g / 255, b / 255, alpha];
 }
 
+/** WGSL `f32` literal for a number rounded to float32. */
 function floatLiteral(input: number): string {
     const value = Math.fround(input);
     if (!Number.isFinite(value)) throw new Error('Raster expression constants must be finite float32 numbers.');
     return `${value}`.includes('e') ? `${value}f` : `${value}${Number.isInteger(value) ? '.0' : ''}f`;
 }
 
-/** Aligns only the bands used by the shader to the tile's Web Mercator texture coordinates. */
+/**
+ * Aligns only the bands used by the shader to the tile's Web Mercator texture coordinates.
+ *
+ * Samples already on the tile's Web Mercator grid are reused; others are
+ * resampled to the nearest source pixel at the same width and height. No-data
+ * values become NaN.
+ *
+ * @param tile The tile.
+ * @param raw Located samples of the tile.
+ * @param indices Band indices from {@link RasterColorProgram.bands}.
+ * @returns One band per index, `raw.width * raw.height` each.
+ * @throws {TileLoadError} A permanent error when an index is not a band of the tile.
+ */
 export function rasterBandsForGpu(tile: TileIndex, raw: LocatedTileSamples, indices: readonly number[]): readonly Float32Array[] {
     if (indices.some(index => index >= raw.bands.length)) {
         throw new TileLoadError('Raster style refers to a band missing from the tile.', { permanent: true });

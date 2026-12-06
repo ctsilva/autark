@@ -1,3 +1,14 @@
+/**
+ * @module GeometryHighlight
+ * Builds the layers that draw a single highlighted GeoJSON geometry.
+ *
+ * `AutkMap.setGeometryHighlight` uses this module to draw a geometry above
+ * the map without registering a layer or changing any feature selection. The
+ * returned layers are ordinary polygon, polyline and sprite layers; the map
+ * draws them with its selection overlay layers and destroys them when the
+ * highlight changes.
+ */
+
 import {
     PolylineBuilder, TriangulatorPoints, TriangulatorPolygons, reprojectFeatureCollection,
 } from '@urban-toolkit/autk-core';
@@ -12,7 +23,22 @@ import { Triangles2DLayer } from './layer-triangles2D';
 import type { Renderer } from './renderer';
 import type { LayerRenderInfo } from './types-layers';
 
-/** Builds unregistered layers that can share the flat and terrain overlay passes. */
+/**
+ * Builds unregistered layers that can share the flat and terrain overlay passes.
+ *
+ * Geometry collections are flattened. Polygons become a filled layer with a
+ * 3 px outline, lines a 3 px polyline layer, and points 7 px sprites with a
+ * white stroke. Each layer's pipeline is created before it is returned.
+ *
+ * @param geometry GeoJSON geometry to highlight.
+ * @param options Source CRS and color. Without `sourceCrs` the geometry is taken to be in the workspace CRS.
+ * @param workspaceCrs CRS of the map workspace.
+ * @param origin Map origin subtracted from workspace coordinates when building meshes.
+ * @param colormap Color map config for the layer render info. The layers are drawn with `isColorMap: false`.
+ * @param renderer Renderer used to create the layer pipelines.
+ * @returns One layer per geometry family present, or an empty array when nothing can be drawn.
+ * @throws When reprojection, mesh building or pipeline creation fails. Layers already built are destroyed first.
+ */
 export function buildGeometryHighlight(
     geometry: Geometry, options: GeometryHighlightOptions, workspaceCrs: string, origin: number[],
     colormap: ColorMapConfig, renderer: Renderer,
@@ -23,6 +49,7 @@ export function buildGeometryHighlight(
         else collection.features.push({ type: 'Feature', properties: {}, geometry: part });
     };
     flatten(geometry);
+    // The mesh builders expect workspace coordinates.
     const projected = options.sourceCrs === undefined ? collection
         : reprojectFeatureCollection(collection, options.sourceCrs, workspaceCrs);
     const select = (...types: Geometry['type'][]): FeatureCollection => ({

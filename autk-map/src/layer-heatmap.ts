@@ -1,3 +1,21 @@
+/**
+ * @module HeatmapLayer
+ * Map layer that draws a density heatmap of weighted points.
+ *
+ * `AutkMap.loadHeatmap` creates this layer through the layer manager. It draws
+ * in two passes. Before the main pass, `prepareRender` draws each point as an
+ * instanced quad into an offscreen single-channel density texture the size of
+ * the render target; additive blending sums the weights of overlapping
+ * kernels. In the main pass, `renderPass` draws one full-screen quad that reads
+ * the density, clamps it to [0, 1], looks the value up in the gradient and
+ * blends the premultiplied color over the layers drawn before it.
+ *
+ * Kernel sizes are in CSS pixels, so the heatmap keeps its screen size as the
+ * camera zooms. Points are converted to the workspace CRS once, in the
+ * constructor, and uploaded relative to the map origin whenever the origin
+ * changes. The shaders are in `shaders/heatmap.wgsl`.
+ */
+
 import { lonLatToCrs, valueAtPath, type Camera } from '@urban-toolkit/autk-core';
 import type { FeatureCollection, MultiPoint, Point } from 'geojson';
 
@@ -10,6 +28,7 @@ import type { LayerInfo, LayerRenderInfo } from './types-layers';
 /** RGBA components between zero and one. */
 type GradientColor = readonly [red: number, green: number, blue: number, alpha: number];
 
+/** Parameters for `AutkMap.loadHeatmap`. */
 export interface LoadHeatmapParams {
     /** Point or multipoint features in WGS 84. */
     collection: FeatureCollection<Point | MultiPoint>;
@@ -21,35 +40,60 @@ export interface LoadHeatmapParams {
     weightProperty?: string;
     /** Equally spaced colors from the lowest to the highest density. */
     gradient?: readonly GradientColor[];
+    /** Layer opacity between zero and one. Defaults to 1. */
     opacity?: number;
 }
 
+/** Blue, cyan, green, yellow, red. */
 const defaultGradient: readonly GradientColor[] = [
     [0, 0, 1, 1], [0, 1, 1, 1], [0, 1, 0, 1], [1, 1, 0, 1], [1, 0, 0, 1],
 ];
 
+// Kernel pass: overlapping kernels add up.
 const additive: GPUBlendComponent = { srcFactor: 'one', dstFactor: 'one' };
+// Color pass: the fragment shader outputs premultiplied alpha.
 const premultiplied: GPUBlendComponent = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' };
 
 /** Accumulates weighted point kernels, then colors the resulting density in layer order. */
 export class HeatmapLayer extends Layer {
+    /** Workspace-CRS x, y and weight of each point, three numbers per point. */
     private readonly points: number[] = [];
+    /** Gradient colors flattened to RGBA floats. */
     private readonly gradient: Float32Array<ArrayBuffer>;
     private readonly radius: number;
     private readonly blur: number;
+    /** Kernel uniforms: view-projection matrix (16 floats), CSS viewport width and height, radius, blur. */
     private readonly uniforms = new Float32Array(20);
     private renderer?: Renderer;
     private kernelPipeline?: GPURenderPipeline;
     private colorPipeline?: GPURenderPipeline;
     private pointsBuffer?: GPUBuffer;
+    /** Uniform buffer for `uniforms`: the matrix plus viewport, radius and blur. */
     private matrixBuffer?: GPUBuffer;
     private gradientBuffer?: GPUBuffer;
     private opacityBuffer?: GPUBuffer;
     private kernelGroup?: GPUBindGroup;
     private colorGroup?: GPUBindGroup;
+    /** Offscreen r16float density texture, recreated when the viewport size changes. */
     private density?: GPUTexture;
+    /** Origin used for the last upload of `pointsBuffer`. */
     private origin?: readonly number[];
 
+    /**
+     * Validates the parameters and converts the points to the workspace CRS.
+     * GPU resources are created later, in `createPipeline`.
+     *
+     * @param info Layer identity and ordering metadata.
+     * @param renderInfo Initial render state. Its `opacity` is used by the color pass.
+     * @param params Points, kernel size, weights and gradient.
+     * @param crs Workspace CRS the points are converted to.
+     * @param getOrigin Returns the current map origin, or undefined before one is set.
+     * @throws When radius or blur is negative or not a finite 32-bit float, or
+     * both are zero; when the gradient is empty or has a color that is not four
+     * values between zero and one; when a feature is not a Point or MultiPoint;
+     * when a coordinate is outside longitude ±180 or latitude ±90; or when a point
+     * cannot be converted to the workspace CRS.
+     */
     constructor(
         info: LayerInfo,
         renderInfo: LayerRenderInfo,
@@ -73,6 +117,7 @@ export class HeatmapLayer extends Layer {
             if (geometry?.type !== 'Point' && geometry?.type !== 'MultiPoint') {
                 throw new Error('Heatmaps require point or multipoint features.');
             }
+            // Missing or non-numeric weights count as one. Zero weights add nothing, so those features are skipped.
             const value = weightProperty ? valueAtPath(properties, weightProperty) : 1;
             const weight = typeof value === 'number' && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
             if (!weight) continue;
@@ -90,8 +135,16 @@ export class HeatmapLayer extends Layer {
         }
     }
 
+    /** Always false: the heatmap colors density with its own gradient. */
     override get supportsColorMap(): boolean { return false; }
 
+    /**
+     * Creates the GPU buffers and the kernel and color pipelines.
+     * Does nothing when there are no points to draw.
+     *
+     * @param renderer Renderer that provides the device, canvas format and sample count.
+     * @throws When the point buffer or the gradient buffer exceeds the device limits.
+     */
     createPipeline(renderer: Renderer): void {
         if (!this.points.length) return;
         const device = renderer.device;
@@ -136,6 +189,13 @@ export class HeatmapLayer extends Layer {
         });
     }
 
+    /**
+     * Accumulates the point kernels into the density texture in a separate render pass.
+     * Does nothing until the pipelines exist and the map has an origin.
+     *
+     * @param camera Camera whose view-projection places the points.
+     * @param viewport Target size in device pixels. Defaults to the renderer size.
+     */
     override prepareRender(camera: Camera, viewport?: readonly [number, number]): void {
         const origin = this.getOrigin();
         const { renderer, pointsBuffer, matrixBuffer, kernelPipeline, kernelGroup, colorPipeline, gradientBuffer, opacityBuffer } = this;
@@ -144,6 +204,7 @@ export class HeatmapLayer extends Layer {
         const [width, height] = viewport ?? [renderer.pixelWidth, renderer.pixelHeight];
         if (!width || !height) return;
         const { device } = renderer;
+        // The density texture matches the target so the color pass reads one texel per pixel.
         if (!this.density || this.density.width !== width || this.density.height !== height) {
             const density = device.createTexture({
                 label: 'Heatmap density',
@@ -171,6 +232,7 @@ export class HeatmapLayer extends Layer {
             device.queue.writeBuffer(pointsBuffer, 0, local);
             this.origin = origin;
         }
+        // The shader scales kernels by the CSS viewport, so their size does not depend on the texture size.
         const [cssWidth, cssHeight] = symbolViewport(camera);
         this.uniforms.set(camera.getViewProjectionMatrix());
         this.uniforms.set([Math.max(cssWidth, 1), Math.max(cssHeight, 1), this.radius, this.blur], 16);
@@ -189,10 +251,17 @@ export class HeatmapLayer extends Layer {
         pass.setPipeline(kernelPipeline);
         pass.setBindGroup(0, kernelGroup);
         pass.setVertexBuffer(0, pointsBuffer);
+        // Six vertices per quad, one instance per point.
         pass.draw(6, this.points.length / 3);
         pass.end();
     }
 
+    /**
+     * Draws the colored density as a full-screen quad in the main pass.
+     *
+     * @param _camera Unused.
+     * @param pass Render-pass encoder for the main pass.
+     */
     renderPass(_camera: Camera, pass: GPURenderPassEncoder): void {
         if (!this.colorPipeline || !this.colorGroup) return;
         pass.setPipeline(this.colorPipeline);
@@ -200,6 +269,7 @@ export class HeatmapLayer extends Layer {
         pass.draw(6);
     }
 
+    /** Releases the density texture and the GPU buffers. */
     override destroy(): void {
         this.density?.destroy();
         this.pointsBuffer?.destroy();

@@ -314,9 +314,11 @@ export interface LoadImageParams extends ImageOverlaySource {
 
 /** Text labels anchored to features in a loaded vector layer. */
 export interface SetLayerLabelsParams {
+    /** Features to label. The style's property supplies each label's text. */
     collection: FeatureCollection<Geometry | null>;
     /** Input CRS of the label geometry. Defaults to the workspace CRS. */
     sourceCrs?: string;
+    /** Text property and appearance of the labels. */
     style: LayerLabelStyle;
 }
 

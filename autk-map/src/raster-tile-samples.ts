@@ -1,18 +1,40 @@
+/**
+ * @module RasterTileSamples
+ * Validation and point lookup for the raw band values that tiles carry.
+ *
+ * A custom tile source may return raw samples (float bands in some CRS) along
+ * with a tile's image. `TileLayer` checks them with `locateTileSamples` when
+ * the tile is loaded, which also fills in their bounds, and later reads the
+ * value under a map position with `sampleTileBands`.
+ */
+
 import { isSupportedCrs, lonLatToCrs, reprojectBounds } from '@urban-toolkit/autk-core';
 import { tileMercatorBounds, type TileIndex } from './tile-index';
 import { TileLoadError } from './tile-loader';
 import type { RawTileSamples } from './tile-source';
 
+/** Raw tile samples whose bounds are known. */
 export type LocatedTileSamples = RawTileSamples & { readonly bounds: NonNullable<RawTileSamples['bounds']> };
 
 /** The original band values sampled from a displayed tile, before any color treatment. */
 export interface RasterTileSample {
+    /** The tile the values were read from. */
     readonly tile: TileIndex;
+    /** Pixel position within the raw samples. */
     readonly pixel: readonly [column: number, row: number];
+    /** One value per band; `null` for no data. */
     readonly values: readonly (number | null)[];
 }
 
-/** Validates raw data once, when the tile enters the cache. */
+/**
+ * Validates raw data once, when the tile enters the cache.
+ *
+ * @param tile The tile the samples belong to.
+ * @param raw Samples returned by the tile source.
+ * @returns The samples with bounds; without declared bounds, the tile's extent in the sample CRS.
+ * @throws {TileLoadError} A permanent error when the dimensions, bands, CRS,
+ * no-data values or bounds are invalid.
+ */
 export function locateTileSamples(tile: TileIndex, raw: RawTileSamples): LocatedTileSamples {
     const { width, height, bands, crs, noData } = raw;
     const size = width * height;
@@ -31,7 +53,15 @@ export function locateTileSamples(tile: TileIndex, raw: RawTileSamples): Located
     return { ...raw, bounds };
 }
 
-/** Samples at nearest pixel resolution in the raw sample CRS. */
+/**
+ * Samples at nearest pixel resolution in the raw sample CRS.
+ *
+ * @param tile The tile, copied into the result.
+ * @param raw Located samples of the tile.
+ * @param longitude Longitude in degrees.
+ * @param latitude Latitude in degrees.
+ * @returns The band values at the position, or `null` when it is outside the samples' bounds.
+ */
 export function sampleTileBands(tile: TileIndex, raw: LocatedTileSamples, longitude: number, latitude: number): RasterTileSample | null {
     const [minX, minY, maxX, maxY] = raw.bounds;
     const [x, y] = lonLatToCrs(raw.crs, longitude, latitude);

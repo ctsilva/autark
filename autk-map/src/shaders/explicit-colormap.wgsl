@@ -1,3 +1,22 @@
+// Layer color map lookup shared by the triangle and building fragment shaders
+// (triangle-01.frag.wgsl, buildings-01.frag.wgsl), which include this file.
+//
+// The including shader declares in group 0, with its own bindings:
+//   var cMapTex: texture_2d<f32>;      palette texture, one row
+//   var cMapSampler: sampler;
+//   var<uniform> domainParams: vec4f;  min, max, mode, count
+// This file adds the explicit stop buffer at group 0, binding 9, written by
+// `Pipeline.updateColorUniforms` (pipeline.ts) as 8 floats per stop.
+//
+// `sampleLayerColorMap` maps a thematic value to a color. Modes (domainParams.z):
+//   0  value is used directly as the palette coordinate
+//   1  numeric domain: value is normalized from min..max
+//   2  categories: value is a category index out of `count`
+//   3  explicit stops, step: color of the last stop at or below the value
+//   4  explicit stops, linear: interpolated between the surrounding stops
+// Palette colors (modes 0 to 2) are returned opaque; explicit stop colors keep
+// their alpha. Values outside the stops take the first or last stop's color.
+
 struct ExplicitColorStop {
     color: vec4f,
     value: f32,
@@ -19,6 +38,7 @@ fn sampleLayerColorMap(value: f32) -> vec4f {
         return vec4f(paletteColor.rgb, 1.0);
     }
 
+    // Binary search for the last stop at or below the value; `count` is the number of stops.
     var low = 0u;
     var high = u32(domainParams.w) - 1u;
     if (value <= explicitStops[low].value) {

@@ -17,6 +17,7 @@ import { MAX_TILE_ZOOM, isValidTile, lonLatToTileCoord, tileLonLatBounds, tilesP
 /** Bounds as `[west, south, east, north]` in longitude and latitude degrees. */
 export type TileSourceBounds = readonly [number, number, number, number];
 
+/** Options shared by URL template and custom raster tile sources. */
 interface RasterTileSourceCommon {
     /** Client-side image treatment. Changes colors and contrast; retains baked-in labels and geometry. */
     theme?: TileTheme;
@@ -55,9 +56,13 @@ export interface TileSource extends RasterTileSourceCommon {
 
 /** Original samples, in row-major order from the upper-left pixel, independent of the display image. */
 export interface RawTileSamples {
+    /** Columns of samples in each band. */
     readonly width: number;
+    /** Rows of samples in each band. */
     readonly height: number;
+    /** One array of `width * height` samples per band. */
     readonly bands: readonly Float32Array[];
+    /** CRS of the sample grid and its bounds. */
     readonly crs: string;
     /** One sentinel for all bands, or one per band. NaN is always treated as no data. */
     readonly noData?: number | readonly (number | null)[];
@@ -70,13 +75,16 @@ export type TileLoadResult = ImageBitmap | { image: ImageBitmap; raw?: RawTileSa
 
 /** A raster tile source supplied by the application. Return `null` for a missing tile. */
 export interface CustomTileSource extends RasterTileSourceCommon {
+    /** Loads the display image, and optionally raw samples, for one XYZ tile. Abort work when `signal` fires. */
     loadTile(z: number, x: number, y: number, signal: AbortSignal): Promise<TileLoadResult>;
     /** Optional native-resolution query in WGS 84, independent of the display tiles. */
     identify?(longitude: number, latitude: number, signal: AbortSignal): Promise<readonly (number | null)[] | null>;
 }
 
+/** A raster tile source given as a URL template or as a tile loading function. */
 export type RasterTileSource = TileSource | CustomTileSource;
 
+/** Validated options shared by both kinds of resolved raster tile source. */
 interface ResolvedRasterTileSourceCommon {
     readonly theme?: TileTheme;
     readonly attribution: readonly TileCredit[];
@@ -91,15 +99,21 @@ interface ResolvedRasterTileSourceCommon {
 export interface ResolvedTileSource extends ResolvedRasterTileSourceCommon {
     readonly urlTemplate: string;
     readonly subdomains: readonly string[];
+    /** Headers passed to the browser's tile request. */
     readonly headers?: HeadersInit;
+    /** Copy of the source's additional query parameters. */
     readonly query?: Readonly<Record<string, string | number | boolean>>;
 }
 
+/** A {@link CustomTileSource} with defaults applied and validated. */
 export interface ResolvedCustomTileSource extends ResolvedRasterTileSourceCommon {
+    /** The source's `loadTile`, bound to the source object. */
     readonly loadTile: CustomTileSource['loadTile'];
+    /** The source's `identify`, bound to the source object, when it has one. */
     readonly identify?: CustomTileSource['identify'];
 }
 
+/** Either kind of raster tile source with defaults applied and validated. */
 export type ResolvedRasterTileSource = ResolvedTileSource | ResolvedCustomTileSource;
 
 const DEFAULT_MIN_ZOOM = 0;
@@ -169,7 +183,17 @@ export function resolveTileSource(source: TileSource): ResolvedTileSource {
     };
 }
 
-/** Resolves either kind of raster tile source without changing the URL-only resolver. */
+/**
+ * Resolves either kind of raster tile source without changing the URL-only resolver.
+ *
+ * A source with `urlTemplate` goes through {@link resolveTileSource}. Any other
+ * source is treated as a {@link CustomTileSource}.
+ *
+ * @param source Source as written by the application.
+ * @returns The source with defaults applied.
+ * @throws If a URL source is invalid, a custom source has no `loadTile` function,
+ * or the theme, zoom range, tile size, sampling, or bounds are invalid.
+ */
 export function resolveRasterTileSource(source: RasterTileSource): ResolvedRasterTileSource {
     if ('urlTemplate' in source) return resolveTileSource(source);
     if (typeof source.loadTile !== 'function') throw new Error('A custom tile source needs a loadTile function.');
@@ -179,6 +203,7 @@ export function resolveRasterTileSource(source: RasterTileSource): ResolvedRaste
     };
 }
 
+/** Validates and applies defaults to the options shared by both source kinds. */
 function resolveRasterTileSourceCommon(source: RasterTileSourceCommon): ResolvedRasterTileSourceCommon {
     const { theme } = source;
     if (theme !== undefined && !['original', 'light', 'dark'].includes(theme)) {
@@ -249,7 +274,16 @@ export function expandTileUrl(source: ResolvedTileSource, tile: TileIndex): stri
     return source.query === undefined ? url : withTileQuery(url, source.query);
 }
 
-/** Adds or replaces query fields while keeping root-relative URLs root-relative. */
+/**
+ * Adds or replaces query fields while keeping root-relative URLs root-relative.
+ *
+ * Any `#` fragment stays at the end of the URL.
+ *
+ * @param url URL to update.
+ * @param query Fields to set. An `undefined` value removes that field.
+ * @param ignoreCase Whether a field also replaces existing fields whose names differ only in case.
+ * @returns The URL with the updated query string, or `url` unchanged when `query` is empty.
+ */
 export function withTileQuery(
     url: string, query: Readonly<Record<string, string | number | boolean | undefined>>, ignoreCase = false,
 ): string {
@@ -275,7 +309,13 @@ export function withTileQuery(
     return `${path}${formatted ? `?${formatted}` : ''}${suffix}`;
 }
 
-/** Whether the geographic footprint of an XYZ tile overlaps the configured extent. */
+/**
+ * Whether the geographic footprint of an XYZ tile overlaps the configured extent.
+ *
+ * @param tile XYZ tile index.
+ * @param bounds Source extent. Omitted bounds match every tile.
+ * @returns True when the footprint and the extent overlap with nonzero area.
+ */
 export function tileIntersectsSourceBounds(tile: TileIndex, bounds?: TileSourceBounds): boolean {
     if (!bounds) return true;
     const [west, south, east, north] = bounds;
@@ -287,7 +327,13 @@ export function tileIntersectsSourceBounds(tile: TileIndex, bounds?: TileSourceB
 /** A clipped rectangle in the tile's original UV coordinates. */
 export type TileUvBounds = readonly [u0: number, v0: number, u1: number, v1: number];
 
-/** Finds the part of a tile to draw. The zoom-zero tile may intersect both sides of wrapped bounds. */
+/**
+ * Finds the part of a tile to draw. The zoom-zero tile may intersect both sides of wrapped bounds.
+ *
+ * @param tile XYZ tile index.
+ * @param bounds Source extent; a west edge greater than east crosses the antimeridian.
+ * @returns Zero, one, or two UV rectangles clamped to `[0, 1]`, with v increasing southward.
+ */
 export function tileSourceUvBounds(tile: TileIndex, bounds: TileSourceBounds): readonly TileUvBounds[] {
     const footprint = tileLonLatBounds(tile);
     const [west, south, east, north] = bounds;

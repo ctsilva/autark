@@ -1,3 +1,23 @@
+/**
+ * @module VectorTileLayer
+ * Map layer that streams and draws Mapbox Vector Tiles.
+ *
+ * `AutkMap.loadVectorTiles` creates this layer. Each frame it selects the
+ * tiles the camera sees and asks a {@link TileStore} for them. Each loaded
+ * tile is decoded by the shared decoder worker when it is available and drawn
+ * by its own child layer (triangles, polylines or sprites), so tiles are
+ * cached and evicted independently. A tile that is still loading is drawn
+ * with its nearest loaded ancestor, or with its loaded descendants when
+ * zooming out; a tile is never drawn together with one of its ancestors.
+ *
+ * Style is shared by all tiles. Thematic coloring needs a fixed domain,
+ * explicit stops or fixed categories, because no tile sees all the data.
+ * Selection, hidden features and per-feature colors are keyed by feature
+ * identity rather than by tile, so they apply to every part of a feature,
+ * including tiles loaded later. Child layers are brought up to date lazily
+ * by comparing revision counters.
+ */
+
 import { ColorMap, ColorMapDomainStrategy } from '@urban-toolkit/autk-core';
 import type { Camera, ColorRGB } from '@urban-toolkit/autk-core';
 
@@ -24,33 +44,52 @@ import type { VectorTileMesh } from './vector-tile-mesh';
 import { resolveVectorTileSource } from './vector-tile-source';
 import type { LoadVectorTilesParams, ResolvedVectorTileSource, VectorTileFeatureHit, VectorTileFeatureId, VectorTileFeatureOverrides } from './vector-tile-source';
 
+/** Options for a {@link VectorTileLayer}: the `loadVectorTiles` parameters that are not layer render info. */
 export interface VectorTileLayerOptions extends Omit<LoadVectorTilesParams, 'id' | 'opacity' | 'colorMap'> {
+    /** Map CRS. Defaults to EPSG:3857. */
     crs?: string;
 }
 
+/** A cached tile: its decoded mesh and the child layer that draws it. */
 interface LoadedVectorTile {
     mesh?: VectorTileMesh;
     layer?: VectorLayer | SpriteLayer;
+    /** Category list the child's thematic values were built with. */
     categories?: readonly string[];
+    /** Size of the mesh buffers, for the cache's memory estimate. */
     bytes: number;
+    /** The layer revisions last applied to the child; compared in `syncTile`. */
     styleRevision: number;
     selectionRevision: number;
     overrideRevision: number;
 }
 
+/** Shared value for a tile that exists but has nothing to draw. */
 const EMPTY_TILE: LoadedVectorTile = { bytes: 0, styleRevision: -1, selectionRevision: -1, overrideRevision: 0 };
+/** Errors written to the console before further ones are muted. */
 const MAX_REPORTED_ERRORS = 8;
 
-/** Vector tiles with independently cached meshes, one shared style, and selection keyed by source identity. */
+/**
+ * Vector tiles with independently cached meshes, one shared style, and selection keyed by source identity.
+ *
+ * Feature IDs given to the selection and override methods are matched, as
+ * strings, against each feature's `id` and its `selectionId`.
+ */
 export class VectorTileLayer extends Layer {
     private readonly source: ResolvedVectorTileSource;
+    /** Created when the first tile is decoded. */
     private decoder?: VectorTileDecoder;
+    /** Cancels the archive header read on destroy. */
     private readonly archiveAbort = new AbortController();
+    /** Tiles that have a child layer, used to find loaded descendants when zooming out. */
     private readonly drawableTiles = new Map<string, TileIndex>();
     private renderer?: Renderer;
+    /** Created by `createPipeline`, after the archive header is read for PMTiles sources. */
     private store?: TileStore<LoadedVectorTile>;
+    /** Tile grid the store uses, narrowed to the archive's zoom range and bounds. */
     private grid?: ResolvedRasterTileSource;
     private archiveHeaderPending = false;
+    /** Tiles drawn in the current frame. */
     private visibleTiles: LoadedVectorTile[] = [];
     private selection = new Set<string>();
     private hiddenFeatures = new Set<string>();
@@ -60,9 +99,22 @@ export class VectorTileLayer extends Layer {
     private overrideRevision = 0;
     private destroyed = false;
     private reportedErrors = 0;
+    /** Time of the last error passed to `onError`, for transient (0) and permanent (1) errors. */
     private lastError = [-Infinity, -Infinity];
     private onError?: (message: string, permanent: boolean) => void;
 
+    /**
+     * Creates a vector tile layer. Tiles are not requested until `createPipeline`.
+     *
+     * @param layerInfo Layer ID and geometry type, which must match `options.type`.
+     * @param renderInfo Initial render settings.
+     * @param options Source, geometry family, styling property and tile options.
+     * @param getOrigin Returns the map origin, or `undefined` while there is none.
+     * @throws When this build lacks vector tile support, `sourceLayer` is blank,
+     * the layer type does not match `options.type`, `maxCachedTiles` is not a
+     * positive integer, thematic styling is set up without a property or with a
+     * colormap that lacks a fixed domain, or the source is invalid.
+     */
     constructor(
         layerInfo: LayerInfo,
         renderInfo: LayerRenderInfo,
@@ -82,9 +134,13 @@ export class VectorTileLayer extends Layer {
         this.source = resolveVectorTileSource(options.source);
     }
 
+    /** Credits to display for the source. */
     get credits(): readonly TileCredit[] { return this.source.attribution; }
+    /** Same as {@link credits}. */
     get attribution(): readonly TileCredit[] { return this.credits; }
+    /** Cache and request statistics, once the tile store exists. */
     get tileStats(): TileStoreStats | undefined { return this.store?.stats; }
+    /** Tiles queued or loading, plus one while the archive header is being read. */
     get pendingTiles(): number {
         return (this.archiveHeaderPending ? 1 : 0) + (this.store ? this.store.pendingCount + this.store.inFlightCount : 0);
     }
@@ -94,6 +150,13 @@ export class VectorTileLayer extends Layer {
         this.onError = listener;
     }
 
+    /**
+     * Starts loading tiles. For a PMTiles archive, the header is read first to
+     * learn its zoom range and bounds; a failure there is reported through the
+     * error listener.
+     *
+     * @param renderer Renderer the child layers draw with.
+     */
     createPipeline(renderer: Renderer): void {
         this.renderer = renderer;
         if (!this.source.readArchiveBounds) {
@@ -119,6 +182,7 @@ export class VectorTileLayer extends Layer {
         });
     }
 
+    /** Creates the tile store whose `load` reads, decodes and wraps each tile in a child layer. */
     private createStore(source: ResolvedRasterTileSource, renderer: Renderer): void {
         this.store?.destroy();
         this.store = new TileStore({
@@ -126,6 +190,7 @@ export class VectorTileLayer extends Layer {
             maxCachedTiles: this.options.maxCachedTiles,
             load: async (_url, signal, tile, finishNetworkRead) => {
                 const origin = this.getOrigin();
+                // Without an origin there is nowhere to place the tile; treat it as absent.
                 if (!origin) return null;
                 const bytes = await this.source.readTile(tile, signal, finishNetworkRead);
                 if (!bytes) return EMPTY_TILE;
@@ -141,6 +206,7 @@ export class VectorTileLayer extends Layer {
                     }, signal);
                 } catch (error) {
                     signal.throwIfAborted();
+                    // Only a worker timeout is worth retrying; other decode errors would repeat.
                     throw new TileLoadError(error instanceof Error ? error.message : String(error), { permanent: !(error instanceof Error && error.name === 'VectorTileDecodeTimeout') });
                 }
                 signal.throwIfAborted();
@@ -175,6 +241,7 @@ export class VectorTileLayer extends Layer {
         this.grid = source;
     }
 
+    /** Logs the first few errors and forwards at most one error per second of each kind to the listener. */
     private reportError(location: string, error: unknown, permanent: boolean): void {
         const message = `Vector tile layer '${this._layerInfo.id}': ${location} failed to load: ${error instanceof Error ? error.message : String(error)}`;
         if (this.reportedErrors < MAX_REPORTED_ERRORS) {
@@ -189,6 +256,14 @@ export class VectorTileLayer extends Layer {
         }
     }
 
+    /**
+     * Updates render settings shared by all tiles. Hiding the layer stops
+     * drawing tiles and clears the store's requested set.
+     *
+     * @param info Settings to change.
+     * @throws When thematic coloring is on and the layer has no `property`, or
+     * the colormap has neither explicit stops nor a fixed user domain or category list.
+     */
     override updateLayerRenderInfo(info: Partial<LayerRenderInfo>): void {
         const wasHidden = this._layerRenderInfo?.isSkip === true;
         // The base constructor calls this method before the vector tile options exist.
@@ -207,6 +282,7 @@ export class VectorTileLayer extends Layer {
         }
     }
 
+    /** Checks the colormap has a data-independent domain and computes it, since no tile sees all values. */
     private resolveColormap(colormap: LayerColormap): LayerColormap {
         const { config } = colormap;
         const domain = config.domainSpec;
@@ -222,11 +298,17 @@ export class VectorTileLayer extends Layer {
         return { ...colormap, computedDomain, computedLabels: ColorMap.computeLabels(computedDomain) };
     }
 
+    /** The colormap's category list, when its domain is categorical. */
     private get categories(): readonly string[] | undefined {
         const domain = this._layerRenderInfo.colormap.computedDomain;
         return typeof domain?.[0] === 'string' ? domain as string[] : undefined;
     }
 
+    /**
+     * Thematic values for a tile. For categorical styling, each component gets
+     * the index of its property value in `propertyCategories` (exact match) or
+     * the colormap categories (matched as a string); unmatched values are invalid.
+     */
     private theme(mesh: VectorTileMesh, categories?: readonly string[]): LayerThematic[] | undefined {
         const authored = this.options.propertyCategories;
         if ((!categories && !authored) || !mesh.data.thematic) return mesh.data.thematic;
@@ -239,6 +321,7 @@ export class VectorTileLayer extends Layer {
         });
     }
 
+    /** Render info for a child layer: the shared style plus any per-feature color overrides, without picking state. */
     private childRenderInfo(mesh: VectorTileMesh): LayerRenderInfo {
         const info = {
             ...this._layerRenderInfo,
@@ -258,6 +341,14 @@ export class VectorTileLayer extends Layer {
         return info;
     }
 
+    /**
+     * Selects the tiles for this view, requests missing ones, and chooses what
+     * to draw: each ready tile, otherwise its nearest loaded ancestor, otherwise
+     * its loaded descendants. Tiles covered by a drawn ancestor are skipped.
+     *
+     * @param camera Current map camera.
+     * @param viewport Optional target size in device pixels, passed to tile selection.
+     */
     override prepareRender(camera: Camera, viewport?: readonly [number, number]): void {
         const { store, grid } = this;
         const origin = this.getOrigin();
@@ -314,6 +405,7 @@ export class VectorTileLayer extends Layer {
         return false;
     }
 
+    /** Applies style, override and selection changes made since the child layer was last updated. */
     private syncTile(tile: LoadedVectorTile): void {
         const { layer, mesh } = tile;
         if (!layer || !mesh) return;
@@ -343,18 +435,34 @@ export class VectorTileLayer extends Layer {
         }
     }
 
+    /**
+     * Draws the tiles chosen by the last `prepareRender`.
+     *
+     * @param camera Current map camera.
+     * @param pass Render pass to record into.
+     */
     renderPass(camera: Camera, pass: GPURenderPassEncoder): void {
         for (const tile of this.visibleTiles) tile.layer?.renderPass(camera, pass);
     }
 
-    /** Highlights every loaded part of each source feature, including tiles loaded later. */
+    /**
+     * Highlights every loaded part of each source feature, including tiles loaded later.
+     * Replaces the previous selection.
+     *
+     * @param ids Feature IDs or selection IDs to highlight.
+     */
     setFeatureSelection(ids: readonly VectorTileFeatureId[]): void {
         this.selection = new Set(ids.map(String));
         this.selectionRevision++;
         this.notifyChange();
     }
 
-    /** Sets feature visibility and colors on existing and future tiles. */
+    /**
+     * Sets feature visibility and colors on existing and future tiles.
+     * Replaces the previous overrides.
+     *
+     * @param overrides Features to hide and per-feature colors.
+     */
     setFeatureOverrides({ hidden = [], colors }: VectorTileFeatureOverrides): void {
         this.hiddenFeatures = new Set(hidden.map(String));
         this.featureColors = new Map();
@@ -369,7 +477,21 @@ export class VectorTileLayer extends Layer {
             (selectionId !== undefined && this.hiddenFeatures.has(selectionId));
     }
 
-    /** Resolves visible GPU picking hits to stable IDs and original feature metadata. */
+    /**
+     * Resolves visible GPU picking hits to stable IDs and original feature metadata.
+     *
+     * Each drawn tile is queried through `queryChild`; for polygons, tiles whose
+     * bounds miss the picked ground area are skipped. Hidden features are
+     * dropped, and a feature split across tiles is returned once.
+     *
+     * @param x Canvas x in CSS pixels.
+     * @param y Canvas y in CSS pixels.
+     * @param tolerance Picking radius in CSS pixels.
+     * @param camera Current map camera.
+     * @param queryChild Reads the picked component indices of one child layer.
+     * @returns Metadata of the picked features, or an empty list when the layer
+     * is hidden or destroyed.
+     */
     async queryFeatures(
         x: number,
         y: number,
@@ -409,6 +531,10 @@ export class VectorTileLayer extends Layer {
         return hits;
     }
 
+    /**
+     * Ground-plane box under the picking square, in map coordinates relative to
+     * the origin, or `undefined` when any corner ray does not hit the ground.
+     */
     private pickGroundBounds(x: number, y: number, tolerance: number, camera: Camera): [number, number, number, number] | undefined {
         const width = this.renderer?.cssWidth ?? 0;
         const height = this.renderer?.cssHeight ?? 0;
@@ -429,6 +555,7 @@ export class VectorTileLayer extends Layer {
         return [Math.min(...gx), Math.min(...gy), Math.max(...gx), Math.max(...gy)];
     }
 
+    /** Cancels pending reads, releases all tiles and child layers, and detaches from the shared decoder. */
     override destroy(): void {
         this.destroyed = true;
         this.archiveAbort.abort();

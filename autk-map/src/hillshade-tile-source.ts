@@ -1,3 +1,19 @@
+/**
+ * @module HillshadeTileSource
+ * Raster tile source that shades terrain from DEM tiles.
+ *
+ * `createHillshadeTileSource` wraps a Terrarium or Mapbox RGB terrain source
+ * and returns a `CustomTileSource` for `AutkMap.loadTiles`. Each tile is
+ * shaded from its own heights and, at its edges, from the heights of its four
+ * neighbors when they load. Lit slopes become translucent white and slopes
+ * facing away from the sun a translucent shadow color.
+ *
+ * Neighbor DEM tiles are shared through a small cache: a DEM requested by
+ * several loading tiles is fetched once, and the fetch is aborted only when
+ * every tile waiting on it has been cancelled. Each tile also carries its
+ * heights as a raw sample band.
+ */
+
 import { mercatorYToLat } from '@urban-toolkit/autk-core';
 
 import type { DemTile } from './dem-decode';
@@ -19,10 +35,13 @@ export interface HillshadeOptions {
     shadowColor?: string;
 }
 
+/** Options for {@link createHillshadeTileSource}. */
 export interface HillshadeTileSourceOptions extends HillshadeOptions {
+    /** Elevation tiles to shade. */
     source: TerrainTileSource;
 }
 
+/** Unit vector toward the sun and the shadow color. */
 interface HillshadeLighting {
     east: number;
     north: number;
@@ -35,9 +54,11 @@ const DEM_CACHE_TILES = 64;
 
 type Neighborhood = Partial<Record<'north' | 'south' | 'east' | 'west', DemTile>>;
 
+/** A DEM fetch in flight. */
 interface PendingDem {
     controller: AbortController;
     result: Promise<DemTile>;
+    /** Tiles still waiting on the fetch; it is aborted when this drops to 0. */
     readers: number;
 }
 
@@ -49,6 +70,7 @@ class DemNeighborhoodCache {
 
     constructor(private readonly load: (tile: TileIndex, signal: AbortSignal) => Promise<DemTile>) {}
 
+    /** Resolves with the DEM tile, sharing a fetch already in flight; rejects when `signal` aborts. */
     read(tile: TileIndex, signal: AbortSignal): Promise<DemTile> {
         signal.throwIfAborted();
         const key = `${tile.z}/${tile.x}/${tile.y}`;
@@ -84,6 +106,8 @@ class DemNeighborhoodCache {
         const result = this.load(tile, controller.signal);
         const pending = { controller, result, readers: 0 };
         this.pending.set(key, pending);
+        // Cache the result only if this fetch is still the current one for the key.
+        // Evict least recently used tiles past the byte and tile limits.
         void result.then(dem => {
             if (this.pending.get(key) !== pending) return;
             this.pending.delete(key);
@@ -101,6 +125,7 @@ class DemNeighborhoodCache {
     }
 }
 
+/** Validates the lighting options and converts them to a sun vector. */
 function lightFromOptions({ azimuth = 315, elevation = 45, shadowColor = '#473b24' }: HillshadeOptions): HillshadeLighting {
     if (!Number.isFinite(azimuth) || !Number.isFinite(elevation) || elevation < 0 || elevation > 90) {
         throw new Error('Hillshade needs a finite azimuth and an elevation between 0 and 90 degrees.');
@@ -117,13 +142,23 @@ function lightFromOptions({ azimuth = 315, elevation = 45, shadowColor = '#473b2
     };
 }
 
-/** Converts the local DEM slope to a translucent shadow or highlight. */
+/**
+ * Converts the local DEM slope to a translucent shadow or highlight.
+ *
+ * @param dem Heights of the tile, in meters.
+ * @param tile The tile the DEM covers, used for the ground size of a pixel.
+ * @param options Sun direction and shadow color.
+ * @param neighbors Adjacent DEM tiles used for slopes at the tile edges.
+ * @returns RGBA pixels, `dem.size` by `dem.size`; pixels without a finite height are transparent.
+ * @throws When the lighting options are out of range or the shadow color is not `#RRGGBB`.
+ */
 export function hillshadePixels(
     dem: DemTile, tile: TileIndex, options: HillshadeOptions = {}, neighbors: Neighborhood = {},
 ): Uint8ClampedArray<ArrayBuffer> {
     return shade(dem, tile, lightFromOptions(options), neighbors);
 }
 
+/** Implements {@link hillshadePixels} with validated lighting. */
 function shade(dem: DemTile, tile: TileIndex, sun: HillshadeLighting, neighbors: Neighborhood): Uint8ClampedArray<ArrayBuffer> {
     const { size, heights } = dem;
     const pixels = new Uint8ClampedArray(size * size * 4);
@@ -131,6 +166,7 @@ function shade(dem: DemTile, tile: TileIndex, sun: HillshadeLighting, neighbors:
     const mercatorPixel = (maxY - minY) / size;
     for (let y = 0; y < size; y++) {
         const latitude = mercatorYToLat(maxY - (y + 0.5) * mercatorPixel);
+        // Mercator meters overstate ground distance by 1 / cos(latitude).
         const metersPerPixel = mercatorPixel * Math.cos(latitude * Math.PI / 180);
         const row = y * size;
         for (let x = 0; x < size; x++) {
@@ -143,6 +179,8 @@ function shade(dem: DemTile, tile: TileIndex, sun: HillshadeLighting, neighbors:
             const south = y + 1 < size ? heights[index + size] : neighbors.south?.heights[x];
             const slopeEast = gradient(west, east, center) / metersPerPixel;
             const slopeNorth = -gradient(north, south, center) / metersPerPixel;
+            // Lambert shading relative to flat ground: darker than flat draws shadow,
+            // brighter draws a fainter white highlight.
             const illumination = Math.max(0, (sun.up - slopeEast * sun.east - slopeNorth * sun.north)
                 / Math.hypot(slopeEast, slopeNorth, 1));
             const difference = illumination - sun.up;
@@ -157,6 +195,7 @@ function shade(dem: DemTile, tile: TileIndex, sun: HillshadeLighting, neighbors:
     return pixels;
 }
 
+/** Height change per pixel; falls back to a one-sided difference when a neighbor is missing. */
 function gradient(low: number | undefined, high: number | undefined, center: number): number {
     const validLow = low !== undefined && Number.isFinite(low);
     const validHigh = high !== undefined && Number.isFinite(high);
@@ -165,7 +204,13 @@ function gradient(low: number | undefined, high: number | undefined, center: num
     return validHigh ? high - center : 0;
 }
 
-/** Makes a hillshade raster source from Terrarium or Mapbox RGB elevation tiles. */
+/**
+ * Makes a hillshade raster source from Terrarium or Mapbox RGB elevation tiles.
+ *
+ * @param options The terrain source and lighting options.
+ * @returns A custom tile source with the terrain source's bounds, zoom range and attribution.
+ * @throws When the terrain source or lighting options are invalid.
+ */
 export function createHillshadeTileSource(options: HillshadeTileSourceOptions): CustomTileSource {
     const source = resolveTerrainTileSource(options.source);
     const sun = lightFromOptions(options);
@@ -177,9 +222,12 @@ export function createHillshadeTileSource(options: HillshadeTileSourceOptions): 
         minZoom: source.minZoom, maxZoom: source.maxZoom,
         async loadTile(z, x, y, signal) {
             signal.throwIfAborted();
+            // Releases the neighbor reads if the tile's own DEM fails first. A missing
+            // neighbor only loses edge accuracy, so its errors are ignored.
             const neighborhood = new AbortController();
             const request = AbortSignal.any([signal, neighborhood.signal]);
             const index = { z, x, y };
+            // East and west wrap around the antimeridian.
             const span = tilesPerAxis(z);
             const offsets = { north: [x, y - 1], south: [x, y + 1], east: [(x + 1) % span, y], west: [(x + span - 1) % span, y] };
             const neighbors = Object.entries(offsets).map(async ([direction, [x, y]]) => {

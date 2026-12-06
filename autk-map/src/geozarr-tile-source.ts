@@ -23,13 +23,14 @@ import type { Array as ZarrArray, Attributes, Chunk, DataType, NumberDataType } 
 import { ADVANCED_TILE_SOURCES } from './advanced-tile-sources';
 import { resolveRasterTileSource } from './tile-source';
 import type { CustomTileSource } from './tile-source';
+import { TileReadCache } from './tile-read-cache';
 import {
-    geographicRasterFootprints, intersectRasterBounds, mercatorTileBounds, rasterTileImageData, unionGeographicRasterBounds,
+    geographicRasterFootprints, intersectRasterBounds, mercatorTileBounds, rasterPixelGrid, rasterTileImageData, unionGeographicRasterBounds,
 } from './tiled-raster-utils';
 import type { RasterBounds, RasterRange } from './tiled-raster-utils';
 
 /** A Zarr group with named two-dimensional numeric arrays and regular spatial grids. */
-export interface GeoZarrTileSourceOptions extends Omit<CustomTileSource, 'loadTile' | 'identify' | 'theme'> {
+export interface GeoZarrTileSourceOptions extends Omit<CustomTileSource, 'loadTile' | 'loadRawTile' | 'identify' | 'theme'> {
     /** HTTP(S) or root-relative URL of the Zarr group. */
     url: string;
     /** Array names in output order; each resolution level must contain these bands. */
@@ -196,7 +197,36 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
         longitudeOffset: 0,
     }];
     const size = options.tileSize ?? 256;
-    const cache = new ChunkCache();
+    const cache = new TileReadCache<string, Chunk<NumberDataType>>(
+        chunk => chunk.data.byteLength, MAX_CACHED_BYTES, MAX_CACHED_CHUNKS,
+    );
+    const loadRawTile: NonNullable<CustomTileSource['loadRawTile']> = async (z, x, y, signal) => {
+        signal.throwIfAborted();
+        const tileBounds = mercatorTileBounds({ z, x, y });
+        const overlaps = envelopes.flatMap(({ bounds, longitudeOffset }) => {
+            const overlap = intersectRasterBounds(tileBounds, bounds);
+            return overlap ? [{ bounds: overlap, longitudeOffset }] : [];
+        });
+        if (!overlaps.length) return null;
+        const mx = (tileBounds[2] - tileBounds[0]) / size;
+        const my = (tileBounds[3] - tileBounds[1]) / size;
+        // Tile pixel size in source units, estimated from each overlap's projected extent.
+        let sourceDx = Infinity, sourceDy = Infinity;
+        for (const { bounds: overlap } of overlaps) {
+            const projected = fromMercator ? reprojectBounds(overlap, 'EPSG:3857', crs) : overlap;
+            sourceDx = Math.min(sourceDx, (projected[2] - projected[0]) / (overlap[2] - overlap[0]) * mx);
+            sourceDy = Math.min(sourceDy, (projected[3] - projected[1]) / (overlap[3] - overlap[1]) * my);
+        }
+        const level = levels.find(level => Math.abs(level.dx) <= sourceDx * 1.000001 && Math.abs(level.dy) <= sourceDy * 1.000001) ?? finest;
+        const pixels = mapPixels(level, overlaps,
+            rasterPixelGrid(tileBounds, size, size, fromMercator, crs === 'EPSG:4326' || crs === 'EPSG:3395'), size);
+        const bands: Float32Array[] = [];
+        // Limit chunk reads across bands even when a tile covers many source chunks.
+        for (const band of level.bands) bands.push(await readBand(band, pixels, signal, cache));
+        signal.throwIfAborted();
+        if (!bands.some(band => band.some(Number.isFinite))) return null;
+        return { width: size, height: size, crs: 'EPSG:3857', bounds: tileBounds, bands };
+    };
     const source: CustomTileSource = {
         attribution: options.attribution,
         minZoom: options.minZoom,
@@ -206,37 +236,16 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
             Math.max(-180, geographic[0]), Math.max(-90, geographic[1]),
             Math.min(180, geographic[2]), Math.min(90, geographic[3]),
         ],
+        loadRawTile,
         async loadTile(z, x, y, signal) {
-            signal.throwIfAborted();
-            const tileBounds = mercatorTileBounds({ z, x, y });
-            const overlaps = envelopes.flatMap(({ bounds, longitudeOffset }) => {
-                const overlap = intersectRasterBounds(tileBounds, bounds);
-                return overlap ? [{ bounds: overlap, longitudeOffset }] : [];
-            });
-            if (!overlaps.length) return null;
-            const mx = (tileBounds[2] - tileBounds[0]) / size;
-            const my = (tileBounds[3] - tileBounds[1]) / size;
-            // Tile pixel size in source units, estimated from each overlap's projected extent.
-            let sourceDx = Infinity, sourceDy = Infinity;
-            for (const { bounds: overlap } of overlaps) {
-                const projected = fromMercator ? reprojectBounds(overlap, 'EPSG:3857', crs) : overlap;
-                sourceDx = Math.min(sourceDx, (projected[2] - projected[0]) / (overlap[2] - overlap[0]) * mx);
-                sourceDy = Math.min(sourceDy, (projected[3] - projected[1]) / (overlap[3] - overlap[1]) * my);
-            }
-            const level = levels.find(level => Math.abs(level.dx) <= sourceDx * 1.000001 && Math.abs(level.dy) <= sourceDy * 1.000001) ?? finest;
-            const pixels = mapPixels(level, tileBounds, overlaps, size, fromMercator);
-            const bands: Float32Array[] = [];
-            // Limit chunk reads across bands even when a tile covers many source chunks.
-            for (const band of level.bands) bands.push(await readBand(band, pixels, signal, cache));
-            signal.throwIfAborted();
-            if (!bands.some(band => band.some(Number.isFinite))) return null;
-
-            const image = await createImageBitmap(rasterTileImageData(bands, ranges, display, size));
+            const raw = await loadRawTile(z, x, y, signal);
+            if (!raw) return null;
+            const image = await createImageBitmap(rasterTileImageData(raw.bands, ranges, display, size));
             if (signal.aborted) {
                 image.close();
                 signal.throwIfAborted();
             }
-            return { image, raw: { width: size, height: size, crs: 'EPSG:3857', bounds: tileBounds, bands } };
+            return { image, raw };
         },
     };
     resolveRasterTileSource(source);
@@ -371,21 +380,18 @@ function displayRange(array: ZarrArray<NumberDataType>, override?: RasterRange |
 
 /** Finds the level pixel under the center of each tile pixel. */
 function mapPixels(
-    level: Level, tile: RasterBounds, overlaps: readonly RasterOverlap[], size: number,
-    project?: ReturnType<typeof createCoordinateTransform>,
+    level: Level, overlaps: readonly RasterOverlap[], grid: ReturnType<typeof rasterPixelGrid>, size: number,
 ): PixelMap {
     const rows = new Float64Array(size * size).fill(-1);
     const columns = new Float64Array(size * size);
-    const dx = (tile[2] - tile[0]) / size;
-    const dy = (tile[3] - tile[1]) / size;
     for (const { bounds: overlap, longitudeOffset } of overlaps) {
         for (let row = 0; row < size; row++) {
-            const my = tile[3] - (row + 0.5) * dy;
-            if (my < overlap[1] || my > overlap[3]) continue;
+            const my = grid.y(row);
+            if (my < overlap[1] || my >= overlap[3]) continue;
             for (let column = 0; column < size; column++) {
-                const mx = tile[0] + (column + 0.5) * dx;
+                const mx = grid.x(column);
                 if (mx < overlap[0] || mx >= overlap[2]) continue;
-                const [x, y] = project ? project([mx, my]) : [mx, my];
+                const [x, y] = grid.project(column, row);
                 const sourceColumn = Math.floor((x + longitudeOffset - level.x) / level.dx);
                 const sourceRow = Math.floor((y - level.y) / level.dy);
                 if (!(sourceColumn >= 0 && sourceColumn < level.width && sourceRow >= 0 && sourceRow < level.height)) continue;
@@ -402,7 +408,7 @@ function mapPixels(
  * Reads one band for the mapped tile pixels. Pixels are grouped by chunk, and
  * chunks are fetched in batches of MAX_PARALLEL_CHUNKS unless cached.
  */
-async function readBand(band: Band, pixels: PixelMap, signal: AbortSignal, cache: ChunkCache): Promise<Float32Array> {
+async function readBand(band: Band, pixels: PixelMap, signal: AbortSignal, cache: TileReadCache<string, Chunk<NumberDataType>>): Promise<Float32Array> {
     const { array, row, column } = band;
     const chunkRows = array.chunks[row]!;
     const chunkColumns = array.chunks[column]!;
@@ -427,12 +433,7 @@ async function readBand(band: Band, pixels: PixelMap, signal: AbortSignal, cache
     for (let batch = 0; batch < entries.length; batch += MAX_PARALLEL_CHUNKS) {
         signal.throwIfAborted();
         await Promise.all(entries.slice(batch, batch + MAX_PARALLEL_CHUNKS).map(async ([id, { indices, pixels: requests }]) => {
-            let chunk = cache.get(id);
-            if (!chunk) {
-                chunk = await array.getChunk(indices, { signal });
-                signal.throwIfAborted();
-                cache.set(id, chunk);
-            }
+            const chunk = await cache.read(id, signal, requestSignal => array.getChunk(indices, { signal: requestSignal }));
             for (const pixel of requests) {
                 const chunkRow = pixels.rows[pixel]! % chunkRows;
                 const chunkColumn = pixels.columns[pixel]! % chunkColumns;
@@ -442,35 +443,4 @@ async function readBand(band: Band, pixels: PixelMap, signal: AbortSignal, cache
         }));
     }
     return output;
-}
-
-/**
- * Shares completed chunks between nearby XYZ tiles without coupling their cancellation.
- * Least recently used chunks are evicted past MAX_CACHED_CHUNKS or MAX_CACHED_BYTES.
- */
-class ChunkCache {
-    private readonly chunks = new Map<string, Chunk<NumberDataType>>();
-    private bytes = 0;
-
-    get(id: string): Chunk<NumberDataType> | undefined {
-        const chunk = this.chunks.get(id);
-        if (chunk) {
-            this.chunks.delete(id);
-            this.chunks.set(id, chunk);
-        }
-        return chunk;
-    }
-
-    set(id: string, chunk: Chunk<NumberDataType>): void {
-        const previous = this.chunks.get(id);
-        if (previous) this.bytes -= previous.data.byteLength;
-        this.chunks.set(id, chunk);
-        this.bytes += chunk.data.byteLength;
-        while (this.chunks.size > MAX_CACHED_CHUNKS || this.bytes > MAX_CACHED_BYTES) {
-            const oldest = this.chunks.keys().next().value;
-            if (oldest === undefined) break;
-            this.bytes -= this.chunks.get(oldest)!.data.byteLength;
-            this.chunks.delete(oldest);
-        }
-    }
 }

@@ -21,11 +21,12 @@ import type GeoTIFF from 'geotiff';
 import type { TypedArray } from 'geotiff';
 
 import { ADVANCED_TILE_SOURCES } from './advanced-tile-sources';
+import { TileReadCache } from './tile-read-cache';
 import { resolveRasterTileSource } from './tile-source';
 import type { CustomTileSource } from './tile-source';
 
 import {
-    geographicRasterFootprints, intersectRasterBounds, mercatorTileBounds, rasterTileImageData, unionGeographicRasterBounds,
+    geographicRasterFootprints, intersectRasterBounds, mercatorTileBounds, rasterPixelGrid, rasterTileImageData, unionGeographicRasterBounds,
 } from './tiled-raster-utils';
 import type { GeographicRasterFootprint, RasterBounds as Bounds, RasterRange as Range } from './tiled-raster-utils';
 
@@ -38,6 +39,8 @@ const OVERVIEW_TOLERANCE = 1.000001;
 // larger windows are read block by block, aligned to the file's internal tiles.
 const MAX_WINDOW_SCALE = 4;
 const MAX_PARALLEL_BLOCKS = 8;
+const BLOCK_CACHE_BYTES = 24 * 1024 * 1024;
+const EXPENSIVE_TILE_BLOCK_COUNT = 256;
 
 /** One file contributing bands to a raster tile source. */
 export interface CogTileFileOptions {
@@ -56,7 +59,7 @@ export interface CogTileFileOptions {
 }
 
 /** Cloud Optimized GeoTIFF files composed as one tiled raster with concatenated bands. */
-export interface CogTileSourceOptions extends Omit<CustomTileSource, 'loadTile' | 'identify' | 'theme'> {
+export interface CogTileSourceOptions extends Omit<CustomTileSource, 'loadTile' | 'loadRawTile' | 'identify' | 'theme'> {
     /** The files, in band order. Their selected bands are concatenated. */
     files: readonly CogTileFileOptions[];
     /** Zero-based grayscale or RGB channels from the concatenated bands. */
@@ -90,6 +93,8 @@ interface CogFile {
     /** All levels including `base`, coarsest first. */
     overviews: readonly CogOverview[];
     noData: number | null;
+    cache: TileReadCache<string, TypedArray[]>;
+    warnedAboutOverviews: boolean;
 }
 
 /**
@@ -119,22 +124,28 @@ export async function createCogTileSource(options: CogTileSourceOptions): Promis
         throw new Error('COG color bands must name one grayscale band or three RGB bands from the selected files.');
     }
     const size = options.tileSize ?? 256;
+    const loadRawTile: NonNullable<CustomTileSource['loadRawTile']> = async (z, x, y, signal) => {
+        signal.throwIfAborted();
+        const bounds = mercatorTileBounds({ z, x, y });
+        const bands = (await Promise.all(files.map(file => readCogBands(file, bounds, size, signal)))).flat();
+        signal.throwIfAborted();
+        if (!bands.some(band => band.some(Number.isFinite))) return null;
+        return { width: size, height: size, crs: 'EPSG:3857', bounds, bands };
+    };
     const source: CustomTileSource = {
         attribution: options.attribution,
         bounds: options.bounds ?? unionGeographicRasterBounds(files.flatMap(file => file.footprints.map(part => part.bounds))),
         minZoom: options.minZoom, maxZoom: options.maxZoom, tileSize: size,
+        loadRawTile,
         async loadTile(z, x, y, signal) {
-            signal.throwIfAborted();
-            const bounds = mercatorTileBounds({ z, x, y });
-            const bands = (await Promise.all(files.map(file => readCogBands(file, bounds, size, signal)))).flat();
-            signal.throwIfAborted();
-            if (!bands.some(band => band.some(Number.isFinite))) return null;
-            const image = await createImageBitmap(rasterTileImageData(bands, ranges, display, size));
+            const raw = await loadRawTile(z, x, y, signal);
+            if (!raw) return null;
+            const image = await createImageBitmap(rasterTileImageData(raw.bands, ranges, display, size));
             if (signal.aborted) {
                 image.close();
                 signal.throwIfAborted();
             }
-            return { image, raw: { width: size, height: size, crs: 'EPSG:3857', bounds, bands } };
+            return { image, raw };
         },
         async identify(longitude, latitude, signal) {
             signal.throwIfAborted();
@@ -207,6 +218,8 @@ async function openCog(
         noData: file.noData === undefined ? base.getGDALNoData() : file.noData,
         fromMercator: crs === 'EPSG:3857' ? null : createCoordinateTransform('EPSG:3857', crs),
         fromLonLat: crs === 'EPSG:4326' ? null : createCoordinateTransform('EPSG:4326', crs),
+        cache: new TileReadCache(bands => bands.reduce((sum, band) => sum + band.byteLength, 0), BLOCK_CACHE_BYTES, 256),
+        warnedAboutOverviews: false,
     };
 }
 
@@ -270,8 +283,8 @@ async function readCogBands(file: CogFile, tile: Bounds, size: number, signal: A
 
 /**
  * Fills the tile pixels inside `overlap` (Web Mercator) from one footprint of a file.
- * Tile pixels are grouped by the source block they fall in, and each block is
- * read once over the smallest window covering its pixels.
+ * Tile pixels are grouped by TIFF block. A bounded per-file cache reuses decoded
+ * blocks between tile requests and holds only small windows for very large TIFF strips.
  */
 async function readCogWindow(
     file: CogFile, tile: Bounds, size: number, overlap: Bounds, longitudeOffset: number, output: Float32Array[], signal: AbortSignal,
@@ -294,43 +307,54 @@ async function readCogWindow(
     const x1 = Math.min(image.getWidth(), Math.ceil((clipped[2] - originX) / pixelX));
     const y1 = Math.min(image.getHeight(), Math.ceil((originY - clipped[1]) / pixelY));
     if (x0 >= x1 || y0 >= y1) return;
-    const bounded = x1 - x0 <= MAX_WINDOW_SCALE * size && y1 - y0 <= MAX_WINDOW_SCALE * size;
-    const blockWidth = bounded ? x1 - x0 : image.getTileWidth();
-    const blockHeight = bounded ? y1 - y0 : image.getTileHeight();
+    const blockWidth = image.getTileWidth(), blockHeight = image.getTileHeight();
+    const readWholeBlock = blockWidth <= MAX_WINDOW_SCALE * size && blockHeight <= MAX_WINDOW_SCALE * size
+        && 8 * blockWidth * blockHeight * file.bands.length <= BLOCK_CACHE_BYTES / MAX_PARALLEL_BLOCKS;
+    const grid = rasterPixelGrid(tile, size, size, file.fromMercator, file.crs === 'EPSG:4326' || file.crs === 'EPSG:3395');
+    const overviewIndex = file.overviews.indexOf(overview);
     const blocks = new Map<string, { window: PixelWindow; pixels: Array<readonly [column: number, row: number, output: number]> }>();
     for (let row = 0; row < size; row++) {
-        const my = tile[3] - (row + 0.5) * tilePixelY;
+        const my = grid.y(row);
         if (my < overlap[1] || my >= overlap[3]) continue;
         for (let col = 0; col < size; col++) {
-            const mx = tile[0] + (col + 0.5) * tilePixelX;
+            const mx = grid.x(col);
             if (mx < overlap[0] || mx >= overlap[2]) continue;
-            const [sx, sy] = file.fromMercator ? file.fromMercator([mx, my]) : [mx, my];
+            const [sx, sy] = grid.project(col, row);
             const px = Math.floor((sx + longitudeOffset - originX) / pixelX);
             const py = Math.floor((originY - sy) / pixelY);
             if (px < x0 || px >= x1 || py < y0 || py >= y1) continue;
-            const left = bounded ? x0 : Math.floor(px / blockWidth) * blockWidth;
-            const top = bounded ? y0 : Math.floor(py / blockHeight) * blockHeight;
+            const left = Math.floor(px / blockWidth) * blockWidth;
+            const top = Math.floor(py / blockHeight) * blockHeight;
             const key = `${left}/${top}`;
             const block = blocks.get(key);
             if (block) block.pixels.push([px, py, row * size + col]);
             else {
-                const window: PixelWindow = [px, py, px + 1, py + 1];
+                const window: PixelWindow = readWholeBlock
+                    ? [left, top, Math.min(left + blockWidth, image.getWidth()), Math.min(top + blockHeight, image.getHeight())]
+                    : [px, py, px + 1, py + 1];
                 blocks.set(key, { window, pixels: [[px, py, row * size + col]] });
             }
         }
+    }
+    if (blocks.size > EXPENSIVE_TILE_BLOCK_COUNT && !file.warnedAboutOverviews) {
+        file.warnedAboutOverviews = true;
+        console.warn(`A COG tile needs ${blocks.size} source blocks at its selected resolution. Add coarser overviews to reduce low-zoom reads.`);
     }
     // Workers share one iterator, so at most MAX_PARALLEL_BLOCKS reads run at once.
     const pending = blocks.values();
     const readBlocks = async () => {
         for (const { window, pixels } of pending) {
             signal.throwIfAborted();
-            for (const [px, py] of pixels) {
-                window[0] = Math.min(window[0], px);
-                window[1] = Math.min(window[1], py);
-                window[2] = Math.max(window[2], px + 1);
-                window[3] = Math.max(window[3], py + 1);
+            if (!readWholeBlock) {
+                for (const [px, py] of pixels) {
+                    window[0] = Math.min(window[0], px);
+                    window[1] = Math.min(window[1], py);
+                    window[2] = Math.max(window[2], px + 1);
+                    window[3] = Math.max(window[3], py + 1);
+                }
             }
-            const samples = await image.readRasters({ window, samples: file.bands, interleave: false, signal });
+            const samples = await file.cache.read(`${overviewIndex}:${window.join(',')}`, signal,
+                requestSignal => image.readRasters({ window, samples: file.bands, interleave: false, signal: requestSignal }));
             signal.throwIfAborted();
             const [left, top, right] = window;
             for (const [px, py, target] of pixels) {

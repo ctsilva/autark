@@ -143,3 +143,19 @@ export function rasterTileImageData(bands: readonly Float32Array[], ranges: read
     }
     return new ImageData(pixels, size, size);
 }
+/** Pixel centers shared by raster readers and the upload-time band resampler. */
+export function rasterPixelGrid(
+    bounds: readonly [number, number, number, number], width: number, height: number,
+    transform?: ((point: [number, number]) => number[]) | null, separable = false,
+) {
+    const dx = (bounds[2] - bounds[0]) / width, dy = (bounds[3] - bounds[1]) / height;
+    const x = (column: number) => bounds[0] + (column + 0.5) * dx;
+    const y = (row: number) => bounds[3] - (row + 0.5) * dy;
+    if (!transform) return { x, y, project: (column: number, row: number) => [x(column), y(row)] };
+    if (!separable) return { x, y, project: (column: number, row: number) => transform([x(column), y(row)]) };
+    // Geographic and Mercator axes are independent. Transform each axis once
+    // without approximating the CRS transform or its nonlinear latitude axis.
+    const X = Float64Array.from({ length: width }, (_, column) => transform([x(column), y(0)])[0]);
+    const Y = Float64Array.from({ length: height }, (_, row) => transform([x(0), y(row)])[1]);
+    return { x, y, project: (column: number, row: number) => [X[column], Y[row]] };
+}

@@ -246,6 +246,14 @@ export class TileLayer<Source extends RasterTileSource = TileSource> extends Lay
             maxCachedTiles: this._options.maxCachedTiles,
             maxCachedBytes: this._options.maxCachedBytes ?? ('loadTile' in this._source ? DEFAULT_MAX_CACHED_BYTES : undefined),
             load: async (url, signal, tile) => {
+                if (this._colorProgram && 'loadTile' in this._source && this._source.loadRawTile) {
+                    const samples = await this._source.loadRawTile(tile.z, tile.x, tile.y, signal);
+                    signal.throwIfAborted();
+                    if (!samples) return null;
+                    const raw = locateTileSamples(tile, samples);
+                    const bands = rasterBandsForGpu(tile, raw, this._colorProgram.bands);
+                    return { ...pipeline.createBandTexture(bands, raw.width, raw.height), raw };
+                }
                 const result = 'loadTile' in this._source
                     ? await this._source.loadTile(tile.z, tile.x, tile.y, signal)
                     : await fetchTileImage(url, signal, undefined, this._source.headers);

@@ -77,6 +77,8 @@ export type TileLoadResult = ImageBitmap | { image: ImageBitmap; raw?: RawTileSa
 export interface CustomTileSource extends RasterTileSourceCommon {
     /** Loads the display image, and optionally raw samples, for one XYZ tile. Abort work when `signal` fires. */
     loadTile(z: number, x: number, y: number, signal: AbortSignal): Promise<TileLoadResult>;
+    /** Optional numeric-only read when the layer shades bands on the GPU. */
+    loadRawTile?(z: number, x: number, y: number, signal: AbortSignal): Promise<RawTileSamples | null>;
     /** Optional native-resolution query in WGS 84, independent of the display tiles. */
     identify?(longitude: number, latitude: number, signal: AbortSignal): Promise<readonly (number | null)[] | null>;
 }
@@ -109,6 +111,7 @@ export interface ResolvedTileSource extends ResolvedRasterTileSourceCommon {
 export interface ResolvedCustomTileSource extends ResolvedRasterTileSourceCommon {
     /** The source's `loadTile`, bound to the source object. */
     readonly loadTile: CustomTileSource['loadTile'];
+    readonly loadRawTile?: CustomTileSource['loadRawTile'];
     /** The source's `identify`, bound to the source object, when it has one. */
     readonly identify?: CustomTileSource['identify'];
 }
@@ -199,6 +202,7 @@ export function resolveRasterTileSource(source: RasterTileSource): ResolvedRaste
     if (typeof source.loadTile !== 'function') throw new Error('A custom tile source needs a loadTile function.');
     return {
         ...resolveRasterTileSourceCommon(source), loadTile: source.loadTile.bind(source),
+        ...(source.loadRawTile ? { loadRawTile: source.loadRawTile.bind(source) } : {}),
         ...(source.identify ? { identify: source.identify.bind(source) } : {}),
     };
 }

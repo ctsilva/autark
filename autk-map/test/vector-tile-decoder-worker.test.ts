@@ -144,7 +144,7 @@ describe('shared vector tile worker', () => {
         expect(worker.requests).toHaveLength(1);
     });
 
-    it('keeps the watchdog running after an active layer is destroyed', async () => {
+    it('gives a canceled decode a short grace period before starting queued work on a new worker', async () => {
         vi.useFakeTimers();
         const disconnected = client();
         const stale = disconnected.decode(bytes, options, signal());
@@ -152,7 +152,7 @@ describe('shared vector tile worker', () => {
         const [worker] = mocks.workers;
         disconnected.destroy();
         await expect(stale).rejects.toMatchObject({ name: 'AbortError' });
-        await vi.advanceTimersByTimeAsync(29_999);
+        await vi.advanceTimersByTimeAsync(249);
         expect(worker.terminated).toBe(false);
         expect(mocks.workers).toHaveLength(1);
         await vi.advanceTimersByTimeAsync(1);

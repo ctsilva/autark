@@ -23,6 +23,7 @@ import { createPmtilesSource, readPmtilesTile, TileType } from './pmtiles-source
 import { isValidTile, lonLatToTileCoord, MAX_TILE_ZOOM } from './tile-index';
 import type { TileIndex } from './tile-index';
 import { isPermanentStatus, TileLoadError } from './tile-loader';
+import { TileReadCache } from './tile-read-cache';
 import type { TileSelectionOptions } from './tile-selection';
 import { expandTileUrl, resolveRasterTileSource, resolveTileSource } from './tile-source';
 import type { ResolvedRasterTileSource, TileSourceBounds } from './tile-source';
@@ -122,6 +123,8 @@ export interface ResolvedVectorTileSource {
 /** One PMTiles reader per source object, so repeated resolves share its header and directory state. */
 const archiveReaders = new WeakMap<VectorTileSource, ReturnType<typeof createPmtilesSource>>();
 
+const tileReads = new TileReadCache<string, ArrayBuffer | null>();
+
 /**
  * Validate the source and open one stateful reader for subsequent requests.
  *
@@ -136,6 +139,7 @@ const archiveReaders = new WeakMap<VectorTileSource, ReturnType<typeof createPmt
  */
 export function resolveVectorTileSource(source: VectorTileSource): ResolvedVectorTileSource {
     const { urlTemplate, archiveUrl, headers, tileSize = 512, ...options } = source;
+    const headerKey = JSON.stringify([...new Headers(headers)]);
     if (Boolean(urlTemplate) === Boolean(archiveUrl)) {
         throw new Error('A vector tile source requires either a URL template or a PMTiles archive.');
     }
@@ -151,11 +155,14 @@ export function resolveVectorTileSource(source: VectorTileSource): ResolvedVecto
             grid,
             attribution: grid.attribution,
             readTile: async ({ z, x, y }, signal, finishNetworkRead) => {
-                const header = await reader.getHeader(signal);
-                if (header.tileType !== TileType.Mvt) {
-                    throw new TileLoadError('The PMTiles archive does not contain vector tiles.', { permanent: true });
-                }
-                const data = await readPmtilesTile(reader, z, x, y, signal);
+                const key = JSON.stringify(['archive', archiveUrl, headerKey, z, x, y]);
+                const data = await tileReads.read(key, signal, async requestSignal => {
+                    const header = await reader.getHeader(requestSignal);
+                    if (header.tileType !== TileType.Mvt) {
+                        throw new TileLoadError('The PMTiles archive does not contain vector tiles.', { permanent: true });
+                    }
+                    return readPmtilesTile(reader, z, x, y, requestSignal);
+                });
                 finishNetworkRead?.();
                 return data && decompressMvt(data, signal);
             },
@@ -179,18 +186,23 @@ export function resolveVectorTileSource(source: VectorTileSource): ResolvedVecto
         grid,
         attribution: grid.attribution,
         readTile: async (tile, signal, finishNetworkRead) => {
-            const response = await fetch(expandTileUrl(grid, tile), {
-                signal, headers, mode: 'cors', credentials: options.credentials ?? 'omit',
-            });
-            if (response.status === 204 || response.status === 404 || response.status === 410) return null;
-            if (!response.ok) {
-                throw new TileLoadError(`Vector tile request failed with status ${response.status}.`, {
-                    status: response.status, permanent: isPermanentStatus(response.status),
+            const url = expandTileUrl(grid, tile);
+            const credentials = options.credentials ?? 'omit';
+            const key = JSON.stringify([url, headerKey, credentials]);
+            const data = await tileReads.read(key, signal, async requestSignal => {
+                const response = await fetch(url, {
+                    signal: requestSignal, headers, mode: 'cors', credentials,
                 });
-            }
-            const data = await response.arrayBuffer();
+                if (response.status === 204 || response.status === 404 || response.status === 410) return null;
+                if (!response.ok) {
+                    throw new TileLoadError(`Vector tile request failed with status ${response.status}.`, {
+                        status: response.status, permanent: isPermanentStatus(response.status),
+                    });
+                }
+                return response.arrayBuffer();
+            });
             finishNetworkRead?.();
-            return decompressMvt(data, signal);
+            return data && decompressMvt(data, signal);
         },
     };
 }
@@ -230,7 +242,7 @@ function defaultSamples(zoom: number, bounds?: TileSourceBounds): TileIndex[] {
  * the grid, when `signal` is aborted, or when the source is invalid or a read fails.
  */
 export async function listVectorTileSourceLayers(source: VectorTileSource, sample?: TileIndex, signal?: AbortSignal): Promise<string[]> {
-    if (!ADVANCED_TILE_SOURCES) throw new Error('Vector tiles require the Autark ESM build.');
+    if (!ADVANCED_TILE_SOURCES) throw new Error('Vector tiles require the ESM or CJS build of Autark.');
     const requestSignal = signal ?? new AbortController().signal;
     requestSignal.throwIfAborted();
     if (sample && !isValidTile(sample)) throw new Error('The vector tile sample is outside the Web Mercator grid.');

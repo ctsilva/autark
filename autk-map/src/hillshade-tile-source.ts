@@ -22,6 +22,7 @@ import { isValidTile, tileMercatorBounds, tilesPerAxis } from './tile-index';
 import type { TileIndex } from './tile-index';
 import { expandTileUrl, tileIntersectsSourceBounds } from './tile-source';
 import type { CustomTileSource } from './tile-source';
+import { TileReadCache } from './tile-read-cache';
 import { resolveTerrainTileSource } from './terrain-tile-source';
 import type { TerrainTileSource } from './terrain-tile-source';
 
@@ -53,77 +54,6 @@ const DEM_CACHE_BYTES = 16 * 1024 * 1024;
 const DEM_CACHE_TILES = 64;
 
 type Neighborhood = Partial<Record<'north' | 'south' | 'east' | 'west', DemTile>>;
-
-/** A DEM fetch in flight. */
-interface PendingDem {
-    controller: AbortController;
-    result: Promise<DemTile>;
-    /** Tiles still waiting on the fetch; it is aborted when this drops to 0. */
-    readers: number;
-}
-
-/** Keeps the neighboring heights shared across simultaneously loading hillshade tiles. */
-class DemNeighborhoodCache {
-    private readonly cached = new Map<string, DemTile>();
-    private readonly pending = new Map<string, PendingDem>();
-    private bytes = 0;
-
-    constructor(private readonly load: (tile: TileIndex, signal: AbortSignal) => Promise<DemTile>) {}
-
-    /** Resolves with the DEM tile, sharing a fetch already in flight; rejects when `signal` aborts. */
-    read(tile: TileIndex, signal: AbortSignal): Promise<DemTile> {
-        signal.throwIfAborted();
-        const key = `${tile.z}/${tile.x}/${tile.y}`;
-        const cached = this.cached.get(key);
-        if (cached) {
-            this.cached.delete(key);
-            this.cached.set(key, cached);
-            return Promise.resolve(cached);
-        }
-        const pending = this.pending.get(key) ?? this.start(tile, key);
-        pending.readers++;
-        return new Promise((resolve, reject) => {
-            let done = false;
-            const finish = () => {
-                if (done) return false;
-                done = true;
-                signal.removeEventListener('abort', abort);
-                if (--pending.readers === 0 && this.pending.get(key) === pending) {
-                    this.pending.delete(key);
-                    pending.controller.abort();
-                }
-                return true;
-            };
-            const abort = () => { if (finish()) reject(signal.reason); };
-            signal.addEventListener('abort', abort, { once: true });
-            if (signal.aborted) abort();
-            void pending.result.then(value => { if (finish()) resolve(value); }, error => { if (finish()) reject(error); });
-        });
-    }
-
-    private start(tile: TileIndex, key: string): PendingDem {
-        const controller = new AbortController();
-        const result = this.load(tile, controller.signal);
-        const pending = { controller, result, readers: 0 };
-        this.pending.set(key, pending);
-        // Cache the result only if this fetch is still the current one for the key.
-        // Evict least recently used tiles past the byte and tile limits.
-        void result.then(dem => {
-            if (this.pending.get(key) !== pending) return;
-            this.pending.delete(key);
-            this.cached.set(key, dem);
-            this.bytes += dem.heights.byteLength;
-            for (const [oldest, cached] of this.cached) {
-                if (this.bytes <= DEM_CACHE_BYTES && this.cached.size <= DEM_CACHE_TILES) break;
-                this.cached.delete(oldest);
-                this.bytes -= cached.heights.byteLength;
-            }
-        }, () => {
-            if (this.pending.get(key) === pending) this.pending.delete(key);
-        });
-        return pending;
-    }
-}
 
 /** Validates the lighting options and converts them to a sun vector. */
 function lightFromOptions({ azimuth = 315, elevation = 45, shadowColor = '#473b24' }: HillshadeOptions): HillshadeLighting {
@@ -189,7 +119,7 @@ function shade(dem: DemTile, tile: TileIndex, sun: HillshadeLighting, neighbors:
             pixels[offset] = shaded ? sun.shadow[0] : 255;
             pixels[offset + 1] = shaded ? sun.shadow[1] : 255;
             pixels[offset + 2] = shaded ? sun.shadow[2] : 255;
-            pixels[offset + 3] = shaded ? -difference * 255 / sun.up : difference * 90;
+            pixels[offset + 3] = shaded && sun.up > 0 ? -difference * 255 / sun.up : difference * 90;
         }
     }
     return pixels;
@@ -214,9 +144,11 @@ function gradient(low: number | undefined, high: number | undefined, center: num
 export function createHillshadeTileSource(options: HillshadeTileSourceOptions): CustomTileSource {
     const source = resolveTerrainTileSource(options.source);
     const sun = lightFromOptions(options);
-    const cache = new DemNeighborhoodCache((tile, signal) => fetchDemTile(
-        expandTileUrl(source, tile), signal, source.encoding, source.tileSize, source.headers,
-    ));
+    const cache = new TileReadCache<string, DemTile>(dem => dem.heights.byteLength, DEM_CACHE_BYTES, DEM_CACHE_TILES);
+    const read = (tile: TileIndex, signal: AbortSignal) => cache.read(
+        `${tile.z}/${tile.x}/${tile.y}`, signal,
+        request => fetchDemTile(expandTileUrl(source, tile), request, source.encoding, source.tileSize, source.headers),
+    );
     return {
         attribution: source.attribution, bounds: source.bounds, tileSize: source.tileSize,
         minZoom: source.minZoom, maxZoom: source.maxZoom,
@@ -234,13 +166,13 @@ export function createHillshadeTileSource(options: HillshadeTileSourceOptions): 
                 const other = { z, x, y };
                 if (!isValidTile(other) || !tileIntersectsSourceBounds(other, source.bounds)) return [direction, undefined] as const;
                 try {
-                    return [direction, await cache.read(other, request)] as const;
+                    return [direction, await read(other, request)] as const;
                 } catch {
                     request.throwIfAborted();
                     return [direction, undefined] as const;
                 }
             });
-            const [dem, adjacent] = await Promise.all([cache.read(index, request), Promise.all(neighbors)])
+            const [dem, adjacent] = await Promise.all([read(index, request), Promise.all(neighbors)])
                 .finally(() => neighborhood.abort());
             signal.throwIfAborted();
             const bitmap = await createImageBitmap(new ImageData(shade(dem, index, sun, Object.fromEntries(adjacent)), dem.size, dem.size));

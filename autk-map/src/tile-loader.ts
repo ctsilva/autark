@@ -41,6 +41,23 @@ export function isPermanentStatus(status: number): boolean {
     return status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
 
+/** Wait for shared tile work without tying other consumers to this caller's cancellation. */
+export function waitForTileRead<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return pending;
+    return new Promise((resolve, reject) => {
+        const onAbort = () => reject(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) onAbort();
+        pending.then(value => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(value);
+        }, error => {
+            signal.removeEventListener('abort', onAbort);
+            reject(error);
+        });
+    });
+}
+
 /**
  * Fetches and decodes one tile image.
  *

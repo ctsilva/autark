@@ -171,8 +171,25 @@ describe('vector tile sources', () => {
         expect(await listVectorTileSourceLayers({ ...source, headers: { 'X-Test': 'one' } }, world, signal))
             .toEqual(['regions', 'places', 'paths']);
         expect(fetch).toHaveBeenCalledWith('https://tiles.example.test/0/0/0.pbf', expect.objectContaining({
-            signal, headers: { 'X-Test': 'one' },
+            signal: expect.any(AbortSignal), headers: { 'X-Test': 'one' },
         }));
+    });
+
+    it('shares identical XYZ requests and keeps a second caller alive after the first aborts', async () => {
+        let resolveResponse!: (response: Response) => void;
+        const fetch = vi.fn(() => new Promise<Response>(resolve => { resolveResponse = resolve; }));
+        vi.stubGlobal('fetch', fetch);
+        const left = resolveVectorTileSource(source);
+        const right = resolveVectorTileSource({ ...source });
+        const first = new AbortController();
+        const second = new AbortController();
+        const canceled = left.readTile(world, first.signal);
+        const waiting = right.readTile(world, second.signal);
+        first.abort();
+        await expect(canceled).rejects.toMatchObject({ name: 'AbortError' });
+        expect(fetch).toHaveBeenCalledTimes(1);
+        resolveResponse(new Response(fixture));
+        expect(new Uint8Array((await waiting)!)).toEqual(new Uint8Array(fixture));
     });
 
     it('probes nearby tiles at the configured minimum zoom and accepts gzip bodies', async () => {

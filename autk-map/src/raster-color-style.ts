@@ -20,6 +20,7 @@ import rawFragment from './shaders/raster-bands.frag.wgsl';
 import { tileMercatorBounds } from './tile-index';
 import type { TileIndex } from './tile-index';
 import { TileLoadError } from './tile-loader';
+import { rasterPixelGrid } from './tiled-raster-utils';
 
 type Binary = '+' | '-' | '*' | '/' | 'min' | 'max' | 'pow';
 type Unary = 'abs' | 'sqrt' | 'neg';
@@ -182,12 +183,12 @@ export function rasterBandsForGpu(tile: TileIndex, raw: LocatedTileSamples, indi
     }
 
     const transform = raw.crs === 'EPSG:3857' ? null : createCoordinateTransform('EPSG:3857', raw.crs);
+    const grid = rasterPixelGrid([bounds.minX, bounds.minY, bounds.maxX, bounds.maxY], width, height,
+        transform, raw.crs === 'EPSG:4326' || raw.crs === 'EPSG:3395');
     const bands = indices.map(() => new Float32Array(width * height).fill(NaN));
     for (let row = 0; row < height; row++) {
-        const y = bounds.maxY - (row + 0.5) * (bounds.maxY - bounds.minY) / height;
         for (let column = 0; column < width; column++) {
-            const x = bounds.minX + (column + 0.5) * (bounds.maxX - bounds.minX) / width;
-            const [sourceX, sourceY] = transform ? transform([x, y]) : [x, y];
+            const [sourceX, sourceY] = grid.project(column, row);
             const i = Math.floor((sourceX - minX) / (maxX - minX) * width);
             const j = Math.floor((maxY - sourceY) / (maxY - minY) * height);
             if (i < 0 || j < 0 || i >= width || j >= height) continue;

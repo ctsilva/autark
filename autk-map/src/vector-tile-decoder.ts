@@ -58,8 +58,14 @@ class DecoderPool {
 
     cancel(job: Job): void {
         if (job === this.active?.job) {
-            // Keep the slot and its watchdog until the worker finishes this synchronous decode.
+            // Leave time for a typical decode to finish without stalling the next view.
             this.active.job = undefined;
+            clearTimeout(this.timeout);
+            this.timeout = setTimeout(() => {
+                this.takeActive();
+                this.stopWorker();
+                this.start();
+            }, 250);
             return;
         }
         const index = this.queue.indexOf(job);
@@ -212,7 +218,7 @@ export class VectorTileDecoder {
                 signal,
                 fallback: () => {
                     if (!ADVANCED_TILE_SOURCES) {
-                        finish(undefined, new Error('Vector tile decoding requires the Autark ESM build.'));
+                        finish(undefined, new Error('Vector tile decoding requires the ESM or CJS build of Autark.'));
                         return;
                     }
                     void import('./vector-tile-mesh').then(({ decodeVectorTile }) => {

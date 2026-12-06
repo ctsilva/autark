@@ -2,28 +2,7 @@
 
 Detailed API contracts, behavior notes, and edge cases for `@urban-toolkit/autk-map`. For installation, quick start, and full documentation, see [README.md](README.md) and [autarkjs.org](https://autarkjs.org/).
 
-`MapEvent.CLICK` replaces the former selection event without changing the double-click
-gesture. `MapEvent.HOVER` uses the same `{ layerId, selection, source }` payload: one feature
-index on a hit or `[]` on clear. `source` is `pointer` for pointer movement and `api` for
-`setHover`; listeners that mirror pointer hover should ignore `api` echoes. Hover leaves the click selection intact. Configure
-its target with `map.updateRenderInfo(layerId, { isHover: true })`. Click and hover can
-be different layers, each exclusive. Set `isHover: false` to stop tracking pointer hover. Optional `map.setTooltip(layerId, id => 'Feature ' + id)` tooltips appear
-only when that layer is hovered. Pass `null` to remove the tooltip without
-turning off hover. Strings display as text.
-Use `map.style.setHighlightColor()` and `map.style.setHoverColor()` to configure the
-selection and hover colors. Hover temporarily takes precedence on the hovered feature.
-The layer menu cycles through Interaction only, Hover, Click, and Hover + Click.
-
-For named region selections, pass `selectionColor: '#126a82'` to the `AutkMap`
-constructor to use one color for drawing previews and automatically created selections.
-Omit it to retain the rotating palette. An explicit color passed to
-`createNamedSelection(name, color)` overrides this default.
-
-Click and hover reuse the same offscreen feature-ID image while targeting the same vector layer and view. Camera, geometry, visible feature, or picking size changes refresh the image. In flat on-demand mode, a pointer-only pick does not redraw the visible scene; a changed highlight still triggers a redraw. Terrain mode reuses the ID image when its elevation, surface, and overlay are unchanged, but still prepares the visible terrain frame.
-
-Pointer interactions work when the canvas or an ancestor is translated or
-uniformly scaled with CSS (positive scale). Rotation, skew, mirroring, and 3D
-transforms are outside this support.
+## Camera and events
 
 ### Workspace CRS, input CRS, and view
 
@@ -97,6 +76,31 @@ subsequent layers use that origin. The workspace CRS itself is fixed by the map 
 Gallery: `gallery/src/autk-map/standalone-geographic-geojson-vis.html` loads the existing
 longitude/latitude Manhattan neighborhood dataset without `AutkDb` or manual reprojection.
 
+### Pointer events
+
+`MapEvent.CLICK` replaces the former selection event without changing the double-click
+gesture. `MapEvent.HOVER` uses the same `{ layerId, selection, source }` payload: one feature
+index on a hit or `[]` on clear. `source` is `pointer` for pointer movement and `api` for
+`setHover`; listeners that mirror pointer hover should ignore `api` echoes. Hover leaves the click selection intact. Configure
+its target with `map.updateRenderInfo(layerId, { isHover: true })`. Click and hover can
+be different layers, each exclusive. Set `isHover: false` to stop tracking pointer hover. Optional `map.setTooltip(layerId, id => 'Feature ' + id)` tooltips appear
+only when that layer is hovered. Pass `null` to remove the tooltip without
+turning off hover. Strings display as text.
+Use `map.style.setHighlightColor()` and `map.style.setHoverColor()` to configure the
+selection and hover colors. Hover temporarily takes precedence on the hovered feature.
+The layer menu cycles through Interaction only, Hover, Click, and Hover + Click.
+
+For named region selections, pass `selectionColor: '#126a82'` to the `AutkMap`
+constructor to use one color for drawing previews and automatically created selections.
+Omit it to retain the rotating palette. An explicit color passed to
+`createNamedSelection(name, color)` overrides this default.
+
+Click and hover reuse the same offscreen feature-ID image while targeting the same vector layer and view. Camera, geometry, visible feature, or picking size changes refresh the image. In flat on-demand mode, a pointer-only pick does not redraw the visible scene; a changed highlight still triggers a redraw. Terrain mode reuses the ID image when its elevation, surface, and overlay are unchanged, but still prepares the visible terrain frame.
+
+Pointer interactions work when the canvas or an ancestor is translated or
+uniformly scaled with CSS (positive scale). Rotation, skew, mirroring, and 3D
+transforms are outside this support.
+
 ### On-demand rendering
 
 `map.draw()` now renders once and then only when something changes. Camera navigation and
@@ -129,6 +133,8 @@ resource updates and redraws.
 every frame should request rendering explicitly or use `draw({ onDemand: false })`.
 Numeric `draw(fps)` calls retain their continuous behavior. No encapsulation migration is
 required for existing camera and style methods.
+
+## Layer styling
 
 ### Generic layer defaults and polygon borders
 
@@ -185,149 +191,7 @@ links share the same typography and styling, and wrap on narrow maps. Legends st
 bottom right, moving above the credits when needed to avoid overlap. The strip follows
 canvas resizing and is removed by `destroy()`; only the strip intercepts pointer events.
 
-### Tile basemaps
-
-`loadTiles` draws web map tiles (satellite imagery or a street map) below the other layers, fetching them as the camera moves:
-
-```ts
-import { AutkMap, TILE_SOURCES } from '@urban-toolkit/autk-map';
-
-map.setView({ center: { latitude: 40.7831, longitude: -73.9712 }, zoom: 12 });
-map.loadTiles('imagery', { source: TILE_SOURCES.esriWorldImagery });
-```
-
-* **Sources.** Presets are `esriWorldImagery`, `openStreetMap`, `osmLight`, and `osmDark`. The OSM themes use the standard OSM raster endpoint and apply muted colors on the client. `osmLight` has a pale background and `osmDark` reverses luminance onto a dark background. Roads and labels baked into the images remain; this does not add vector tile styling. Custom raster sources can also set `theme: 'light' | 'dark' | 'original'`. Colors are processed once when a tile is loaded and cached with the texture; overlays and other render pipelines are unchanged. Anything else works through a URL template with `{z}`, `{x}`, `{y}`, optional `{s}` (with `subdomains`) and `{reverseY}` for TMS-style servers. `attribution` is required and is shown beside the Autark link at the bottom left of the map. It is a string, a `{ text, url }` entry that links to the provider's page, or a list of either; links must be `http(s)` URLs. The OpenStreetMap-based presets link to `openstreetmap.org/copyright`.
-* **Provider terms.** Presets are conveniences, not licences. OpenStreetMap's public servers forbid heavy use and bulk downloading; use your own server or a commercial provider in production. Esri imagery needs its attribution to stay visible.
-* **Coordinate system.** The constructor's `crs` is the workspace coordinate system, defaulting to `'EPSG:3395'` as in `AutkDb`. Any horizontal CRS understood by Proj4js can be supplied as a name, PROJ string, or WKT definition. Tiles remain Web Mercator and are reprojected into a two-dimensional CPU mesh. Unknown definitions are rejected before creating a layer; choose a projection and view within their valid geographic domain.
-* **Order and origin.** By default, tile layers sit under other layers, so a `surface` layer would cover them. An explicit geographic `center` initializes tile-only maps; otherwise the first data layer establishes the origin. `zoom` requires a center and defaults to 12. Centers are WGS84 coordinates regardless of the output CRS.
-* **Loading.** At most 8 requests run at once; tiles that leave the view are cancelled, the soft cache limit is 256 tiles (`maxCachedTiles`), and the browser HTTP cache applies as usual. While a tile loads, the nearest loaded ancestor is drawn in its place. Tiles that fail for a transient reason are retried by the layer itself after a delay that doubles with each failure, up to a minute, for as long as they are in view; a definitive error such as 404 is not retried.
-* **Sharpness.** The zoom is chosen so a tile pixel is about one screen pixel, counted in device pixels. `zoomBias: 1` gives sharper tiles with roughly four times the requests; `maxTiles` (64) caps selected tiles; ancestor preloads add requests: the zoom drops to fit, and if the source's lowest zoom still needs more, only the tiles nearest the view centre are used.
-* **Hiding.** Hiding a tile layer (`updateRenderInfo(id, { isSkip: true })`) cancels its queued, in-flight and retrying requests and keeps the textures already loaded, so showing it again draws at once and loads only what is missing.
-* **Statistics.** `map.getTileStats(id)` returns a read-only snapshot: the zoom (and the zoom the view wanted, when the tile cap lowered it), how many selected tiles are drawn with their own image, with an ancestor's or not at all, the request queue, cached textures with an estimated size in bytes, and cumulative counts of requests (retries included, not network transfers), cache reuses and pressure evictions. `map.renderStats` gives the number of frames rendered, the CPU time of the last frame and the average, and the frame rate while rendering. Time is CPU time around preparing and submitting a frame, not GPU time, and the rate is 0 while the map is idle. Reading either does not trigger rendering, so a page can poll them on a timer; a frame count that stops increasing means the map is idle.
-* **Limits.** Camera fitting retains automatic far-plane expansion; planet-scale views remain outside the tile feature's scope. Tiles beyond 20 camera heights from the ground point under the camera are not requested, so a nearly level camera shows imagery only up to that distance.
-
-### Transient geometry highlight
-
-Call `map.setGeometryHighlight(geometry, { sourceCrs: 'EPSG:4326' })` after initialization and view setup to show a GeoJSON point, line, polygon, or geometry collection. The highlight uses the map's overlay pass and follows the camera in flat and terrain views. It has no layer ID and leaves layer order and selection unchanged. Call `map.setGeometryHighlight(null)` to clear it.
-
-### Layer swipe
-
-`map.setLayerClips(new Map([['left', [0, 0, 0.5, 1]], ['right', [0.5, 0, 1, 1]]]))` clips the two layers to opposite halves of the flat view. Rectangles use normalized left, top, right, and bottom bounds and scale with the canvas. Clipping also applies to labels, picking, and raster Identify. An empty map clears every clip. Terrain views use the full layer footprints.
-
-### Custom raster sources
-
-URL sources can supply `headers`, `query`, and geographic `bounds`. A `CustomTileSource` provides `loadTile(z, x, y, signal)` and returns an image, an image with numeric bands, or `null` for an empty tile. The map owns returned bitmaps. `map.sampleRasterTile(id, x, y)` samples a loaded display tile and includes its address, sample pixel, and band values. `await map.identifyRasterTile(id, x, y, signal)` uses native-resolution data when the source provides an Identify reader. Both use `null` for no-data bands. Custom rasters retain up to 64 MiB by default, with tiles needed for the current view protected from eviction. Set `maxCachedBytes` to choose a different limit.
-
-Set the tile source's `sampling` option to `nearest` to preserve sharp cell boundaries when scaling tile images. The default is `linear`. This setting affects the displayed image. Identify samples the stored numeric bands.
-
-`createWmsTileSource` issues WMS 1.1.1 or 1.3.0 `GetMap` requests. `createPmtilesRasterSource` reads a raster archive with byte-range requests. `createHillshadeTileSource` shades a raster DEM using the chosen sun azimuth, elevation, and shadow color. `createCogTileSource` reads windows from the appropriate GeoTIFF overview and can combine bands from multiple files. `createGeoZarrTileSource` reads named arrays from a multiscale GeoZarr store. Remote archive and chunk requests require a server that permits browser access.
-
-Geographic EPSG:4326 COG and GeoZarr grids can use 0–360° longitude. Tile coverage and map queries use the standard −180 to 180° range while source reads use the file's longitude coordinates.
-
-COG, GeoZarr, PMTiles, and MVT readers load on demand in ESM and CommonJS. The UMD build omits these readers and the vector tile worker. Use `ADVANCED_TILE_SOURCES` to check the build's capability. A single-file ESM bundle that does not need these readers can use the Vite define `'globalThis.__AUTK_DISABLE_ADVANCED_TILE_SOURCES__': 'true'` to exclude them at build time.
-
-To shade numeric bands on the GPU, pass `colorStyle` to `loadTiles`. The style takes a band expression, explicit color stops, optional gamma, and nearest or linear sampling. Band indices start at zero. The expression `['-', ['band', 1], ['band', 0]]` subtracts the first band from the second. Sampling returns original values even while the map displays derived colors.
-
-Use `await map.loadImage(id, { url, coordinates })` to place one image at four WGS 84 corners. Supply the corners clockwise, starting at the upper left. Set the view first on an empty map.
-
-### Vector tiles
-
-`map.loadVectorTiles({ id, source, sourceLayer, type })` streams one geometry family from a Web Mercator MVT template or PMTiles archive. `listVectorTileSourceLayers(source, sample?)` reads the archive metadata or inspects one XYZ tile. Give a numeric `property` together with explicit stops or a fixed numeric user domain to style the data consistently across the visible tiles.
-
-`map.queryVectorTileFeatures(x, y, { layer, tolerance })` queries visible tile features in a flat map using canvas CSS pixels. `map.setVectorTileSelection(id, ids)` highlights every visible part with a matching ID. Set `featureIdProperty` when the same feature spans tiles or zoom levels and the tile generator provides a stable property to identify it.
-
-`map.setVectorTileFeatureOverrides(id, { hidden, colors })` applies visibility and color by feature ID across loaded and future tiles. Use `hidden` for features covered by an editable overlay and `colors` for persistent marks such as pending deletes. Pass an empty override object to restore the layer style and visibility. XYZ requests omit credentials by default. Set `credentials: 'same-origin'` on a trusted tile source to use the current server session.
-
-### Render sizing verification
-
-- Interactive example: `gallery/src/autk-map/render-sizing.html` (point/line sliders and picking).
-- CPU and GPU-boundary mocks: `npm test -- autk-core/test/polyline-builder.test.ts autk-map/test/render-sizing.test.ts autk-map/test/polyline-pipeline.test.ts`.
-- Real WebGPU regression: run `make build`, serve the repository root with `python3 -m http.server 8000 --bind 127.0.0.1`, and open `http://127.0.0.1:8000/autk-map/test/render-sizing.webgpu.html` in a WebGPU-enabled browser. The page verifies dynamic sizes, picking, road defaults and numerical join expansion against the built packages.
-
-The new line path removes CPU polygon buffering/triangulation, but carries additional adjacency/topology data for GPU expansion. Lower CPU preparation time does not imply lower buffer memory or faster rendering for every dataset.
-
-### API summary
-
-* `new AutkMap(canvas)`: Creates a map controller bound to an HTML canvas.
-* `AutkMap.isSupported()` checks asynchronously whether the browser can supply a WebGPU adapter.
-* `init()` initializes WebGPU resources, event handlers, the camera, and UI controls. Await it and check `map.isInitialized` before loading layers. When WebGPU is unavailable, initialization resolves with the flag set to false and leaves input with the host.
-* `camera`, `renderer`, `layerManager`, `canvas`, `ui`: Expose core map subsystems.
-* `events`: Typed event bus for interactions such as clicking and hovering.
-* `activeClickLayer`: Returns the layer currently configured for clicking.
-* `loadCollection(id, params)`: Loads a GeoJSON or raster-derived collection as a map layer.
-  An empty vector collection is accepted when `type` is supplied explicitly.
-* `updateCollection(id, collection, options?)`: Replaces a loaded vector collection while retaining its layer ID, order, render settings, and color map. Selection and hidden feature indices are cleared. The original source CRS and thematic property are reused unless overridden.
-* `loadMesh(id, params)`: Loads prebuilt mesh geometry directly.
-* `loadTiles(id, params)`: Loads a tile basemap from a URL template or a preset (`TILE_SOURCES`).
-* `getTileStats(id)`, `renderStats`: Read-only statistics of a tile layer and of rendered frames; neither triggers rendering.
-* `MapRuntimeEvent.TILE_PROGRESS` reports current visible imagery coverage by layer. `MapRuntimeEvent.LAYER_ERROR` reports tile fetch or upload failures, including the layer ID and failure message. `MapRuntimeEvent.RENDER` fires after a scene frame is submitted.
-* `MapRuntimeEvent.DEVICE_LOST` reports the WebGPU device loss reason and message. Embedded hosts can use it to switch renderers for the affected view.
-* `updateThematic(id, params)`: Updates layer values from a GeoJSON property path.
-* `updateRaster(id, params)`: Updates raster values and optional opacity transfer functions, or the three bands of an RGB image.
-* `updateColorMap(id, params)`: Patches the layer colormap configuration.
-* `updateRenderInfo(id, params)`: Updates render state such as point radius, polyline width, visibility, opacity, clicking, hovering, and colormap activation.
-* `removeLayer(id)`: Removes a layer from the map.
-* `setSelection(id, selection)`: Replaces highlighted vector components; `[]` clears them. Programmatic highlights remain visible even when the layer does not receive pointer clicks (`isClick: false`), without changing the active picking layer.
-* `await map.queryFeatures(x, y, { layer, tolerance: 5 })`: Returns distinct source feature indices visible within a five-CSS-pixel radius around the canvas position. Queries target one vector layer in a flat view and leave hover, click selection, and the active picking layer alone.
-* `setFeatureSelection(id, featureIndices)`: Highlights vector features by their indices in the loaded collection. Use this with the indices returned by `queryFeatures()`.
-* `setHover(id, selection)`: Highlights every listed component as hovered and emits `MapEvent.HOVER`, without changing `setSelection`. Pass `[]` to clear.
-* `setLayerOrder(ids)`, `getLayerOrder()`: Set the 2D stacking order and read the visible 2D layer IDs, bottom first.
-* `setSkipped(id, selection)`: Replaces the hidden components of a vector layer, including point layers. Hidden components cannot be picked. Pass the full set of IDs to hide, not just the IDs that changed. Pass `[]` to show all components. Repeating a call does not toggle visibility.
-* `draw(options?)`: Starts on-demand rendering by default; a numeric FPS or `{ onDemand: false }` starts a continuous loop.
-* `fitBounds(bounds?)`: Moves the camera, looking straight down, so a rectangle (by default the first loaded collection) fits the viewport. A flat map otherwise starts at a fixed height over the middle of the first layer. Opt-in: loading layers does not call it.
-* `requestRender()`: Requests one on-demand frame after an unobserved change; does not mark CPU buffers or cached uniforms dirty.
-* `screenToLonLat(px, py)`, `lonLatToScreen(lon, lat)`: Convert between canvas pixels and longitude and latitude on the ground plane (elevation 0). `screenToLonLat` returns `null` above the horizon of a tilted view.
-* `new RegionDrawer(map, host, options?)`: An overlay that draws polygons, rectangles, and arrows and emits them in longitude and latitude (`region`, `arrow` events). Vertices stay on the ground while the map zooms, and clicks above the horizon are ignored. `setTool('none')` gives the pointer back to the map; `destroy()` removes the overlay.
-* `new GeometryEditor(map, host, options?)` draws GeoJSON points, lines, and polygons in a positioned canvas host. Use `setTool('Point' | 'LineString' | 'Polygon')` and listen for `draw`. To move vertices, pass an existing geographic geometry to `edit()` and listen for `edit`. Use `setSnapTargets()` to supply longitude and latitude vertices. The default snap distance is eight displayed pixels.
-* `destroy()`: Releases event handlers and GPU resources.
-
-```ts
-const editor = new GeometryEditor(map, mapElement);
-editor.events.on('draw', ({ geometry }) => saveGeometry(geometry));
-editor.events.on('edit', ({ geometry }) => updateGeometry(geometry));
-editor.setSnapTargets([[2.35, 48.86]]);
-editor.setTool('Polygon');
-```
-
-A point commits on click. Use Enter or double-click to finish a line or polygon, or click the first polygon vertex to close the ring. Escape clears a draft or cancels the current vertex drag. `setTool('none')` exits editing. The map destroys the editor with its canvas.
-
-### Point clustering
-
-`new PointClusterLayer(map, id, points, options?)` groups a geographic GeoJSON point collection within a configurable screen distance. Create it after initializing the map. It groups points once the view is available and regroups them when the camera settles. It uses the existing point symbols and labels each group of two or more features with its count. Set `pointSize` and `clusterSize` to customize symbol sizes in CSS pixels.
-
-```ts
-const clusters = new PointClusterLayer(map, 'stations', stations, { radius: 40 });
-const hits = await map.queryFeatures(x, y, { layer: 'stations' });
-const selected = hits.flatMap(index => clusters.getMembers(index));
-clusters.setSelection(hits.flatMap(index => clusters.getMemberIndices(index)));
-```
-
-`setSelection()` highlights any cluster that contains a selected source member. The selection follows those members across regrouping. `setData()` replaces the points and clears member selection. `setRadius()` changes the displayed-pixel distance. Use a radius of zero to draw each point separately. `destroy()` removes the cluster layer.
-
-### Density heatmap
-
-`map.loadHeatmap(id, options)` draws the density of geographic GeoJSON points and multipoints. After initializing the map, set a view or load a layer to establish the map origin.
-
-```ts
-map.loadHeatmap('station-density', {
-    collection: stations,
-    radius: 10,
-    blur: 15,
-    weightProperty: 'intensity',
-    gradient: [[0, 0.2, 0.8, 1], [1, 0.25, 0, 1]],
-});
-```
-
-Radius and blur are in CSS pixels. Weights are clamped to zero through one and default to one when the property is missing or nonnumeric. Gradient colors use evenly spaced normalized RGBA values. Use `updateRenderInfo` to change layer opacity or visibility and `removeLayer` to release its resources. Keep the source as a separate point layer when you need to pick individual features.
-
-Categorical legends display one color swatch and wrapping label per row. They stay
-within the canvas and scroll when the category list is tall. Continuous legends
-retain their horizontal color ramp. Layer-menu legend buttons select one thematic
-layer at a time; clicking the selected button switches thematic coloring off. Only
-the selected layer uses its color map and displays a legend; other layers use their
-base colors. Explicit legend choices survive data refreshes and picking changes.
-
-## Layer order and elevation
+### Layer order and elevation
 
 By default, tiles draw first, then surface, parks, water, and roads, then any other 2D layers in load order. Use `setLayerOrder(ids)` to change the stack without reloading:
 
@@ -359,7 +223,63 @@ Run the rendering regression in a WebGPU-enabled Chrome installation:
 node autk-compute/test/run-webgpu.mjs /autk-map/test/render-order.webgpu.ts
 ```
 
-## Raster layers
+### Legends
+
+Categorical legends display one color swatch and wrapping label per row. They stay
+within the canvas and scroll when the category list is tall. Continuous legends
+retain their horizontal color ramp. Layer-menu legend buttons select one thematic
+layer at a time; clicking the selected button switches thematic coloring off. Only
+the selected layer uses its color map and displays a legend; other layers use their
+base colors. Explicit legend choices survive data refreshes and picking changes.
+
+### Render sizing verification
+
+- Interactive example: `gallery/src/autk-map/render-sizing.html` (point/line sliders and picking).
+- CPU and GPU-boundary mocks: `npm test -- autk-core/test/polyline-builder.test.ts autk-map/test/render-sizing.test.ts autk-map/test/polyline-pipeline.test.ts`.
+- Real WebGPU regression: run `make build`, serve the repository root with `python3 -m http.server 8000 --bind 127.0.0.1`, and open `http://127.0.0.1:8000/autk-map/test/render-sizing.webgpu.html` in a WebGPU-enabled browser. The page verifies dynamic sizes, picking, road defaults and numerical join expansion against the built packages.
+
+The new line path removes CPU polygon buffering/triangulation, but carries additional adjacency/topology data for GPU expansion. Lower CPU preparation time does not imply lower buffer memory or faster rendering for every dataset.
+
+## Raster sources
+
+### Tile basemaps
+
+`loadTiles` draws web map tiles (satellite imagery or a street map) below the other layers, fetching them as the camera moves:
+
+```ts
+import { AutkMap, TILE_SOURCES } from '@urban-toolkit/autk-map';
+
+map.setView({ center: { latitude: 40.7831, longitude: -73.9712 }, zoom: 12 });
+map.loadTiles('imagery', { source: TILE_SOURCES.esriWorldImagery });
+```
+
+* **Sources.** Presets are `esriWorldImagery`, `openStreetMap`, `osmLight`, and `osmDark`. The OSM themes use the standard OSM raster endpoint and apply muted colors on the client. `osmLight` has a pale background and `osmDark` reverses luminance onto a dark background. Roads and labels baked into the images remain; this does not add vector tile styling. Custom raster sources can also set `theme: 'light' | 'dark' | 'original'`. Colors are processed once when a tile is loaded and cached with the texture; overlays and other render pipelines are unchanged. Anything else works through a URL template with `{z}`, `{x}`, `{y}`, optional `{s}` (with `subdomains`) and `{reverseY}` for TMS-style servers. `attribution` is required and is shown beside the Autark link at the bottom left of the map. It is a string, a `{ text, url }` entry that links to the provider's page, or a list of either; links must be `http(s)` URLs. The OpenStreetMap-based presets link to `openstreetmap.org/copyright`.
+* **Provider terms.** Presets are conveniences, not licences. OpenStreetMap's public servers forbid heavy use and bulk downloading; use your own server or a commercial provider in production. Esri imagery needs its attribution to stay visible.
+* **Coordinate system.** The constructor's `crs` is the workspace coordinate system, defaulting to `'EPSG:3395'` as in `AutkDb`. Any horizontal CRS understood by Proj4js can be supplied as a name, PROJ string, or WKT definition. Tiles remain Web Mercator and are reprojected into a two-dimensional CPU mesh. Unknown definitions are rejected before creating a layer; choose a projection and view within their valid geographic domain.
+* **Order and origin.** By default, tile layers sit under other layers, so a `surface` layer would cover them. An explicit geographic `center` initializes tile-only maps; otherwise the first data layer establishes the origin. `zoom` requires a center and defaults to 12. Centers are WGS84 coordinates regardless of the output CRS.
+* **Loading.** At most 8 requests run at once; tiles that leave the view are cancelled, the soft cache limit is 256 tiles (`maxCachedTiles`), and the browser HTTP cache applies as usual. While a tile loads, the nearest loaded ancestor is drawn in its place. Tiles that fail for a transient reason are retried by the layer itself after a delay that doubles with each failure, up to a minute, for as long as they are in view; a definitive error such as 404 is not retried.
+* **Sharpness.** The zoom is chosen so a tile pixel is about one screen pixel, counted in device pixels. `zoomBias: 1` gives sharper tiles with roughly four times the requests; `maxTiles` (64) caps selected tiles; ancestor preloads add requests: the zoom drops to fit, and if the source's lowest zoom still needs more, only the tiles nearest the view centre are used.
+* **Hiding.** Hiding a tile layer (`updateRenderInfo(id, { isSkip: true })`) cancels its queued, in-flight and retrying requests and keeps the textures already loaded, so showing it again draws at once and loads only what is missing.
+* **Statistics.** `map.getTileStats(id)` returns a read-only snapshot: the zoom (and the zoom the view wanted, when the tile cap lowered it), how many selected tiles are drawn with their own image, with an ancestor's or not at all, the request queue, cached textures with an estimated size in bytes, and cumulative counts of requests (retries included, not network transfers), cache reuses and pressure evictions. `map.renderStats` gives the number of frames rendered, the CPU time of the last frame and the average, and the frame rate while rendering. Time is CPU time around preparing and submitting a frame, not GPU time, and the rate is 0 while the map is idle. Reading either does not trigger rendering, so a page can poll them on a timer; a frame count that stops increasing means the map is idle.
+* **Limits.** Camera fitting retains automatic far-plane expansion; planet-scale views remain outside the tile feature's scope. Tiles beyond 20 camera heights from the ground point under the camera are not requested, so a nearly level camera shows imagery only up to that distance.
+
+### Custom raster sources
+
+URL sources can supply `headers`, `query`, and geographic `bounds`. A `CustomTileSource` provides `loadTile(z, x, y, signal)` and returns an image, an image with numeric bands, or `null` for an empty tile. The map owns returned bitmaps. `map.sampleRasterTile(id, x, y)` samples a loaded display tile and includes its address, sample pixel, and band values. `await map.identifyRasterTile(id, x, y, signal)` uses native-resolution data when the source provides an Identify reader. Both use `null` for no-data bands. Custom rasters retain up to 64 MiB by default, with tiles needed for the current view protected from eviction. Set `maxCachedBytes` to choose a different limit.
+
+Set the tile source's `sampling` option to `nearest` to preserve sharp cell boundaries when scaling tile images. The default is `linear`. This setting affects the displayed image. Identify samples the stored numeric bands.
+
+`createWmsTileSource` issues WMS 1.1.1 or 1.3.0 `GetMap` requests. `createPmtilesRasterSource` reads a raster archive with byte-range requests. `createHillshadeTileSource` shades a raster DEM using the chosen sun azimuth, elevation, and shadow color. `createCogTileSource` reads windows from the appropriate GeoTIFF overview and can combine bands from multiple files. `createGeoZarrTileSource` reads named arrays from a multiscale GeoZarr store. Remote archive and chunk requests require a server that permits browser access.
+
+Geographic EPSG:4326 COG and GeoZarr grids can use 0–360° longitude. Tile coverage and map queries use the standard −180 to 180° range while source reads use the file's longitude coordinates.
+
+COG, GeoZarr, PMTiles, and MVT readers load on demand in ESM and CommonJS. The UMD build omits these readers and the vector tile worker. Use `ADVANCED_TILE_SOURCES` to check the build's capability. A single-file ESM bundle that does not need these readers can use the Vite define `'globalThis.__AUTK_DISABLE_ADVANCED_TILE_SOURCES__': 'true'` to exclude them at build time.
+
+To shade numeric bands on the GPU, pass `colorStyle` to `loadTiles`. The style takes a band expression, explicit color stops, optional gamma, and nearest or linear sampling. Band indices start at zero. The expression `['-', ['band', 1], ['band', 0]]` subtracts the first band from the second. Sampling returns original values even while the map displays derived colors.
+
+Use `await map.loadImage(id, { url, coordinates })` to place one image at four WGS 84 corners. Supply the corners clockwise, starting at the upper left. Set the view first on an empty map.
+
+### Raster layers
 
 A raster layer draws one band of a GeoTIFF-derived collection through the layer color map. The collection comes from `AutkDb.getLayer()` (or `getRaster()`) after `loadGeoTiff()`.
 
@@ -410,7 +330,7 @@ Switching to RGB suppresses the scalar domain, legend, and palette control. RGB 
 After building, run the RGB browser regression with `node autk-compute/test/run-webgpu.mjs /autk-map/test/raster-rgb.webgpu.ts`
 and the gallery-control smoke test with `node autk-compute/test/run-webgpu.mjs /gallery/test/raster-rgb.webgpu.ts` from the repository root.
 
-## Terrain and optional imagery
+### Terrain and optional imagery
 
 ```ts
 import { TERRAIN_TILE_SOURCES } from '@urban-toolkit/autk-map';
@@ -470,3 +390,107 @@ Validation requests parent references even when only one terrain level is render
 Terrain options are validated before starting requests. The requested windows may need at most 4096 tiles. `idle` means no requests, retries, or composition remain; `complete` separately indicates height coverage, and `failedTiles` reports current request failures. A scene can be idle with partial coverage instead of loading forever. Missing elevation uses coarser data where available and zero otherwise.
 
 `composeBudgetMs` is checked between four-row batches, including initial sampling. Published windows remain intact until a replacement finishes; camera movement cancels obsolete scratch grids. A batch, GPU submission, or other frame work can still exceed the requested time, so this is not a frame-time guarantee. Diagnostics include scratch-window memory and retained tile snapshots. Provider terms, data resolution, vertical datums, and available GPU memory still apply. See [the terrain gallery](../gallery/src/autk-map/terrain-tiles.html).
+
+## Vector tiles
+
+`map.loadVectorTiles({ id, source, sourceLayer, type })` streams one geometry family from a Web Mercator MVT template or PMTiles archive. `listVectorTileSourceLayers(source, sample?)` reads the archive metadata or inspects one XYZ tile. Give a numeric `property` together with explicit stops or a fixed numeric user domain to style the data consistently across the visible tiles.
+
+`map.queryVectorTileFeatures(x, y, { layer, tolerance })` queries visible tile features in a flat map using canvas CSS pixels. `map.setVectorTileSelection(id, ids)` highlights every visible part with a matching ID. Set `featureIdProperty` when the same feature spans tiles or zoom levels and the tile generator provides a stable property to identify it.
+
+`map.setVectorTileFeatureOverrides(id, { hidden, colors })` applies visibility and color by feature ID across loaded and future tiles. Use `hidden` for features covered by an editable overlay and `colors` for persistent marks such as pending deletes. Pass an empty override object to restore the layer style and visibility. XYZ requests omit credentials by default. Set `credentials: 'same-origin'` on a trusted tile source to use the current server session.
+
+## Map tools
+
+### Geometry editing
+
+Create a `GeometryEditor` in a positioned host after the map initializes. Its geometry and snap targets use longitude and latitude. Listen for `draw` and `edit` to save sketches and vertex edits in your application.
+
+```ts
+const editor = new GeometryEditor(map, mapElement);
+editor.events.on('draw', ({ geometry }) => saveGeometry(geometry));
+editor.events.on('edit', ({ geometry }) => updateGeometry(geometry));
+editor.setSnapTargets([[2.35, 48.86]]);
+editor.setTool('Polygon');
+```
+
+A point commits on click. Use Enter or double-click to finish a line or polygon, or click the first polygon vertex to close the ring. Escape clears a draft or cancels the current vertex drag. `setTool('none')` exits editing. The map destroys the editor with its canvas.
+
+### Transient geometry highlight
+
+Call `map.setGeometryHighlight(geometry, { sourceCrs: 'EPSG:4326' })` after initialization and view setup to show a GeoJSON point, line, polygon, or geometry collection. The highlight uses the map's overlay pass and follows the camera in flat and terrain views. It has no layer ID and leaves layer order and selection unchanged. Call `map.setGeometryHighlight(null)` to clear it.
+
+### Layer swipe
+
+`map.setLayerClips(new Map([['left', [0, 0, 0.5, 1]], ['right', [0.5, 0, 1, 1]]]))` clips the two layers to opposite halves of the flat view. Rectangles use normalized left, top, right, and bottom bounds and scale with the canvas. Clipping also applies to labels, picking, and raster Identify. An empty map clears every clip. Terrain views use the full layer footprints.
+
+## Point aggregation
+
+### Point clustering
+
+`new PointClusterLayer(map, id, points, options?)` groups a geographic GeoJSON point collection within a configurable screen distance. Create it after initializing the map. It groups points once the view is available and regroups them when the camera settles. It uses the existing point symbols and labels each group of two or more features with its count. Set `pointSize` and `clusterSize` to customize symbol sizes in CSS pixels.
+
+```ts
+const clusters = new PointClusterLayer(map, 'stations', stations, { radius: 40 });
+const hits = await map.queryFeatures(x, y, { layer: 'stations' });
+const selected = hits.flatMap(index => clusters.getMembers(index));
+clusters.setSelection(hits.flatMap(index => clusters.getMemberIndices(index)));
+```
+
+`setSelection()` highlights any cluster that contains a selected source member. The selection follows those members across regrouping. `setData()` replaces the points and clears member selection. `setRadius()` changes the displayed-pixel distance. Use a radius of zero to draw each point separately. `destroy()` removes the cluster layer.
+
+### Density heatmap
+
+`map.loadHeatmap(id, options)` draws the density of geographic GeoJSON points and multipoints. After initializing the map, set a view or load a layer to establish the map origin.
+
+```ts
+map.loadHeatmap('station-density', {
+    collection: stations,
+    radius: 10,
+    blur: 15,
+    weightProperty: 'intensity',
+    gradient: [[0, 0.2, 0.8, 1], [1, 0.25, 0, 1]],
+});
+```
+
+Radius and blur are in CSS pixels. Weights are clamped to zero through one and default to one when the property is missing or nonnumeric. Gradient colors use evenly spaced normalized RGBA values. Use `updateRenderInfo` to change layer opacity or visibility and `removeLayer` to release its resources. Keep the source as a separate point layer when you need to pick individual features.
+
+## API summary
+
+* `new AutkMap(canvas)`: Creates a map controller bound to an HTML canvas.
+* `AutkMap.isSupported()` checks asynchronously whether the browser can supply a WebGPU adapter.
+* `init()` initializes WebGPU resources, event handlers, the camera, and UI controls. Await it and check `map.isInitialized` before loading layers. When WebGPU is unavailable, initialization resolves with the flag set to false and leaves input with the host.
+* `camera`, `renderer`, `layerManager`, `canvas`, `ui`: Expose core map subsystems.
+* `events`: Typed event bus for interactions such as clicking and hovering.
+* `setView(view)` and `flyTo(view, options?)`: Set or animate a geographic camera pose. `getView()` reads the pose. `getBounds()` and `getResolution()` report the visible reference-plane extent and center resolution in workspace units.
+* `setNavigationEnabled(enabled)`: Enables or disables built-in navigation input.
+* `activeClickLayer`: Returns the layer currently configured for clicking.
+* `loadCollection(id, params)`: Loads a GeoJSON or raster-derived collection as a map layer.
+  An empty vector collection is accepted when `type` is supplied explicitly.
+* `updateCollection(id, collection, options?)`: Replaces a loaded vector collection while retaining its layer ID, order, render settings, and color map. Selection and hidden feature indices are cleared. The original source CRS and thematic property are reused unless overridden.
+* `loadMesh(id, params)`: Loads prebuilt mesh geometry directly.
+* `loadTiles(id, params)`: Loads a tile basemap from a URL template or a preset (`TILE_SOURCES`).
+* `identifyRasterTile(id, x, y, signal?)`: Reads original numeric samples at a canvas position. Sources can provide a native-resolution reader.
+* `loadVectorTiles(options)` and `queryVectorTileFeatures(x, y, options)`: Load streamed vector geometry and query visible tile features.
+* `getTileStats(id)`, `renderStats`: Read-only statistics of a tile layer and of rendered frames; neither triggers rendering.
+* `MapRuntimeEvent.TILE_PROGRESS` reports current visible imagery coverage by layer. `MapRuntimeEvent.LAYER_ERROR` reports tile fetch or upload failures, including the layer ID and failure message. `MapRuntimeEvent.RENDER` fires after a scene frame is submitted.
+* `MapRuntimeEvent.DEVICE_LOST` reports the WebGPU device loss reason and message. Embedded hosts can use it to switch renderers for the affected view.
+* `updateThematic(id, params)`: Updates layer values from a GeoJSON property path.
+* `updateRaster(id, params)`: Updates raster values and optional opacity transfer functions, or the three bands of an RGB image.
+* `updateColorMap(id, params)`: Patches the layer colormap configuration.
+* `updateRenderInfo(id, params)`: Updates render state such as point radius, polyline width, visibility, opacity, clicking, hovering, and colormap activation.
+* `removeLayer(id)`: Removes a layer from the map.
+* `setSelection(id, selection)`: Replaces highlighted vector components; `[]` clears them. Programmatic highlights remain visible even when the layer does not receive pointer clicks (`isClick: false`), without changing the active picking layer.
+* `await map.queryFeatures(x, y, { layer, tolerance: 5 })`: Returns distinct source feature indices visible within a five-CSS-pixel radius around the canvas position. Queries target one vector layer in a flat view and leave hover, click selection, and the active picking layer alone.
+* `setFeatureSelection(id, featureIndices)`: Highlights vector features by their indices in the loaded collection. Use this with the indices returned by `queryFeatures()`.
+* `setHover(id, selection)`: Highlights every listed component as hovered and emits `MapEvent.HOVER`, without changing `setSelection`. Pass `[]` to clear.
+* `setLayerOrder(ids)`, `getLayerOrder()`: Set the 2D stacking order and read the visible 2D layer IDs, bottom first.
+* `setSkipped(id, selection)`: Replaces the hidden components of a vector layer, including point layers. Hidden components cannot be picked. Pass the full set of IDs to hide, not just the IDs that changed. Pass `[]` to show all components. Repeating a call does not toggle visibility.
+* `draw(options?)`: Starts on-demand rendering by default; a numeric FPS or `{ onDemand: false }` starts a continuous loop.
+* `fitBounds(bounds?)`: Moves the camera, looking straight down, so a rectangle (by default the first loaded collection) fits the viewport. A flat map otherwise starts at a fixed height over the middle of the first layer. Opt-in: loading layers does not call it.
+* `requestRender()`: Requests one on-demand frame after an unobserved change; does not mark CPU buffers or cached uniforms dirty.
+* `screenToLonLat(px, py)`, `lonLatToScreen(lon, lat)`: Convert between canvas pixels and longitude and latitude on the ground plane (elevation 0). `screenToLonLat` returns `null` above the horizon of a tilted view.
+* `new RegionDrawer(map, host, options?)`: An overlay that draws polygons, rectangles, and arrows and emits them in longitude and latitude (`region`, `arrow` events). Vertices stay on the ground while the map zooms, and clicks above the horizon are ignored. `setTool('none')` gives the pointer back to the map; `destroy()` removes the overlay.
+* `new GeometryEditor(map, host, options?)`: Draw and edit GeoJSON points, lines, and polygons. Call `setTool()` to draw or `edit(geometry)` to move existing vertices. The default snap distance is eight displayed pixels.
+* `setGeometryHighlight(geometry, options?)` and `setLayerClips(clips)`: Show a transient geometry overlay or clip layers for flat-map comparison.
+* `new PointClusterLayer(map, id, points, options?)` and `loadHeatmap(id, options)`: Group nearby points or display their density.
+* `destroy()`: Releases event handlers and GPU resources.

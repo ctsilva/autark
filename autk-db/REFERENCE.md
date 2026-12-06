@@ -149,6 +149,10 @@ const parcels = await db.loadJson({
 console.log(parcels.type); // 'polygons'
 ```
 
+### Parquet and GeoParquet
+
+`loadParquet()` accepts a URL or buffer. Plain Parquet becomes a table with the original SQL column types. For GeoParquet, the loader reads the primary geometry and reprojects it to the workspace CRS. Use a separate workspace for data outside an existing workspace extent. [Runnable tutorial](../tutorial/db.html#geoparquet)
+
 ### API summary
 
 * `new AutkDb()`: Creates an isolated database controller.

@@ -18,6 +18,7 @@
     <li><a href="#raster">4. Raster layers</a></li>
     <li><a href="#thematic">5. Thematic data</a></li>
     <li><a href="#interactions">6. Interactions</a></li>
+    <li><a href="#streaming">7. Streaming map sources</a></li>
     <li><a href="#credits">Credits</a></li>
   </ol>
 </nav>
@@ -126,6 +127,21 @@
       const layer = ctx.firstMap.layerManager.searchByLayerId(id);
       return { drawOrder: index + 1, id, type: layer.layerInfo.typeLayer, opacity: layer.layerRenderInfo.opacity };
     });
+  </script>
+  </figure>
+
+  <h3>1.3 Move the camera</h3>
+  <p><code>setView()</code> moves the camera immediately. <code>flyTo()</code> animates to a geographic center and zoom. Use <code>getView()</code> to read geographic coordinates and <code>getBounds()</code> to read the visible extent in the map's workspace CRS. The bounds are <code>null</code> when a corner ray misses the ground.</p>
+  <figure class="example" data-title="1.3 · Fly to Midtown" data-needs="1.1">
+  <script type="text/plain">
+    const map = ctx.firstMap;
+    if (!map) throw new Error("Run cell 1.1 first.");
+    await map.flyTo({
+      center: {longitude: -73.984, latitude: 40.7549},
+      zoom: 14,
+      bearing: 15,
+    }, {duration: 650});
+    return {view: map.getView(), boundsInWorkspaceCrs: map.getBounds()};
   </script>
   </figure>
 </section>
@@ -440,6 +456,102 @@
   </script>
   </figure>
   <p>Base styles are also available from code: <code>map.style.setPredefinedStyle("light")</code> accepts <code>default</code>, <code>light</code>, <code>google</code>, <code>apple</code>, <code>osm</code> and <code>poster</code>, the same presets the <code>s</code> key cycles through.</p>
+</section>
+
+<section id="streaming">
+  <h2><span class="num">7</span>Streaming map sources</h2>
+  <p>Tile sources load the data needed for the current view. Call <code>setView()</code> before attaching a source to an empty map. Streamed sources use the ESM build in these examples.</p>
+
+  <h3>7.1 Stream and inspect a Cloud Optimized GeoTIFF</h3>
+  <p>A Cloud Optimized GeoTIFF can be read in byte ranges over HTTP. This example uses the same elevation file as the database chapter. Click the map to inspect the original elevation in meters. The GPU uses the color stops for display.</p>
+  <figure class="example" data-title="7.1 · Stream a COG and identify elevation">
+  <script type="text/plain">
+    const {AutkMap, MapRuntimeEvent, createCogTileSource} = autk.map;
+    const url = new URL("data/db/elevation.tif", location.href).href;
+    const source = await createCogTileSource({
+      files: [{url, bands: [0]}],
+      attribution: "Tutorial elevation data",
+    });
+    ctx.cogMap?.destroy();
+    const box = document.createElement("div");
+    box.style.cssText = "position: relative; height: 400px;";
+    const canvas = document.createElement("canvas");
+    canvas.style.cssText = "width: 100%; height: 100%; display: block;";
+    const status = document.createElement("output");
+    status.textContent = "Click the map to read elevation.";
+    box.append(canvas);
+    out.append(box, status);
+
+    const map = new AutkMap(canvas, {crs: "EPSG:3857"});
+    ctx.cogMap = map;
+    await map.init();
+    map.setView({center: {longitude: -73.995, latitude: 40.713}, zoom: 14});
+    map.loadTiles("elevation", {
+      source,
+      colorStyle: {
+        expression: ["band", 0],
+        colorMap: {interpolation: "linear", stops: [
+          {value: 0, color: "#194569"},
+          {value: 20, color: "#64a48b"},
+          {value: 160, color: "#f4d88c"},
+        ]},
+      },
+    });
+    let request = 0;
+    map.events.on(MapRuntimeEvent.POINTER_CLICK, async ({x, y}) => {
+      const click = ++request;
+      const bands = await map.identifyRasterTile("elevation", x, y);
+      if (click === request) status.textContent = bands?.[0] == null
+        ? "No elevation at this point."
+        : `${bands[0].toFixed(1)} m`;
+    });
+    map.draw();
+  </script>
+  </figure>
+
+  <h3>7.2 Stream vector tiles</h3>
+  <p>A vector tile contains geometry and attributes for one map tile. Set <code>sourceLayer</code> to the name inside the tile. Stable feature IDs let you select all pieces of a region that spans several tiles. Pan or zoom, then click a region to see its name.</p>
+  <figure class="example" data-title="7.2 · Stream and select vector tiles">
+  <script type="text/plain">
+    const {AutkMap, MapRuntimeEvent} = autk.map;
+    const tileDirectory = new URL("data/map/vector-tiles", location.href).href;
+    ctx.vectorTileMap?.destroy();
+    const box = document.createElement("div");
+    box.style.cssText = "position: relative; height: 400px;";
+    const canvas = document.createElement("canvas");
+    canvas.style.cssText = "width: 100%; height: 100%; display: block;";
+    const status = document.createElement("output");
+    status.textContent = "Click a region to read its attributes.";
+    box.append(canvas);
+    out.append(box, status);
+
+    const map = new AutkMap(canvas, {crs: "EPSG:3857"});
+    ctx.vectorTileMap = map;
+    await map.init();
+    map.setView({center: {longitude: 6, latitude: 64}, zoom: 2});
+    map.loadVectorTiles({
+      id: "regions",
+      source: {
+        urlTemplate: `${tileDirectory}/{z}/{x}/{y}.pbf`,
+        attribution: "Autark synthetic vector tiles",
+        bounds: [-60, 50, 80, 80],
+        maxZoom: 1,
+      },
+      sourceLayer: "regions",
+      type: "polygons",
+      featureIdProperty: "key",
+    });
+    let request = 0;
+    map.events.on(MapRuntimeEvent.POINTER_CLICK, async ({x, y}) => {
+      const click = ++request;
+      const [hit] = await map.queryVectorTileFeatures(x, y, {layer: "regions"});
+      if (click !== request) return;
+      map.setVectorTileSelection("regions", hit?.id == null ? [] : [hit.id]);
+      status.textContent = hit ? hit.properties.name : "No region at this point.";
+    });
+    map.draw();
+  </script>
+  </figure>
 </section>
 
 <section id="credits">

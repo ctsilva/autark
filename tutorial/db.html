@@ -32,7 +32,7 @@
     <a href="compute.html">06 · GPU computing</a>
   </div>
   <h1>Urban data management with Autark DB</h1>
-  <p class="lede">Load OpenStreetMap, GeoJSON, CSV with WKT and GeoTIFF into a spatial database that runs entirely in the browser, then query it with SQL and spatial joins.</p>
+  <p class="lede">Load OpenStreetMap, GeoJSON, CSV with WKT, GeoTIFF and Parquet into a spatial database that runs in the browser. Query the data with SQL and spatial joins.</p>
 
   <h3>How to use this page</h3>
   <p>The examples are cells of one notebook. They <strong>share state</strong> through <code>ctx</code>: the first cell creates the database and stores it as <code>ctx.db</code>, and later cells reuse it. Run them in order, or press <strong>Run all above ▶▶</strong> on any cell to run everything up to it. Edits to the code are saved in this browser.</p>
@@ -182,6 +182,18 @@
     if (!ctx.rasterTable) throw new Error("Run cell 2.4 first.");
     await db.setWorkspace("nyc");
     return await db.getRaster("terrain");
+  </script>
+  </figure>
+  <h3 id="geoparquet">2.5 GeoParquet</h3>
+  <p><code>loadParquet()</code> imports ordinary Parquet as a table. When the file has GeoParquet metadata, Autark reads its primary geometry column and converts it to the workspace CRS. The sample uses its own workspace because its coordinates fall outside the New York workspace extent. <code>getLayer()</code> returns a GeoJSON collection you can draw with <code>loadCollection()</code> in a map with the same workspace CRS.</p>
+  <figure class="example" data-title="2.5 · Import a GeoParquet layer" data-needs="1.1">
+  <script type="text/plain">
+    const {db} = ctx;
+    if (!db) throw new Error("Run cell 1.1 first.");
+    await db.setWorkspace("parquet_example");
+    const data = await d3.buffer("data/db/regions-3857.parquet");
+    await db.loadParquet({outputTableName: "sample_regions", parquetBuffer: data});
+    return await db.getLayer("sample_regions");
   </script>
   </figure>
 </section>

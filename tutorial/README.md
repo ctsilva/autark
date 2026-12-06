@@ -25,9 +25,14 @@ The runner supplies `autk`, `d3`, and `GeoTIFF` from Vite-resolved package impor
 because executable cell strings are not processed by Vite. Edits persist in
 `localStorage`; **Reset** restores the original cell.
 
-Maps expect projected coordinates in meters. The map notebook's data cell projects
-the raw neighborhood polygons and noise points to EPSG:3857 using D3. Data returned
-by `autk-db` is already projected to its workspace CRS; do not project it again.
+The map chapter includes a camera flight, COG elevation Identify, and vector tile
+selection. The database chapter imports a projected GeoParquet sample. The
+streaming examples use local data. Vite serves the COG with HTTP byte-range support.
+
+The map notebook's data cell projects raw neighborhood polygons and noise points to
+EPSG:3857 using D3. You can also pass geographic GeoJSON directly with
+`sourceCrs: "EPSG:4326"`. Data returned by `autk-db` already uses its workspace
+CRS. Load it into a map configured for that CRS.
 
 Maps, compute examples, and `urbane.html` require a WebGPU-enabled browser and GPU
 adapter. Urbane parses its local OSM extract and can take a minute or more to load;
@@ -51,6 +56,9 @@ All sample data is under `tutorial/data/`; nothing reads from `gallery` or
 stored once in `data/shared/`. Keep `data/osm/manifest.json` as recording provenance.
 One additional parks/water response was recorded during integration because the
 upstream map notebook did not include that required fallback.
+
+`data/map/vector-tiles/` uses Autark's synthetic gallery tiles.
+`data/db/regions-3857.parquet` uses the synthetic database regression fixture.
 
 Overpass requests fall back to the bundled query recordings. Add
 `?overpass=offline` to skip live Overpass requests or `?overpass=down` to simulate

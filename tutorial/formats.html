@@ -182,6 +182,12 @@
     };
   </script>
   </figure>
+  <h3>3.4 Formats for streaming</h3>
+  <p>A Cloud Optimized GeoTIFF (COG) organizes blocks and reduced-resolution overviews so a browser can request byte ranges for the current view. The server must support byte-range requests. GeoZarr stores arrays in chunks. A multiscale GeoZarr store keeps several resolutions so the map can read fewer chunks when zoomed out.</p>
+  <p>Mapbox Vector Tiles (MVT) store clipped point, line, and polygon geometry with attributes. They are often served from a <code>{z}/{x}/{y}.pbf</code> URL template. A PMTiles archive packages a pyramid of raster or vector tiles into one file and also uses byte-range requests. Try the local COG and MVT examples. <a href="map.html#streaming">Streaming map sources</a></p>
+
+  <h3>3.5 Parquet and GeoParquet</h3>
+  <p>Parquet stores tabular data by column. GeoParquet adds metadata for geometry columns, including the primary geometry and its CRS. Use Parquet for attributes such as counts by date. Use GeoParquet when you also want to preserve point, line, or polygon geometry. <a href="db.html#geoparquet">Import a GeoParquet layer</a></p>
 </section>
 
 <section id="sources">

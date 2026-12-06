@@ -24,6 +24,24 @@ describe('withTransaction', () => {
     expect(restored).toBe(true);
   });
 
+  it('restores state and preserves the commit error when rollback also fails', async () => {
+    const commitError = new Error('Commit failed');
+    const statements: string[] = [];
+    const conn = {
+      async query(sql: string) {
+        statements.push(sql);
+        if (sql === 'COMMIT') throw commitError;
+        if (sql === 'ROLLBACK') throw new Error('No transaction is active');
+      },
+    };
+    let restored = false;
+    await expect(withTransaction(conn, async () => {}, {
+      onRollback: () => { restored = true; },
+    })).rejects.toBe(commitError);
+    expect(statements).toEqual(['BEGIN TRANSACTION', 'COMMIT', 'ROLLBACK']);
+    expect(restored).toBe(true);
+  });
+
   it('runs the work directly when disabled', async () => {
     const { statements, conn } = recorder();
     await expect(withTransaction(conn, async () => 'done', { enabled: false })).resolves.toBe('done');

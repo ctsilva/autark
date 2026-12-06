@@ -275,7 +275,7 @@ async function readCogWindow(
     if (!clipped) return;
 
     const overview = chooseResolutionLevel(file.overviews, level => [level.pixelX, level.pixelY],
-        tilePixelSizeInSource(tile, size, overlap, file.crs), file.base);
+        tilePixelSizeInSource(tile, size, overlap, bounds), file.base);
     const [originX, originY] = file.origin;
     const { image, pixelX, pixelY } = overview;
     const x0 = Math.max(0, Math.floor((clipped[0] - originX) / pixelX));

@@ -206,8 +206,10 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
         });
         if (!overlaps.length) return null;
         // The finest pixel size over the overlaps decides the level.
-        const target = overlaps.map(({ bounds: overlap }) => tilePixelSizeInSource(tileBounds, size, overlap, crs))
-            .reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1])]);
+        const target = overlaps.map(({ bounds: overlap }) => {
+            const projected = fromMercator ? reprojectBounds(overlap, 'EPSG:3857', crs) : overlap;
+            return tilePixelSizeInSource(tileBounds, size, overlap, projected);
+        }).reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1])]);
         const level = chooseResolutionLevel(levels, level => [Math.abs(level.dx), Math.abs(level.dy)], target, finest);
         const pixels = mapPixels(level, overlaps, rasterPixelGrid(tileBounds, size, size, fromMercator, isSeparableCrs(crs)), size);
         const bands: Float32Array[] = [];

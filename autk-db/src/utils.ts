@@ -7,8 +7,8 @@ interface TransactionConnection {
 }
 
 /**
- * Runs `work` in a DuckDB transaction. Commits when it succeeds; when it or the commit fails,
- * rolls back, calls `onRollback` to restore in-memory state, and rethrows.
+ * Runs `work` in a DuckDB transaction. If work or commit fails, attempts a rollback,
+ * restores in-memory state through `onRollback`, and rethrows the original error.
  *
  * @param conn Connection that runs the transaction statements.
  * @param work Statements to run inside the transaction.
@@ -29,7 +29,11 @@ export async function withTransaction<T>(
     await conn.query('COMMIT');
     return result;
   } catch (error) {
-    await conn.query('ROLLBACK');
+    try {
+      await conn.query('ROLLBACK');
+    } catch {
+      // DuckDB may have already ended the transaction. Preserve the original error.
+    }
     onRollback?.();
     throw error;
   }

@@ -17,7 +17,7 @@
  *   building the `CustomTileSource` that returns both the image and the raw bands.
  */
 
-import { lonLatToCrs, reprojectBounds } from '@urban-toolkit/autk-core';
+import { lonLatToCrs } from '@urban-toolkit/autk-core';
 import { tileMercatorBounds } from './tile-index';
 import type { TileIndex } from './tile-index';
 import { resolveRasterTileSource } from './tile-source';
@@ -220,11 +220,12 @@ export function resolveDisplayBands(
  * @param range The range.
  * @param message Error message for an invalid range.
  * @returns The range.
- * @throws With `message` unless both ends are finite and the range is increasing.
+ * @throws With `message` unless the range contains exactly two finite, increasing values.
  */
 export function checkRasterRange(range: RasterRange, message: string): RasterRange {
-    if (!range.every(Number.isFinite) || range[1] <= range[0]) throw new Error(message);
-    return range;
+    const [min, max] = range;
+    if (range.length !== 2 || !Number.isFinite(min) || !Number.isFinite(max) || max <= min) throw new Error(message);
+    return [min, max];
 }
 
 /**
@@ -269,14 +270,13 @@ export function unionRasterBounds(bounds: readonly RasterBounds[]): RasterBounds
  * @param tile The tile's Web Mercator extent.
  * @param size Tile edge in pixels.
  * @param overlap Part of the tile covered by the source, in Web Mercator.
- * @param crs Source CRS.
+ * @param projectedOverlap The same overlap in the source CRS.
  * @returns Pixel width and height in source units.
  */
-export function tilePixelSizeInSource(tile: RasterBounds, size: number, overlap: RasterBounds, crs: string): [number, number] {
-    const projected = crs === 'EPSG:3857' ? overlap : reprojectBounds(overlap, 'EPSG:3857', crs);
+export function tilePixelSizeInSource(tile: RasterBounds, size: number, overlap: RasterBounds, projectedOverlap: RasterBounds): [number, number] {
     return [
-        (projected[2] - projected[0]) / (overlap[2] - overlap[0]) * (tile[2] - tile[0]) / size,
-        (projected[3] - projected[1]) / (overlap[3] - overlap[1]) * (tile[3] - tile[1]) / size,
+        (projectedOverlap[2] - projectedOverlap[0]) / (overlap[2] - overlap[0]) * (tile[2] - tile[0]) / size,
+        (projectedOverlap[3] - projectedOverlap[1]) / (overlap[3] - overlap[1]) * (tile[3] - tile[1]) / size,
     ];
 }
 
@@ -324,7 +324,8 @@ export function forEachTilePixel(
 
 /**
  * Runs `read` for every item with at most `limit` calls in flight. A new call
- * starts as soon as one finishes. The first failure rejects the returned promise.
+ * starts as soon as one finishes. The first failure rejects the returned promise
+ * and stops scheduling reads. Reads already in flight can finish.
  *
  * @param items Items to read.
  * @param limit Most concurrent calls.
@@ -332,8 +333,18 @@ export function forEachTilePixel(
  */
 export async function readWithLimit<T>(items: Iterable<T>, limit: number, read: (item: T) => Promise<void>): Promise<void> {
     const pending = items[Symbol.iterator]();
+    let failed = false;
     const worker = async () => {
-        for (let next = pending.next(); !next.done; next = pending.next()) await read(next.value);
+        try {
+            while (!failed) {
+                const next = pending.next();
+                if (next.done) return;
+                await read(next.value);
+            }
+        } catch (error) {
+            failed = true;
+            throw error;
+        }
     };
     await Promise.all(Array.from({ length: Math.max(1, limit) }, worker));
 }

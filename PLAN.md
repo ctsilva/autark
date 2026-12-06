@@ -25,6 +25,15 @@ Let `autk-map` run as a map renderer inside JupyterGIS, next to its OpenLayers a
 - **Milestone A** (5.1.0): one real EPSG:3857 JupyterGIS document with an XYZ basemap and a GeoJSON layer opens in Autark, can be edited, switched to another renderer and back, and fails safely.
 - **Milestones B to F**: the rest of the JupyterGIS capability table, each capability enabled only after a document that uses it works through switching.
 
+### Current status
+
+Milestone A meets its local exit criteria. Chrome verified every Autark row in the renderer chooser on the linked SDK in a flat map. The JupyterGIS fork's dependency and lockfile still pin `@urban-toolkit/autk-map@5.0.0-rc.3`. The expanded capabilities are committed on the two development branches.
+
+- **Before release.** Resolve zero-opacity picking under the minor-release compatibility rule. Confirm which B–F changes go into 5.1.0, then follow the clean-install, downstream, and upstream steps in the [release checklist](#upstream-and-release-checklist-for-510).
+- **Feature stores.** Preserve shared edits when a fold fails, then verify successful folds and recovery against PostGIS and TiPG. See [milestone F](#milestone-f-formats-and-the-remainder).
+- **Remaining renderer work.** Terrain comparison and authored cluster styling are open. The decision on styled vector basemaps is open. See [milestone E](#milestone-e-tools-and-aggregation) and [milestone F](#milestone-f-formats-and-the-remainder).
+- **Examples and learning material.** The reference and both tutorial copies cover the new APIs. The remaining gallery examples and standalone SDK upgrade are tracked under [documentation and gallery coverage](#documentation-and-gallery-coverage).
+
 ## Not planned
 
 - A WebGL fallback. Autark stays WebGPU-only; the host falls back to another renderer.
@@ -284,12 +293,12 @@ Verified in JupyterGIS browser tests alongside Autark's unit and GPU tests.
 
 - [ ] Agree on an upstream owner for renderer registration and fallback, and merge the Autark and JupyterGIS changes.
 - [x] Keep the public `MapEvent` members stable and cover exhaustive switches in the installed package consumer check.
-- [ ] Publish an Autark version containing the verified APIs, then update the JupyterGIS dependency and lockfile together. Re-run the full renderer browser suite on a clean installation using that published version.
-- [ ] Verify downstream builds against the release candidate, including pyautark with an autk-grammar version compatible with Autark 5.
+- [ ] Resolve [zero-opacity picking](critique-jupytergis.md#regressions-and-gaps-from-the-ad-fixes) and test the chosen behavior against the rc.3 contract before accepting the release candidate.
+- [ ] Verify a clean JupyterGIS installation against the release candidate packages and run the full renderer browser suite. Verify downstream builds using the same candidate, including pyautark with an autk-grammar version compatible with Autark 5.
 - [ ] Package Autark as a separately installable JupyterGIS extension and verify it in an installed environment.
-- [ ] Prepare the 5.1.0 release notes and publish the release when the checks above pass.
+- [ ] Prepare the 5.1.0 release notes and publish the release after the candidate checks pass. Update the JupyterGIS dependency and lockfile together, then repeat the clean-install browser suite against the published package.
 
-The JupyterGIS commits in the fork are available for integration. The fork still pins Autark Map 5.0.0-rc.3, and the expanded capabilities were tested with the local SDK link. The release checklist also tracks upstream interoperability for renderer IDs saved by the fork.
+The JupyterGIS follow-up commits are `c98af83b` for shared loaders and commands, `d36f882e` for the expanded adapter, and `bc6af39c` for browser tests. Upstream still needs to agree on interoperability for saved renderer IDs.
 
 ## Interfaces to agree before B, C and D start
 
@@ -337,7 +346,8 @@ Two successive masks hid 50,000 of 100,000 points. Headless Chrome took 7.6 ms a
 
 - [x] Height from a property named by the caller, or through a scalar scale, with an optional base height. `buildings` layers keep reading OSM tags by default.
 - [x] A wireframe option.
-- [ ] **Host scope.** Decide whether to translate JupyterGIS elevation styles to Autark's extrusion API. The supported JupyterGIS polygon record layers are flat.
+- [x] **Deck.gl GeoJSON [Adapter]**. Translate authored polygon elevation to Autark extrusions. See the browser coverage under F.1.
+- [ ] **Polygon records [Adapter]**. Decide whether to extend extrusion support to JupyterGIS's separate `PolygonLayer` format. The adapter currently renders those records flat.
 
 ### B.6 Point markers (M) **[Autark]**
 
@@ -482,7 +492,9 @@ Budget for document semantics, not only file parsing. The MapLibre capability ta
 - [x] **F.1 Raster GeoPackage [Adapter]**. Load document-relative files and remote archives through the host reader. Use the selected tile table or composite the archive's tables when no table is selected. Honor the source's interpolation setting when overzooming. Chrome verifies renderer switching and changing the selected table.
 - [x] **F.1 GeoJSON (Deck.gl) [Adapter]**. Use JupyterGIS's existing style compiler to translate point, line, and polygon colors and sizes. Apply authored elevations to native extrusions, with solid surfaces, wireframes, and Identify in flat map mode. Chrome verifies the chooser, saved styling, and switching from MapLibre to Autark.
 - [x] **F.1 Feature stores [Adapter]**. Render the versioned vector-tile baseline with the shared editable overlay. Initialize empty overlays when opening an existing store. A Chrome test adds and moves a feature, marks and restores a pending delete, switches between Autark and OpenLayers, and identifies the edited feature after the baseline version changes.
-- [ ] **F.1 Live fold verification**. The browser test reproduces the shared-document updates from the fold service and serves fixture tiles for both versions. Run the same workflow with PostGIS and TiPG to verify the database write and catalog refresh.
+- [ ] **F.1 Fold failure recovery [JupyterGIS]**. The fold service clears the shared overlay before writing its snapshot to PostGIS. Preserve pending edits when the write fails, including any edits added while the fold was running. Cover a failed write and retry before releasing the feature-store integration. [Review finding](critique-jupytergis.md#milestones-e-and-f)
+- [ ] **F.1 Live fold verification**. The browser test reproduces the shared-document updates from the fold service and serves fixture tiles for both versions. Set `JGIS_POSTGIS_URL` and `JGIS_TIPG_URL` on the JupyterGIS server, then run an edit and fold against a test store. Verify the database write, catalog refresh, and rendered tiles from the new baseline.
+- [ ] **F.1 Overlay lifetime [JupyterGIS]**. Confirm when pending overlays should survive document reloads. The TypeScript model clears overlays when loading JSON, and the Python collaborative model keeps existing overlays. Verify the intended behavior in both paths. [Review finding](critique-jupytergis.md#third-review-f1-and-the-remaining-chooser-entries-2026-12-06)
 - [x] **F.2 Parquet and GeoParquet in `autk-db` [Autark]**: `loadParquet` imports SQL columns or a GeoParquet vector layer through DuckDB. It reads geometry and CRS metadata, supports explicit overrides, and projects to the active workspace.
 - [x] **F.2 GeoParquet correctness [Autark]**. Import the selected geometry and omit other declared geometry and covering columns. Require a source CRS when an explicitly selected column has no metadata entry. Regression tests cover the default CRS, alternate geometry selection, and a projected column with a CRS override. [GeoParquet metadata](https://geoparquet.org/releases/v1.1.0/)
 - [ ] **F.3 Styled vector basemaps (L, doubtful)**: **Decide** whether to do this at all.
@@ -532,6 +544,7 @@ Update this table in the same pull request as the change. Add a row when a chang
 | E.1 | Geometry editor | Additive | Hosts that opt into drawing and vertex editing | Use `GeometryEditor` with geographic GeoJSON | Native and JupyterGIS workflows verified locally |
 | F.1 | Feature store baseline tiles | Additive | Hosts with a streamed baseline and editable overlay | Use `setVectorTileFeatureOverrides` for live edits and pending deletes. XYZ tile sources can opt into same-origin credentials. | Verified in Chrome WebGPU and JupyterGIS with versioned tile fixtures |
 | F.1 | Extruded GeoJSON styles | Additive | Hosts styling extruded polygons and JupyterGIS documents saved with Deck.gl GeoJSON | Building layers accept per-feature color and opacity. Existing building defaults apply when no feature style is set. | Verified in Chrome WebGPU and JupyterGIS |
+| F.1 | SDK capability flags | Additive | Hosts that support multiple Autark SDK versions | JupyterGIS checks `AutkMap.supportsBuildingFeatureStyle` and `AutkMap.supportsRasterTileSampling` before enabling the corresponding support. | Verified with linked and rc.3 browser tests |
 | F.2 | Parquet and GeoParquet import | Additive | Hosts importing Parquet into DuckDB | Use `loadParquet` and export spatial tables with `getLayer` | Verified locally |
 | E.3 | Standalone geometry highlight | Additive | Hosts highlighting a feature outside the layer tree | The overlay is temporary and independent of named selections, picking, and document layers. | Verified locally |
 | E.4 | Mercator CRS changes | Additive | JupyterGIS users switching between the supported projections | The host reloads the map in the selected projection and keeps its geographic view. | Verified locally |
@@ -553,9 +566,10 @@ For every Autark item, before checking it off:
 - `make verify` (lint, typecheck, build, Vitest, package validation).
 - The relevant `.webgpu.ts` cases, run explicitly with the browser runner (`autk-compute/test/run-webgpu.mjs`). Vitest collects only `*.test.ts`, so `make verify` does not run them.
 - New public methods and events exported from `autk-map/src/index.ts`, and the umbrella `autk` package checked.
-- A gallery example for each user-visible feature.
 
 For adapter and JupyterGIS items: the host browser tests, using the renderer-neutral readiness helpers of A.1.
+
+The milestone boxes record implementation and verification. Complete the gallery examples for user-visible features under [documentation and gallery coverage](#documentation-and-gallery-coverage).
 
 Baseline recorded in the review: the tile-layer, layer-order, map-lifecycle-races and tile-view unit suites passed, 75 tests.
 
@@ -607,9 +621,13 @@ After the antimeridian fix, `make verify` passed 1,953 Autark tests with three s
 
 The remaining performance, interoperability, and implementation questions are tracked in [critique-jupytergis.md](critique-jupytergis.md).
 
+### Latest local renderer checks
+
+Autark `make verify` passed 1,955 tests with three skips and validated the installed packages. JupyterGIS passed 289 Jest tests and three focused linked Chrome cases for OpenEO, raster GeoPackage, and Deck.gl GeoJSON. The GeoPackage case verified that every Autark chooser row was green. All four published rc.3 smoke cases passed. OpenEO used a fixture for a saved service URL, and raster GeoPackage used a document-relative file.
+
 ### Documentation and gallery coverage
 
-The verification rule above asks for a gallery example for each user-visible feature. Only S05 (vector symbology), B04 (raster bands), B05 (GeoZarr), and D07 (vector tiles) exist so far. Every new API is in `autk-map/REFERENCE.md` and `autk-db/REFERENCE.md`, but the tutorials behind autarkjs.org do not mention them.
+The gallery covers vector symbology (S05), raster bands (B04), GeoZarr (B05), and vector tiles (D07). Both tutorial copies cover the camera API, COG and other streaming formats, vector tiles, and GeoParquet.
 
 - [ ] **Gallery: raster sources [Autark]**. One page with a source picker for WMS, COG streaming, PMTiles raster, hillshade, and image overlays.
 - [ ] **Gallery: map tools [Autark]**. The geometry editor, `setGeometryHighlight`, and layer swipe (`setLayerClips`).
@@ -617,10 +635,10 @@ The verification rule above asks for a gallery example for each user-visible fea
 - [ ] **Gallery: camera and events [Autark]**. A small embedding demo with `flyTo`, `getBounds`, `queryFeatures`, `setNavigationEnabled`, and the `MapRuntimeEvent` events.
 - [ ] **Gallery: point markers [Autark]**. Markers from an `ImageBitmap`, unless they fit into the vector symbology page.
 - [ ] **Gallery: Parquet [Autark]**. Load a small GeoParquet file through `loadParquet` and draw it.
-- [ ] **Reference layout [Autark]**. Group `autk-map/REFERENCE.md` sections as camera and events, styling, raster sources, vector tiles, tools, and aggregation, followed by the API summary. Highlight and swipe currently sit before the summary and clustering and heatmap after it. Raster sources are split between "Custom raster sources" and "Raster layers".
-- [ ] **Tutorials [Autark]**. Update both tutorial copies with at least the camera API, the new raster formats, vector tiles, and Parquet. The two copies have diverged, and merging them is an open decision.
-  - [ ] `tutorial/` in this repository: `map.html` and `formats.html`.
-  - [ ] The standalone tutorial at `~/src/autark-tutorial` (`ctsilva/autark-tutorial`): `map.html`, `formats.html`, and `db.html`. It vendors the published 5.0.0-rc.3 packages, so update it after the 5.1.0 release, or vendor a local build. Run `npm run check` afterward.
+- [x] **Reference layout [Autark]**. Group the [map reference](autk-map/REFERENCE.md) by topic, with the API summary at the end. Link from the [database reference](autk-db/REFERENCE.md#parquet-and-geoparquet) to the GeoParquet example.
+- [x] **Workspace tutorial [Autark]**. Add a camera flight, COG Identify, vector tile selection, and a GeoParquet import. Chrome verified the three chapters and checked the output of all four new cells. [Map tutorials](tutorial/map.html#streaming) · [GeoParquet tutorial](tutorial/db.html#geoparquet)
+- [x] **Standalone tutorial lessons [Autark]**. Add the same lessons to `ctsilva/autark-tutorial` and show a compatibility message when the bundled SDK lacks an API. The formats, database, and map checks passed against the bundled rc.3 SDK.
+- [ ] **Standalone tutorial SDK upgrade [Autark]**. Update the published SDK pin and regenerate the vendor bundle when the release contains the new APIs. Run `npm run check` and exercise the COG example on a server with byte-range support.
 
 ## Open decisions
 
@@ -641,12 +659,12 @@ The verification rule above asks for a gallery example for each user-visible fea
 - [x] **Dependency** for clustering (E.6). Use the existing point and label layers with a screen-space grid.
 - [x] **CRS changes** (E.4). Rebuild the adapter for the two supported Mercator projections.
 - [ ] **Styled vector basemaps** (F.3).
-- [ ] **One tutorial.** Whether to merge `tutorial/` in this repository with the standalone `ctsilva/autark-tutorial`. To be settled with Marcos. Until then, both are updated.
+- [ ] **One tutorial.** Decide with Marcos whether to merge `tutorial/` in this repository with the standalone `ctsilva/autark-tutorial`. Track updates to both copies until then.
 - [x] **Autark development branch.** Autark implementation work uses `jupytergis`.
 
 ## Beyond the renderer
 
 - [ ] **An Autark layer type for JupyterGIS** whose parameters are an UrbanSpec fragment, with a pyautark call to add it to a JupyterGIS document. Depends on JupyterGIS letting plugins register layer types.
-- [ ] **autk-grammar and pyautark**: expose the new styling (milestone B) and sources (C, D) in UrbanSpec. pyautark drops `size`, `height` and `strokeWidth` today because Autark has no equivalent.
+- [ ] **autk-grammar and pyautark**. Expose the new styling (milestone B) and sources (C, D) in UrbanSpec. Autark now supports per-feature size, extrusion height, and border width. The current pyautark exporter drops the `size` and `height` encodings and `style.strokeWidth`. It already translates constant `style.size` to `pointSize`.
 
 The shared write-up for the GeoJupyter team is `autark-jupytergis.md` in the OSCUR planning notes.

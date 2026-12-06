@@ -638,6 +638,8 @@ Autark `make verify` passed 1,955 tests with three skips and validated the insta
 
 After the critique fixes, Autark `make verify` passed 1,959 tests with three skips and validated all packages. All 20 Autark WebGPU suites passed. JupyterGIS passed 289 base Jest tests, 23 schema Jest tests, 13 linked Chrome regression cases, and four published rc.3 smoke cases. A local Python test checked fold failure and retry. Live PostGIS and TiPG verification remains open.
 
+After the shared raster and transaction fixes, Autark `make verify` passed 1,977 tests with three skips and validated all packages. The raster WebGPU suite and all three focused JupyterGIS raster browser cases passed. The standalone vector tile lesson picked a feature with the local SDK and showed the compatibility message with its pinned rc.3 SDK.
+
 ### Documentation and gallery coverage
 
 The gallery covers vector symbology (S05), raster bands (B04), GeoZarr (B05), and vector tiles (D07). Both tutorial copies cover the camera API, COG and other streaming formats, vector tiles, and GeoParquet.

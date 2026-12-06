@@ -171,6 +171,7 @@ export class Triangles3DLayer extends VectorLayer {
      * @returns {void} Pending layer state is synchronized and the geometry pass is issued.
      */
     renderSceneGeometry(camera: Camera, passEncoder: GPURenderPassEncoder): void {
+        if (!this._pipeline) return;
         if (this._normalsAreDirty) {
             this.computeNormals();
         }
@@ -181,7 +182,9 @@ export class Triangles3DLayer extends VectorLayer {
         }
 
         this.syncVisibleState();
-        (this._pipeline as PipelineBuildingSSAO).renderGeometryPass(camera, passEncoder);
+        (this._pipeline as PipelineBuildingSSAO).renderGeometryPass(
+            camera, passEncoder, this._layerRenderInfo.wireframe,
+        );
     }
 
     /**
@@ -195,8 +198,8 @@ export class Triangles3DLayer extends VectorLayer {
      * layer.setTerrainHeightSource(source, terrainHeightTextureView);
      */
     setTerrainHeightSource(source: HeightSource, heightTextureView: GPUTextureView): void {
-        (this._pipeline as PipelineBuildingSSAO).setTerrainHeightSource(source, heightTextureView);
-        this._pipelinePicking.setTerrainHeightSource(source, heightTextureView);
+        (this._pipeline as PipelineBuildingSSAO | undefined)?.setTerrainHeightSource(source, heightTextureView);
+        this._pipelinePicking?.setTerrainHeightSource(source, heightTextureView);
     }
 
     /**
@@ -208,8 +211,8 @@ export class Triangles3DLayer extends VectorLayer {
      * layer.clearTerrainHeightSource();
      */
     clearTerrainHeightSource(): void {
-        (this._pipeline as PipelineBuildingSSAO).clearTerrainHeightSource();
-        this._pipelinePicking.clearTerrainHeightSource();
+        (this._pipeline as PipelineBuildingSSAO | undefined)?.clearTerrainHeightSource();
+        this._pipelinePicking?.clearTerrainHeightSource();
     }
 
     /**

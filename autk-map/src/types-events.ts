@@ -20,6 +20,24 @@ export enum MapEvent {
   NAMED_SELECTION = 'namedSelection',
 }
 
+/** View, rendering, and resource events emitted by the map runtime. */
+export enum MapRuntimeEvent {
+  /** A user gesture or view API call moved the camera. */
+  VIEW_CHANGE = 'viewChange',
+  /** A navigation gesture or view API call finished moving the camera. */
+  VIEW_SETTLED = 'viewSettled',
+  /** A primary click on the canvas, independent of the active picking layer. */
+  POINTER_CLICK = 'pointerClick',
+  /** The WebGPU device backing this map became unavailable. */
+  DEVICE_LOST = 'deviceLost',
+  /** The visible raster tile selection changed or finished loading. */
+  TILE_PROGRESS = 'tileProgress',
+  /** A tile load failed after its immediate retries. Other tiles can still draw. */
+  LAYER_ERROR = 'layerError',
+  /** A visible scene frame was submitted. */
+  RENDER = 'render',
+}
+
 /**
  * Mouse interaction states tracked by map event handlers.
  */
@@ -67,4 +85,29 @@ export interface MapEventRecord extends Record<string, unknown> {
     [MapEvent.CLICK]: MapEventData;
     [MapEvent.HOVER]: MapEventData;
     [MapEvent.NAMED_SELECTION]: NamedSelectionEventData;
+}
+
+/** Payloads supplied by the map for its runtime events. */
+export interface MapRuntimeEventRecord extends Record<string, unknown> {
+    [MapRuntimeEvent.VIEW_CHANGE]: MapViewEventData;
+    [MapRuntimeEvent.VIEW_SETTLED]: MapViewEventData;
+    [MapRuntimeEvent.POINTER_CLICK]: { x: number; y: number };
+    [MapRuntimeEvent.DEVICE_LOST]: { reason: GPUDeviceLostReason; message: string };
+    [MapRuntimeEvent.TILE_PROGRESS]: readonly TileProgress[];
+    [MapRuntimeEvent.LAYER_ERROR]: { layerId: string; message: string; permanent: boolean };
+    [MapRuntimeEvent.RENDER]: { frameCount: number };
+}
+
+/** Current raster tile coverage for one visible layer. */
+export interface TileProgress {
+    layerId: string;
+    total: number;
+    ready: number;
+    fallback: number;
+    idle: boolean;
+}
+
+/** The origin of a view change, for consumers that synchronize multiple maps. */
+export interface MapViewEventData {
+    source: 'user' | 'api';
 }

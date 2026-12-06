@@ -13,6 +13,7 @@
 import type { TileIndex } from './tile-index';
 import { uvInAncestor } from './tile-index';
 import { buildTileGrid } from './tile-geometry';
+import { tileSourceUvBounds, type TileSourceBounds } from './tile-source';
 
 /** One tile to draw and the image to draw it with. */
 export interface FrameTile<R> {
@@ -54,16 +55,20 @@ export interface TileFrame<R> {
  * @param items - Tiles to draw, each with its image.
  * @param crs - Coordinate system of the map.
  * @param origin - Map origin in that system.
+ * @param bounds - Optional source extent used to clip tiles along the edges.
  * @returns Packed vertex and index arrays with one draw record per tile.
  */
 export function buildTileFrame<R>(
     items: readonly FrameTile<R>[],
     crs: string,
     origin: readonly [number, number],
+    bounds?: TileSourceBounds,
 ): TileFrame<R> {
-    const grids = items.map((item) => buildTileGrid(item.tile, crs, origin));
-    const vertexCount = grids.reduce((n, g) => n + g.positions.length / 2, 0);
-    const indexCount = grids.reduce((n, g) => n + g.indices.length, 0);
+    const grids = bounds
+        ? items.flatMap(item => tileSourceUvBounds(item.tile, bounds).map(uv => ({ item, grid: buildTileGrid(item.tile, crs, origin, uv) })))
+        : items.map(item => ({ item, grid: buildTileGrid(item.tile, crs, origin) }));
+    const vertexCount = grids.reduce((n, { grid }) => n + grid.positions.length / 2, 0);
+    const indexCount = grids.reduce((n, { grid }) => n + grid.indices.length, 0);
 
     const positions = new Float32Array(vertexCount * 2);
     const texCoords = new Float32Array(vertexCount * 2);
@@ -72,9 +77,7 @@ export function buildTileFrame<R>(
 
     let vertexOffset = 0;
     let indexOffset = 0;
-    for (let i = 0; i < items.length; i++) {
-        const item = items[i]!;
-        const grid = grids[i]!;
+    for (const { item, grid } of grids) {
         const rect = item.levels ? uvInAncestor(item.tile, item.levels) : null;
 
         positions.set(grid.positions, vertexOffset * 2);

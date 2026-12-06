@@ -63,6 +63,7 @@ export async function runWebGpuCases() {
         const resources: Array<{ destroy(): void }> = [];
         try {
             await map.init();
+            assert(map.isInitialized, 'The map must report a configured WebGPU canvas.');
             const renderer = map.renderer;
             renderer.resize(128, 128, 1);
             const device = renderer.device;

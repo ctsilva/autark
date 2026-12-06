@@ -8,6 +8,22 @@ import { writePackageDeclarations } from '../.github/scripts/package-declaration
 import { packageFormats } from '../.github/scripts/package-formats.mjs';
 
 export default defineConfig({
+  ...(process.env.AUTK_BUILD_FORMAT === 'umd'
+    ? { define: { 'globalThis.__AUTK_DISABLE_ADVANCED_TILE_SOURCES__': 'true' } }
+    : {}),
+  worker: {
+    // The published worker is inline. Its separate source map has no runtime asset URL.
+    plugins: () => [{
+      name: 'autark-inline-worker-sourcemap',
+      configResolved(config) {
+        const { client } = config.environments;
+        config.environments = {
+          ...config.environments,
+          client: { ...client, build: { ...client.build, sourcemap: false } },
+        };
+      },
+    }],
+  },
   plugins: [
     packageFormats(import.meta.dirname),
     glsl(),

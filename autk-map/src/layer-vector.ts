@@ -42,10 +42,10 @@ export abstract class VectorLayer extends Layer {
     protected _position!: Float32Array;
 
     /** Per-vertex thematic values used for color mapping. */
-    protected _thematic!: Float32Array;
+    protected _thematic = new Float32Array(0);
 
     /** Per-vertex validity mask for thematic values. */
-    protected _thematicValidity!: Float32Array;
+    protected _thematicValidity = new Float32Array(0);
 
     /** Triangle index buffer into {@link _position}. */
     protected _indices!: Uint32Array;
@@ -334,6 +334,7 @@ export abstract class VectorLayer extends Layer {
      * @returns Issues draw commands for the layer's visible triangle pass.
      */
     renderPass(camera: Camera, passEncoder: GPURenderPassEncoder): void {
+        if (!this._pipeline) return;
         if (this._renderInfoIsDirty) {
             this._pipeline.updateColorUniforms(this);
             this._renderInfoIsDirty = false;
@@ -353,6 +354,7 @@ export abstract class VectorLayer extends Layer {
      * @returns Issues draw commands for the off-screen picking pass.
      */
     renderPickingPass(camera: Camera, passEncoder?: GPURenderPassEncoder): void {
+        if (!this._pipelinePicking) return;
         this.syncGeometry();
         if (this._pickingSkipIsDirty) {
             this._pipelinePicking.updateFeatureState(this);

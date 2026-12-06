@@ -20,6 +20,7 @@ import { Renderer } from './renderer';
 import { Camera } from '@urban-toolkit/autk-core';
 
 import { VectorLayer } from './layer-vector';
+import { VertexFeatureStyle } from './vertex-feature-style';
 
 /**
  * Renders flat indexed triangles for a vector layer.
@@ -56,6 +57,7 @@ export class PipelineTriangleFlat extends Pipeline {
 
     /** WebGPU render pipeline used for indexed triangle draws. */
     protected _pipeline!: GPURenderPipeline;
+    private _styledPipeline?: GPURenderPipeline;
 
     /** Reused CPU-side upload buffer for positions. */
     private _positionData: Float32Array<ArrayBuffer> | null = null;
@@ -69,6 +71,8 @@ export class PipelineTriangleFlat extends Pipeline {
     private _skippedData: Float32Array<ArrayBuffer> | null = null;
     /** Reused CPU-side upload buffer for triangle indices. */
     private _indicesData: Uint32Array<ArrayBuffer> | null = null;
+    private _featureStyle!: VertexFeatureStyle;
+    private _layer!: VectorLayer;
 
     /**
      * Creates a flat-triangle pipeline bound to a renderer.
@@ -98,6 +102,7 @@ export class PipelineTriangleFlat extends Pipeline {
         this._highlightedBuffer?.destroy();
         this._skippedBuffer?.destroy();
         this._indicesBuffer?.destroy();
+        this._featureStyle?.destroy();
         super.destroy();
     }
 
@@ -115,6 +120,7 @@ export class PipelineTriangleFlat extends Pipeline {
      * @returns Initializes this pipeline for subsequent render passes.
      */
     build(mesh: VectorLayer): void {
+        this._layer = mesh;
         this.createShaders();
 
         this.createVertexBuffers(mesh);
@@ -124,7 +130,7 @@ export class PipelineTriangleFlat extends Pipeline {
         this.updateVertexBuffers(mesh);
         this.updateColorUniforms(mesh);
 
-        this.createPipeline();
+        this._pipeline = this.createPipeline(false);
     }
 
     /**
@@ -160,6 +166,7 @@ export class PipelineTriangleFlat extends Pipeline {
      * @returns Creates GPU buffers for all per-vertex attributes and indices.
      */
     createVertexBuffers(mesh: VectorLayer): void {
+        this._featureStyle = new VertexFeatureStyle(this._renderer.device, mesh.position.length / 2);
         // vertex data
         this._positionBuffer = this._renderer.device.createBuffer({
             label: 'Position buffer',
@@ -250,7 +257,7 @@ export class PipelineTriangleFlat extends Pipeline {
      *
      * @returns Creates and stores the render pipeline state object.
      */
-    createPipeline(): void {
+    private createPipeline(styled: boolean): GPURenderPipeline {
         // Vertex data
         const positionAttribDesc: GPUVertexAttribute = {
             shaderLocation: 0, // [[location(0)]]
@@ -309,7 +316,8 @@ export class PipelineTriangleFlat extends Pipeline {
         const vertex: GPUVertexState = {
             module: this._vertModule,
             entryPoint: 'main',
-            buffers: [positionBufferDesc, thematicBufferDesc, highlightedBufferDesc, thematicValidityBufferDesc, skippedBufferDesc],
+            buffers: [positionBufferDesc, thematicBufferDesc, highlightedBufferDesc, thematicValidityBufferDesc, skippedBufferDesc,
+                VertexFeatureStyle.layout(styled, 5, 6)],
         };
 
         // Fragment Shader
@@ -368,7 +376,7 @@ export class PipelineTriangleFlat extends Pipeline {
             multisample,
             label: 'Pipeline triangle flat',
         };
-        this._pipeline = this._renderer.device.createRenderPipeline(pipelineDesc);
+        return this._renderer.device.createRenderPipeline(pipelineDesc);
     }
 
     /**
@@ -387,7 +395,8 @@ export class PipelineTriangleFlat extends Pipeline {
      */
     renderPass(camera: Camera, passEncoder: GPURenderPassEncoder): void {
         // sets the current pipeline
-        passEncoder.setPipeline(this._pipeline);
+        const styled = this._featureStyle.update(this._layer);
+        passEncoder.setPipeline(styled ? this._styledPipeline ??= this.createPipeline(true) : this._pipeline);
 
         // updates camera
         this.updateCameraUniforms(camera);
@@ -398,6 +407,7 @@ export class PipelineTriangleFlat extends Pipeline {
         passEncoder.setVertexBuffer(2, this._highlightedBuffer);
         passEncoder.setVertexBuffer(3, this._thematicValidityBuffer);
         passEncoder.setVertexBuffer(4, this._skippedBuffer);
+        passEncoder.setVertexBuffer(5, this._featureStyle.buffer);
 
         // sets primitive indices buffer
         passEncoder.setIndexBuffer(this._indicesBuffer, 'uint32');

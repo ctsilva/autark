@@ -15,6 +15,7 @@ import { Triangles3DLayer } from './layer-triangles3D';
 import { MapPickingController } from './map-picking';
 import { PipelineBuildingSSAO } from './pipeline-triangle-ssao';
 import { Renderer } from './renderer';
+import { isLayerVisible } from './types-layers';
 
 /** Space left around a rectangle that `fitBounds` frames, as a factor of the distance that just fits it. */
 const FIT_MARGIN = 1.08;
@@ -49,6 +50,7 @@ export class FlatMapRenderPath {
         private readonly picking: MapPickingController,
         /** Optional internal 2D overlay layers (such as native selection polygons) rendered on the ground plane. */
         private readonly getOverlayLayers?: (outlineWidthWorld: number) => readonly Layer[],
+        private readonly getZoom?: () => number | null,
     ) {}
 
     /** The rectangle last framed by {@link fitBounds}, which {@link resetCamera} returns to; `null` before one. */
@@ -69,7 +71,7 @@ export class FlatMapRenderPath {
             return;
         }
         this.camera.resetCamera([0, 1, 0], [0, 0, 0], [0, 0, 10000]);
-        this.camera.resize(this.renderer.pixelWidth, this.renderer.pixelHeight);
+        this.camera.resize(this.renderer.cssWidth || this.renderer.pixelWidth, this.renderer.cssHeight || this.renderer.pixelHeight);
     }
 
     /**
@@ -102,7 +104,7 @@ export class FlatMapRenderPath {
         // Keep the fitted ground inside the clipping range, with 10% depth margin for large or narrow-view fits.
         const far = Math.max(500_000, distance * 1.1);
         this.camera.resetCamera([0, 1, 0], [centerX, centerY, 0], [centerX, centerY, distance], far);
-        this.camera.resize(this.renderer.pixelWidth, this.renderer.pixelHeight);
+        this.camera.resize(this.renderer.cssWidth || this.renderer.pixelWidth, this.renderer.cssHeight || this.renderer.pixelHeight);
     }
 
     /**
@@ -123,11 +125,7 @@ export class FlatMapRenderPath {
 
         let pickReadbackSlot: number | null = null;
         if (pendingPick) {
-            this.picking.renderPickIfNeeded(pendingPick, this.camera, () => {
-                const pass = this.renderer.beginPickingRenderPass();
-                pendingPick.layer.renderPickingPass(this.camera, pass);
-                pass.end();
-            });
+            this.renderPickingLayer(pendingPick.layer);
             pickReadbackSlot = this.picking.enqueuePickingReadback(pendingPick);
         }
 
@@ -135,12 +133,22 @@ export class FlatMapRenderPath {
         this.picking.resolvePickingReadback(pendingPick, pickReadbackSlot);
     }
 
+    /** Draws or reuses the picking texture for one layer without touching selection. */
+    renderPickingLayer(layer: Layer): void {
+        const visible = isLayerVisible(layer.layerRenderInfo, this.getZoom?.());
+        this.picking.renderPickIfNeeded(layer, this.camera, () => {
+            const pass = this.renderer.beginPickingRenderPass();
+            if (visible) layer.renderPickingPass(this.camera, pass);
+            pass.end();
+        }, undefined, [Number(visible)]);
+    }
+
     /** Renders the visible scene, independently of the offscreen picking image. */
     private renderScene(): void {
         this.renderer.start();
-        const visible3DLayers = this.layerManager.layers.filter(
-            (layer): layer is Triangles3DLayer => !layer.layerRenderInfo.isSkip && layer instanceof Triangles3DLayer
-        );
+        const zoom = this.getZoom?.();
+        const visible = this.layerManager.layers.filter(layer => isLayerVisible(layer.layerRenderInfo, zoom));
+        const visible3DLayers = visible.filter((layer): layer is Triangles3DLayer => layer instanceof Triangles3DLayer);
         let overlayLayers: readonly Layer[] = [];
         if (this.getOverlayLayers) {
             // Navigation stores a unit-distance look-at point; use the retained framing distance.
@@ -150,13 +158,9 @@ export class FlatMapRenderPath {
             overlayLayers = this.getOverlayLayers(Math.max(2.5 * unitsPerCssPx, 1));
         }
 
-        this.layerManager.layers.forEach((layer) => {
-            if (!layer.layerRenderInfo.isSkip) {
-                layer.prepareRender(this.camera);
-            }
-        });
+        visible.forEach(layer => layer.prepareRender(this.camera));
         overlayLayers.forEach((layer) => {
-            if (!layer.layerRenderInfo.isSkip && !(layer instanceof Triangles3DLayer)) {
+            if (isLayerVisible(layer.layerRenderInfo, zoom) && !(layer instanceof Triangles3DLayer)) {
                 layer.prepareRender(this.camera);
             }
         });
@@ -168,13 +172,13 @@ export class FlatMapRenderPath {
             geometryPassEncoder.end();
         }
         const mainPassEncoder = this.renderer.beginMainRenderPass();
-        this.layerManager.layers.forEach((layer) => {
-            if (!layer.layerRenderInfo.isSkip && !(layer instanceof Triangles3DLayer)) {
+        visible.forEach((layer) => {
+            if (!(layer instanceof Triangles3DLayer)) {
                 layer.renderPass(this.camera, mainPassEncoder);
             }
         });
         overlayLayers.forEach((layer) => {
-            if (!layer.layerRenderInfo.isSkip && !(layer instanceof Triangles3DLayer)) {
+            if (isLayerVisible(layer.layerRenderInfo, zoom) && !(layer instanceof Triangles3DLayer)) {
                 layer.renderPass(this.camera, mainPassEncoder);
             }
         });

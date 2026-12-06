@@ -211,6 +211,17 @@ export async function runWebGpuCases() {
         identical(roofs, await pixels([], building, [building]), 'Building picking adds artificial height');
         identical(composite, await pixels([layer('upper')], undefined, [building]), 'Building geometry adds artificial height');
         checks.push('physical building depth, picking alignment, and composite precedence');
+
+        const filled = await pixels([], undefined, [building]);
+        map.updateRenderInfo('buildings', { wireframe: true });
+        const wireframe = await pixels([], undefined, [building]);
+        const visiblePixels = (frame: Uint8Array) => frame.filter((value, index) => index % 4 === 3 && value > 127).length;
+        assert(visiblePixels(wireframe) > 0 && visiblePixels(wireframe) < visiblePixels(filled) / 2,
+            'Wireframe must draw triangle edges with empty interiors');
+        map.updateRenderInfo('buildings', { wireframe: false });
+        identical(filled, await pixels([], undefined, [building]), 'Disabling wireframe did not restore the filled triangles');
+        checks.push('3D building wireframe switches between edges and filled triangles');
+
         map.style.setHighlightColor('#0000ff');
         map.style.setHoverColor('#ff0000');
         map.updateRenderInfo('buildings', { isClick: true });
@@ -363,6 +374,86 @@ export async function runWebGpuCases() {
         map.updateRenderInfo('lower', { isClick: false });
         host.style.transform = '';
         checks.push('independent hover and tooltip position on a translated and scaled canvas');
+
+        const box = (left: number, right: number): FeatureCollection['features'][number] => ({
+            type: 'Feature',
+            properties: {},
+            geometry: { type: 'Polygon', coordinates: [[
+                [left, -3], [right, -3], [right, 3], [left, 3], [left, -3],
+            ]] },
+        });
+        const overlap: FeatureCollection<Geometry | null> = {
+            type: 'FeatureCollection',
+            features: [{ type: 'Feature', properties: {}, geometry: null }, box(-4, 0.2), box(0, 4)],
+        };
+        map.camera.resetCamera([0, 1, 0], [0, 0, 0], [0, 0, 13]);
+        map.loadCollection('identify-overlap', { collection: overlap, type: 'polygons' });
+        map.setSelection('identify-overlap', [0]);
+        let clicks = 0;
+        const onClick = () => clicks++;
+        map.events.on(MapEvent.CLICK, onClick);
+        const hits = await map.queryFeatures(64, 64, { layer: 'identify-overlap', tolerance: 5 });
+        assert(hits.join() === '1,2', `Expected source indices for both overlapping polygons, got ${hits}`);
+        const overlapped = layer('identify-overlap') as unknown as { highlightedIds: number[] };
+        assert(overlapped.highlightedIds.join() === '0' && clicks === 0, 'Identify changed the selection or emitted a click');
+        assert((await map.queryFeatures(120, 120, { layer: 'identify-overlap', tolerance: 5 })).length === 0, 'Empty window returned hits');
+        map.setFeatureSelection('identify-overlap', [2]);
+        assert(overlapped.highlightedIds.join() === '1', 'Source feature index did not resolve to the drawable component');
+        map.events.off(MapEvent.CLICK, onClick);
+        map.removeLayer('identify-overlap');
+
+        map.loadCollection('identify-line', { type: 'polylines', collection: {
+            type: 'FeatureCollection',
+            features: [{ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [[-3, 0], [3, 0]] } }],
+        } });
+        map.updateRenderInfo('identify-line', { polylinesWidth: 0.12 });
+        assert((await map.queryFeatures(64, 67, { layer: 'identify-line' })).length === 0, 'Exact query should miss the thin line');
+        assert((await map.queryFeatures(64, 67, { layer: 'identify-line', tolerance: 5 })).join() === '0', 'Five-pixel query missed the thin line');
+        map.removeLayer('identify-line');
+        checks.push('readback window finds distinct source features and thin lines without changing selection');
+
+        const empty: FeatureCollection = { type: 'FeatureCollection', features: [] };
+        let rejected = false;
+        try { map.loadCollection('inferred-empty', { collection: empty }); }
+        catch { rejected = true; }
+        assert(rejected, 'An empty collection must supply a layer type');
+        map.loadCollection('editable', { collection: empty, type: 'polygons', property: 'properties.value' });
+        map.setLayerOrder(['lower', 'editable', 'upper']);
+        map.updateRenderInfo('editable', { opacity: 0.6, showBorders: false });
+        assert((await map.queryFeatures(64, 64, { layer: 'editable' })).length === 0, 'Empty polygon picked a feature');
+        const colored = square(3);
+        colored.features[0].properties = { value: 42 };
+        map.updateCollection('editable', colored);
+        assert(map.getLayerOrder().slice(0, 3).join() === 'lower,editable,upper', 'Collection replacement changed draw order');
+        const editable = layer('editable');
+        const { colormap } = editable.layerRenderInfo;
+        assert(editable.layerRenderInfo.opacity === 0.6 && editable.layerRenderInfo.showBorders === false,
+            'Collection replacement changed render information');
+        assert((await map.queryFeatures(64, 64, { layer: 'editable' })).join() === '0', 'Populated collection was not pickable');
+        map.updateRenderInfo('editable', { featureStyle: { opacity: [0] } });
+        map.setSelection('editable', [0]);
+        map.setSkipped('editable', [0]);
+        rejected = false;
+        try {
+            map.updateCollection('editable', { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {},
+                geometry: { type: 'Point', coordinates: [0, 0] } }] });
+        } catch { rejected = true; }
+        assert(rejected && layer('editable') === editable, 'Failed replacement did not keep the previous layer');
+        colored.features[0].properties = { value: 84 };
+        map.updateCollection('editable', colored);
+        const replacement = layer('editable') as Layer & { highlightedIds: number[]; thematic: Float32Array };
+        assert(replacement.layerRenderInfo.colormap.config === colormap.config, 'Replacement dropped the color map');
+        assert(replacement.thematic[0] === 84, 'Replacement retained old thematic values');
+        assert(replacement.layerRenderInfo.featureStyle === undefined, 'Replacement reused feature-indexed opacity from the old collection');
+        assert(!replacement.highlightedIds.length && (await map.queryFeatures(64, 64, { layer: 'editable' })).join() === '0',
+            'Replacement retained old selections or skipped features');
+        map.updateCollection('editable', colored, { featureStyle: { opacity: [0] } });
+        assert((await map.queryFeatures(64, 64, { layer: 'editable' })).length === 0, 'Replacement did not apply its new feature-indexed opacity');
+        map.updateCollection('editable', empty);
+        assert(map.getLayerOrder().includes('editable') && !(await map.queryFeatures(64, 64, { layer: 'editable' })).length,
+            'Emptying a collection lost its layer or left pickable geometry');
+        map.removeLayer('editable');
+        checks.push('vector replacements keep order, style and colormap through empty data and failed edits');
 
         const heightfield = heightfieldFromRaster(raster, 'band', [0, 0]);
         const heights = device.createTexture({ size: [2, 2, 1], format: 'r32float',

@@ -4,6 +4,7 @@ import { Layer } from './layer';
 import { Renderer } from './renderer';
 import { PipelineSprite } from './pipeline-sprite';
 import { PipelineSpritePicking } from './pipeline-sprite-picking';
+import { PointSymbol } from './point-symbol';
 
 export class SpriteLayer extends Layer {
     protected _pointInstances: Float32Array = new Float32Array(0);
@@ -16,6 +17,7 @@ export class SpriteLayer extends Layer {
     protected _skippedVertices: Float32Array = new Float32Array(0);
     protected _pipeline!: PipelineSprite;
     protected _pipelinePicking!: PipelineSpritePicking;
+    private _symbol?: PointSymbol;
     protected _highlightedIds: Set<number> = new Set();
     protected _skippedIds: Set<number> = new Set();
     private _highlightIsDirty = false;
@@ -36,6 +38,11 @@ export class SpriteLayer extends Layer {
 
     get highlightedIds(): number[] {
         return Array.from(this._highlightedIds);
+    }
+
+    /** Skipped component ids as an array snapshot. */
+    get skippedIds(): number[] {
+        return Array.from(this._skippedIds);
     }
 
     get pointInstances(): Float32Array {
@@ -142,14 +149,16 @@ export class SpriteLayer extends Layer {
     }
 
     createPipeline(renderer: Renderer): void {
-        this._pipeline = new PipelineSprite(renderer);
+        this._symbol = new PointSymbol(renderer.device);
+        this._pipeline = new PipelineSprite(renderer, this._symbol);
         this._pipeline.build(this);
 
-        this._pipelinePicking = new PipelineSpritePicking(renderer);
+        this._pipelinePicking = new PipelineSpritePicking(renderer, this._symbol);
         this._pipelinePicking.build(this);
     }
 
     renderPass(camera: Camera, passEncoder: GPURenderPassEncoder): void {
+        if (!this._pipeline) return;
         if (this._renderInfoIsDirty) {
             this._pipeline.updateColorUniforms(this);
             this._renderInfoIsDirty = false;
@@ -161,17 +170,16 @@ export class SpriteLayer extends Layer {
             this._highlightIsDirty = false;
             this._visibleSkipIsDirty = false;
         }
-        this._pipeline.updatePointSize(this.pointSize);
         this._pipeline.renderPass(camera, passEncoder);
     }
 
     override renderPickingPass(camera: Camera, passEncoder?: GPURenderPassEncoder): void {
+        if (!this._pipelinePicking) return;
         this.syncGeometry();
         if (this._pickingSkipIsDirty) {
             this._pipelinePicking.updateFeatureState(this);
             this._pickingSkipIsDirty = false;
         }
-        this._pipelinePicking.updatePointSize(this.pointSize);
         this._pipelinePicking.renderPass(camera, passEncoder);
     }
 
@@ -237,6 +245,7 @@ export class SpriteLayer extends Layer {
     override destroy(): void {
         this._pipeline?.destroy();
         this._pipelinePicking?.destroy();
+        this._symbol?.destroy();
     }
 
     private _resetInteractionState(): void {

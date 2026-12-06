@@ -1,4 +1,4 @@
-// Shared by visible and picking passes. Expansion is in local XY, before camera transforms.
+// Shared by visible and picking passes.
 struct PolylineAdjacency {
     previous: vec2f,
     next: vec2f,
@@ -41,4 +41,34 @@ fn expandPolyline(center: vec2f, previous: vec2f, next: vec2f, sideRole: vec2f, 
     }
     let normal = select(incomingNormal, outgoingNormal, role > 0.0);
     return center + normal * (side * width * 0.5);
+}
+
+fn polylinePosition(matrix: mat4x4f, center: vec2f, node: PolylineAdjacency, sideRole: vec2f, width: f32, size: vec4f) -> vec4f {
+    if (size.w == 0.0) {
+        let position = expandPolyline(center, node.previous, node.next, sideRole, width);
+        return matrix * vec4f(position, 0.0, 1.0);
+    }
+
+    let current = matrix * vec4f(center, 0.0, 1.0);
+    let previous = matrix * vec4f(node.previous, 0.0, 1.0);
+    let next = matrix * vec4f(node.next, 0.0, 1.0);
+    let halfViewport = size.yz * 0.5;
+    if (current.w <= 0.0) {
+        let neighbor = select(previous, next, sideRole.y > 0.0);
+        if (neighbor.w <= 0.0 || sideRole.x == 0.0) { return current; }
+        let incoming = (current.xy - neighbor.xy * current.w / neighbor.w) * halfViewport;
+        let towardCurrent = incoming / max(length(incoming), 0.000001);
+        let direction = select(towardCurrent, -towardCurrent, sideRole.y > 0.0);
+        let normal = vec2f(-direction.y, direction.x);
+        // Carry the edge offset through clipping in homogeneous coordinates so the near plane
+        // does not pinch a segment whose other endpoint lies behind the camera.
+        let offset = normal * (sideRole.x * width * 0.5) / halfViewport * current.w;
+        return vec4f(current.xy + offset, current.zw);
+    }
+    let point = current.xy / current.w * halfViewport;
+    // The homogeneous line direction stays on the same ray when a neighbor crosses the camera plane.
+    let before = select(point + previous.xy * halfViewport - point * previous.w, point, all(center == node.previous));
+    let after = select(point + next.xy * halfViewport - point * next.w, point, all(center == node.next));
+    let expanded = expandPolyline(point, before, after, sideRole, width);
+    return vec4f(expanded / halfViewport * current.w, current.zw);
 }

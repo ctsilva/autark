@@ -18,6 +18,7 @@
 
 import type { TileIndex } from './tile-index';
 import { tileLonLatBounds, tilesPerAxis } from './tile-index';
+import type { TileUvBounds } from './tile-source';
 import { WEB_MERCATOR_EXTENT, lonLatToCrs, mercatorYToLat } from '@urban-toolkit/autk-core';
 
 /** Vertex and index data for one tile. */
@@ -64,31 +65,34 @@ export function tileRowCount(crs: string, z: number): number {
  * @param tile - Tile address.
  * @param crs - Map coordinate system.
  * @param origin - Map origin, in the units of `crs`, that positions are relative to.
+ * @param uvBounds - Optional crop within the tile's UV rectangle.
  * @returns Positions, texture coordinates and indices.
  * @example
  * const grid = buildTileGrid({ z: 3, x: 4, y: 2 }, 'EPSG:3395', [0, 0]);
  */
-export function buildTileGrid(tile: TileIndex, crs: string, origin: readonly [number, number]): TileGrid {
+export function buildTileGrid(tile: TileIndex, crs: string, origin: readonly [number, number], uvBounds?: TileUvBounds): TileGrid {
     const rows = tileRowCount(crs, tile.z);
     const columns = ROWS_BY_ZOOM[crs] ? 1 : rows;
     const n = tilesPerAxis(tile.z);
     const size = (2 * WEB_MERCATOR_EXTENT) / n;
     const { west, east } = tileLonLatBounds(tile);
+    const [u0, v0, u1, v1] = uvBounds ?? [0, 0, 1, 1];
 
     const positions = new Float32Array((rows + 1) * (columns + 1) * 2);
     const texCoords = new Float32Array(positions.length);
     const indices = new Uint16Array(rows * columns * 6);
 
     for (let r = 0; r <= rows; r++) {
-        const lat = mercatorYToLat(WEB_MERCATOR_EXTENT - (tile.y + r / rows) * size);
+        const v = v0 + (v1 - v0) * r / rows;
+        const lat = mercatorYToLat(WEB_MERCATOR_EXTENT - (tile.y + v) * size);
         for (let column = 0; column <= columns; column++) {
-            const u = column / columns;
-            const [x, y] = lonLatToCrs(crs, column === columns ? east : west + (east - west) * u, lat);
+            const u = u0 + (u1 - u0) * column / columns;
+            const [x, y] = lonLatToCrs(crs, u === 1 ? east : west + (east - west) * u, lat);
             const at = (r * (columns + 1) + column) * 2;
             positions[at] = x - origin[0];
             positions[at + 1] = y - origin[1];
             texCoords[at] = u;
-            texCoords[at + 1] = r / rows;
+            texCoords[at + 1] = v;
         }
     }
 

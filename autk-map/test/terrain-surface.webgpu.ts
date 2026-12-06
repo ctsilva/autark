@@ -96,8 +96,26 @@ export async function runWebGpuCases() {
         assert(surface.position.every((value, i) => value === originalPosition[i]) && surface.indices.every((value, i) => value === originalIndices[i]), 'The original surface layer geometry was modified');
         map.camera.resetCamera([0, 1, 0], [0, 0, 0], [0, -800, 900]);
         await capture();
+
+        function terrainViewAtDpr(dpr: number) {
+            map.resizeViewport(128, 128, dpr);
+            map.resetCamera();
+            const view = () => ({ zoom: map.getView()!.zoom, resolution: map.getResolution()!, height: map.camera.getViewportHeight() });
+            const reset = view();
+            map.fitBounds([-600, -400, 600, 400]);
+            return { reset, fitted: view() };
+        }
+        const standard = terrainViewAtDpr(1);
+        const highDensity = terrainViewAtDpr(2);
+        assert(map.renderer.pixelHeight === 256, 'The DPR 2 backing buffer must use physical pixels');
+        for (const action of ['reset', 'fitted'] as const) {
+            const expected = standard[action], actual = highDensity[action];
+            assert(Math.abs(actual.zoom - expected.zoom) < 1e-6 && Math.abs(actual.resolution - expected.resolution) < 1e-6,
+                `Terrain ${action} changed its geographic view with DPR: ${JSON.stringify(expected)} vs ${JSON.stringify(actual)}`);
+            assert(actual.height === 128, 'The main terrain camera viewport must use CSS pixels');
+        }
         const error = await device.popErrorScope(); if (error) errors.push(error.message);
         assert(!errors.length, errors.join('\n'));
-        return { status: 'passed', checks: ['original coastline and holes in real terrain pixels', 'unchanged surface reuses its mesh and GPU buffers', 'larger terrain with imagery; original surface without imagery', 'surface visibility, geometry preservation, tilt, and GPU validation'] };
+        return { status: 'passed', checks: ['original coastline and holes in real terrain pixels', 'unchanged surface reuses its mesh and GPU buffers', 'larger terrain with imagery; original surface without imagery', 'surface visibility, geometry preservation, tilt, and GPU validation', 'terrain reset and bounds fit preserve CSS resolution and zoom at DPR 2'] };
     } finally { restoreCreateBuffer?.(); window.fetch = nativeFetch; pixels?.destroy(); map.destroy(); canvas.remove(); }
 }

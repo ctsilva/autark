@@ -7,26 +7,27 @@ import { Pipeline } from './pipeline';
 import { Renderer } from './renderer';
 import { Camera } from '@urban-toolkit/autk-core';
 import { SpriteLayer } from './layer-sprite';
+import type { PointSymbol } from './point-symbol';
+import { VertexFeatureStyle } from './vertex-feature-style';
 
 export class PipelineSpritePicking extends Pipeline {
     private _quadBuffer!: GPUBuffer;
     private _instanceBuffer!: GPUBuffer;
     private _objectIdsBuffer!: GPUBuffer;
     private _indicesBuffer!: GPUBuffer;
-    private _pointSizeBuffer!: GPUBuffer;
-    private _pointBindGroup!: GPUBindGroup;
-    private _pointBindGroupLayout!: GPUBindGroupLayout;
     private _vertModule!: GPUShaderModule;
     private _fragModule!: GPUShaderModule;
     private _pipeline!: GPURenderPipeline;
+    private _styledPipeline?: GPURenderPipeline;
 
     private _quadData: Float32Array<ArrayBuffer> | null = null;
     private _instanceData: Float32Array<ArrayBuffer> | null = null;
     private _objectIdsData: Float32Array<ArrayBuffer> | null = null;
     private _indicesData: Uint32Array<ArrayBuffer> | null = null;
-    private _pointSizeData: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(4));
+    private _layer!: SpriteLayer;
+    private _featureStyle!: VertexFeatureStyle;
 
-    constructor(renderer: Renderer) {
+    constructor(renderer: Renderer, private readonly symbol: PointSymbol) {
         super(renderer);
     }
 
@@ -35,18 +36,17 @@ export class PipelineSpritePicking extends Pipeline {
         this._instanceBuffer?.destroy();
         this._objectIdsBuffer?.destroy();
         this._indicesBuffer?.destroy();
-        this._pointSizeBuffer?.destroy();
+        this._featureStyle?.destroy();
         super.destroy();
     }
 
     build(layer: SpriteLayer): void {
+        this._layer = layer;
         this.createShaders();
         this.createVertexBuffers(layer);
         this.createCameraUniformBindGroup();
-        this.createPointUniformBindGroup();
         this.updateVertexBuffers(layer);
-        this.updatePointSize(layer.pointSize);
-        this.createPipeline();
+        this._pipeline = this.createPipeline(false);
     }
 
     createShaders(): void {
@@ -55,6 +55,7 @@ export class PipelineSpritePicking extends Pipeline {
     }
 
     createVertexBuffers(layer: SpriteLayer): void {
+        this._featureStyle = new VertexFeatureStyle(this._renderer.device, layer.instanceCount, 'pointSize');
         this._quadBuffer = this._renderer.device.createBuffer({
             label: 'Point picking quad buffer',
             size: 4 * 2 * Float32Array.BYTES_PER_ELEMENT,
@@ -118,29 +119,7 @@ export class PipelineSpritePicking extends Pipeline {
         ];
     }
 
-    createPointUniformBindGroup(): void {
-        this._pointSizeBuffer = this._renderer.device.createBuffer({
-            label: 'Point picking size buffer',
-            size: Float32Array.BYTES_PER_ELEMENT,
-            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        });
-        this._pointBindGroupLayout = this._renderer.device.createBindGroupLayout({
-            entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: {} }],
-        });
-        this._pointBindGroup = this._renderer.device.createBindGroup({
-            layout: this._pointBindGroupLayout,
-            entries: [{ binding: 0, resource: { buffer: this._pointSizeBuffer } }],
-        });
-    }
-
-    updatePointSize(size: number): void {
-        const value = Math.fround(size);
-        if (this._pointSizeData[0] === value) return;
-        this._pointSizeData[0] = value;
-        this._renderer.device.queue.writeBuffer(this._pointSizeBuffer, 0, this._pointSizeData);
-    }
-
-    private createPipeline(): void {
+    private createPipeline(styled: boolean): GPURenderPipeline {
         const quadBufferDesc: GPUVertexBufferLayout = {
             attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }],
             arrayStride: 2 * Float32Array.BYTES_PER_ELEMENT,
@@ -160,7 +139,7 @@ export class PipelineSpritePicking extends Pipeline {
         const vertex: GPUVertexState = {
             module: this._vertModule,
             entryPoint: 'main',
-            buffers: [quadBufferDesc, instanceBufferDesc, idsBufferDesc],
+            buffers: [quadBufferDesc, instanceBufferDesc, idsBufferDesc, VertexFeatureStyle.layout(styled, 3, 4, 'instance', [5, 6])],
         };
         const fragment: GPUFragmentState = {
             module: this._fragModule,
@@ -174,9 +153,9 @@ export class PipelineSpritePicking extends Pipeline {
             format: 'depth32float',
         };
         const layout = this._renderer.device.createPipelineLayout({
-            bindGroupLayouts: [this._cameraBindGroupLayout, this._pointBindGroupLayout],
+            bindGroupLayouts: [this._cameraBindGroupLayout, this.symbol.layout],
         });
-        this._pipeline = this._renderer.device.createRenderPipeline({
+        return this._renderer.device.createRenderPipeline({
             layout,
             vertex,
             fragment,
@@ -192,14 +171,17 @@ export class PipelineSpritePicking extends Pipeline {
             colorAttachments: [this._renderer.pickingBuffer],
             depthStencilAttachment: this._renderer.pickingDepthBuffer,
         });
-        passEncoder.setPipeline(this._pipeline);
         this.updateCameraUniforms(camera);
+        this.symbol.update(camera, this._layer.pointSize, this._layer.layerRenderInfo);
+        const styled = this._featureStyle.update(this._layer);
+        passEncoder.setPipeline(styled ? this._styledPipeline ??= this.createPipeline(true) : this._pipeline);
         passEncoder.setVertexBuffer(0, this._quadBuffer);
         passEncoder.setVertexBuffer(1, this._instanceBuffer);
         passEncoder.setVertexBuffer(2, this._objectIdsBuffer);
+        passEncoder.setVertexBuffer(3, this._featureStyle.buffer);
         passEncoder.setIndexBuffer(this._indicesBuffer, 'uint32');
         passEncoder.setBindGroup(0, this._cameraBindGroup);
-        passEncoder.setBindGroup(1, this._pointBindGroup);
+        passEncoder.setBindGroup(1, this.symbol.bindings);
         const indexCount = this._indicesBuffer.size / Uint32Array.BYTES_PER_ELEMENT;
         if (indexCount > 0 && this._instanceBuffer.size > 0) {
             passEncoder.drawIndexed(indexCount, this._instanceBuffer.size / (2 * Float32Array.BYTES_PER_ELEMENT));

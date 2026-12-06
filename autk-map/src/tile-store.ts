@@ -18,15 +18,20 @@ import { TileCache } from './tile-cache';
 import type { TileIndex } from './tile-index';
 import { ancestorTile, isValidTile, tileKey } from './tile-index';
 import { TileLoader } from './tile-loader';
-import type { ResolvedTileSource } from './tile-source';
-import { expandTileUrl, tileSourceId } from './tile-source';
+import type { ResolvedRasterTileSource } from './tile-source';
+import { expandTileUrl, tileIntersectsSourceBounds, tileSourceId } from './tile-source';
 
 /** Options for a {@link TileStore}. */
 export interface TileStoreOptions<T> {
     /** Source the tiles come from. */
-    source: ResolvedTileSource;
-    /** Loads one tile. Receives the URL and an abort signal. */
-    load: (url: string, signal: AbortSignal) => Promise<T>;
+    source: ResolvedRasterTileSource;
+    /**
+     * Loads one tile. Custom sources receive a tile ID as the first argument. Return null when absent.
+     * Call `finishNetworkRead` before work that has its own timeout.
+     */
+    load: (url: string, signal: AbortSignal, tile: TileIndex, finishNetworkRead: () => void) => Promise<T | null>;
+    /** Soft byte limit for ready tiles, used with `sizeOf`. */
+    maxCachedBytes?: number;
     /** Releases a value that leaves the store, such as by destroying a texture. */
     dispose?: (value: T) => void;
     /** Called when a tile becomes ready, so the map can draw a new frame. */
@@ -90,21 +95,19 @@ const MAX_RETRY_BACKOFF_MS = 60_000;
  * @typeParam T - Value kept for a loaded tile.
  */
 export class TileStore<T> {
-    private readonly source: ResolvedTileSource;
+    private readonly source: ResolvedRasterTileSource;
     private readonly sourceId: string;
     private readonly cache: TileCache<T>;
-    private readonly loader: TileLoader<T>;
+    private readonly loader: TileLoader<T | null>;
     private readonly preloadAncestors: number;
     private readonly retryCooldownMs: number;
     private readonly now: () => number;
     private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private readonly failures = new Map<string, number>();
     private wanted: ReadonlySet<string> = new Set();
-    private readonly sizeOf: (value: T) => number;
     private requests = 0;
     private cacheReuses = 0;
     private evictions = 0;
-    private readyBytes = 0;
     private destroyed = false;
 
     /**
@@ -119,31 +122,32 @@ export class TileStore<T> {
         this.preloadAncestors = Math.max(0, Math.floor(options.preloadAncestors ?? DEFAULT_PRELOAD_ANCESTORS));
         this.retryCooldownMs = Math.max(0, options.retryCooldownMs ?? DEFAULT_RETRY_COOLDOWN_MS);
 
-        this.sizeOf = options.sizeOf ?? (() => 0);
-
         this.cache = new TileCache<T>(options.maxCachedTiles ?? DEFAULT_MAX_CACHED, (entry, reason) => {
-            if (entry.value !== undefined) {
-                this.readyBytes -= this.sizeOf(entry.value);
-                options.dispose?.(entry.value);
-            }
+            if (entry.value !== undefined) options.dispose?.(entry.value);
             if (reason === 'pressure') this.evictions++;
-        });
+        }, { maxBytes: options.maxCachedBytes, sizeOf: options.sizeOf });
 
-        this.loader = new TileLoader<T>({
-            load: (url, signal) => {
+        this.loader = new TileLoader<T | null>({
+            load: (url, signal, key, finishNetworkRead) => {
                 this.requests++;
-                return options.load(url, signal);
+                const entry = this.cache.peek(key);
+                return entry ? options.load(url, signal, entry.tile, finishNetworkRead) : Promise.resolve(null);
             },
             maxConcurrent: options.maxConcurrent,
             maxRetries: options.maxRetries,
-            dispose: options.dispose,
+            dispose: (value) => {
+                if (value !== null) options.dispose?.(value);
+            },
             onLoaded: (key, value) => {
                 this.failures.delete(key);
+                if (value === null) {
+                    if (!this.destroyed && this.cache.fail(key, null, Infinity)) options.onChange?.();
+                    return;
+                }
                 if (this.destroyed || !this.cache.resolve(key, value)) {
                     options.dispose?.(value);
                     return;
                 }
-                this.readyBytes += this.sizeOf(value);
                 options.onChange?.();
             },
             onFailed: (key, error, permanent) => {
@@ -173,7 +177,7 @@ export class TileStore<T> {
             evictions: this.evictions,
             cachedTiles: this.cache.readyCount,
             cacheLimit: this.cache.limit,
-            readyBytes: this.readyBytes,
+            readyBytes: this.cache.readyBytes,
             inFlight: this.loader.inFlightCount,
             queued: this.loader.queuedCount,
             waitingRetries: this.loader.waitingCount + this.retryTimers.size,
@@ -225,12 +229,12 @@ export class TileStore<T> {
      * @param tile - Tile address.
      * @returns The ancestor and how far up it is, or `null` if none has loaded.
      */
-    fallbackFor(tile: TileIndex): TileFallback<T> | null {
+    fallbackFor(tile: TileIndex, accepts: (value: T) => boolean = () => true): TileFallback<T> | null {
         for (let levels = 1; levels <= tile.z; levels++) {
             const ancestor = ancestorTile(tile, levels);
             if (!ancestor) return null;
             const entry = this.cache.get(this.keyOf(ancestor));
-            if (entry?.state === 'ready') return { entry, levels };
+            if (entry?.state === 'ready' && entry.value !== undefined && accepts(entry.value)) return { entry, levels };
         }
         return null;
     }
@@ -292,7 +296,7 @@ export class TileStore<T> {
             } else if (!entry) {
                 this.cache.startLoading(key, tile);
             }
-            requests.push({ key, url: expandTileUrl(this.source, tile) });
+            requests.push({ key, url: this.requestLocation(tile) });
         }
 
         this.wanted = keep;
@@ -338,7 +342,7 @@ export class TileStore<T> {
             return;
         }
         this.cache.startLoading(key, entry.tile);
-        this.loader.request(key, expandTileUrl(this.source, entry.tile));
+        this.loader.request(key, this.requestLocation(entry.tile));
     }
 
     private cancelRetry(key: string): void {
@@ -351,7 +355,12 @@ export class TileStore<T> {
         return tileKey(this.sourceId, tile);
     }
 
+    private requestLocation(tile: TileIndex): string {
+        return 'urlTemplate' in this.source ? expandTileUrl(this.source, tile) : this.keyOf(tile);
+    }
+
     private inRange(tile: TileIndex): boolean {
-        return isValidTile(tile) && tile.z >= this.source.minZoom && tile.z <= this.source.maxZoom;
+        return isValidTile(tile) && tile.z >= this.source.minZoom && tile.z <= this.source.maxZoom
+            && tileIntersectsSourceBounds(tile, this.source.bounds);
     }
 }

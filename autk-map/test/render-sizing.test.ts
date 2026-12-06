@@ -1,12 +1,13 @@
 import type { FeatureCollection } from 'geojson';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PolylineBuilder, TriangulatorPoints } from '@urban-toolkit/autk-core';
+import { Camera, ColorMapDomainStrategy, ColorMapInterpolator, PolylineBuilder, TriangulatorPoints } from '@urban-toolkit/autk-core';
 import { AutkMap } from '../src/map';
 import { SpriteLayer } from '../src/layer-sprite';
 import { PolylineLayer } from '../src/layer-polyline';
 import { LayerManager } from '../src/layer-manager';
 import { Triangles2DLayer } from '../src/layer-triangles2D';
 import { DEFAULT_POINT_SIZE, DEFAULT_LINE_WIDTH, type LayerData, type LayerRenderInfo } from '../src/types-layers';
+import { mockVectorPass, mockVectorRenderer, stubGpuConstants } from './mock-vector-renderer';
 
 const points: FeatureCollection = { type: 'FeatureCollection', features: [
     { type: 'Feature', id: 'point', geometry: { type: 'Point', coordinates: [1, 2] }, properties: {} },
@@ -15,7 +16,9 @@ const lines: FeatureCollection = { type: 'FeatureCollection', features: [
     { type: 'Feature', id: 'motorway', geometry: { type: 'LineString', coordinates: [[0, 0], [10, 0], [10, 10]] }, properties: { highway: 'motorway' } },
     { type: 'Feature', id: 'residential', geometry: { type: 'LineString', coordinates: [[20, 0], [30, 0]] }, properties: { highway: 'residential' } },
 ] };
-const renderInfo = (): LayerRenderInfo => ({ opacity: 1, colormap: { config: {} as any } });
+const renderInfo = (): LayerRenderInfo => ({ opacity: 1, colormap: {
+    config: { interpolator: ColorMapInterpolator.SEQ_REDS, domainSpec: { type: ColorMapDomainStrategy.MIN_MAX } },
+} });
 
 function pointLayer(info: Partial<LayerRenderInfo> = {}) {
     const data = TriangulatorPoints.buildInstances(points, [0, 0]);
@@ -31,9 +34,9 @@ function lineLayer(typeLayer: 'polylines' | 'roads' = 'polylines') {
     }, { geometry: data.geometry, components: data.components, polylineAttributes: data.attributes, thematic: [{ value: 4, valid: 1 }, { value: 8, valid: 1 }] });
 }
 
-const pipeline = () => ({ updateColorUniforms: vi.fn(), updateVertexBuffers: vi.fn(), updateFeatureState: vi.fn(), updatePointSize: vi.fn(), updateWidth: vi.fn(), renderPass: vi.fn() });
+const pipeline = () => ({ updateColorUniforms: vi.fn(), updateVertexBuffers: vi.fn(), updateFeatureState: vi.fn(), updateWidth: vi.fn(), renderPass: vi.fn() });
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('per-layer render sizing', () => {
     it('centralizes defaults and uses the point fallback when render state omits a radius', () => {
@@ -45,26 +48,33 @@ describe('per-layer render sizing', () => {
     });
 
     it('updates points through nested renderInfo without rebuilding or zoom multiplication', () => {
+        stubGpuConstants();
         const layer = pointLayer();
         const other = pointLayer();
-        const visible = pipeline();
-        const picking = pipeline();
-        (layer as any)._pipeline = visible;
-        (layer as any)._pipelinePicking = picking;
+        const { device, renderer, uploads } = mockVectorRenderer();
+        const pass = mockVectorPass() as unknown as GPURenderPassEncoder;
+        const camera = new Camera();
+        camera.resize(100, 100);
+        layer.createPipeline(renderer);
+        layer.renderPass(camera, pass);
+        layer.renderPickingPass(camera, pass);
+        uploads.length = 0;
+        device.createBuffer.mockClear();
+        device.createRenderPipeline.mockClear();
         const map = Object.create(AutkMap.prototype) as any;
         map._layerManager = { searchByLayerId: () => layer };
         const positions = layer.pointInstances;
         const build = vi.spyOn(TriangulatorPoints, 'buildInstances');
         expect(layer.pointSize).toBe(64);
         map.updateRenderInfo('points', { renderInfo: { pointSize: 120 } });
-        // Any extra zoom multiplier is a regression: the camera owns the transform.
-        const camera = { getZoomScale: () => { throw new Error('Unexpected zoom multiplier'); } } as any;
-        layer.renderPass(camera, {} as any);
-        layer.renderPickingPass(camera, {} as any);
-        expect(visible.updatePointSize).toHaveBeenLastCalledWith(120);
-        expect(picking.updatePointSize).toHaveBeenLastCalledWith(120);
-        expect(visible.updateVertexBuffers).not.toHaveBeenCalled();
-        expect(picking.updateVertexBuffers).not.toHaveBeenCalled();
+        camera.resetCamera([0, 1, 0], [0, 0, 0], [0, 0, 2048]);
+        layer.renderPickingPass(camera, pass);
+        layer.renderPass(camera, pass);
+        const sizeWrites = uploads.filter(({ label }) => label === 'Point symbol dimensions');
+        expect(sizeWrites.map(({ data }) => data[0])).toEqual([120]);
+        expect(uploads.filter(({ label }) => /point/i.test(label) && label !== 'Point symbol dimensions')).toEqual([]);
+        expect(device.createBuffer).not.toHaveBeenCalled();
+        expect(device.createRenderPipeline).not.toHaveBeenCalled();
         expect(build).not.toHaveBeenCalled();
         expect(layer.pointInstances).toBe(positions);
         expect(other.pointSize).toBe(64);

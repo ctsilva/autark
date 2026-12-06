@@ -41,6 +41,7 @@ async function main(): Promise<void> {
     const map = new AutkMap(document.querySelector<HTMLCanvasElement>('canvas')!, { crs, showUi: false });
     onExampleDispose(() => map.destroy());
     await map.init();
+    if (!map.isInitialized) throw new Error('The map needs a working WebGPU device and canvas.');
     map.setView({ center: CENTER, zoom: 11 });
     map.loadCollection('community-areas', { collection, sourceCrs: 'EPSG:4326' });
     map.draw();

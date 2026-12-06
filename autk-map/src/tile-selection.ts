@@ -22,7 +22,7 @@ import type { Camera } from '@urban-toolkit/autk-core';
 import type { LonLatBounds, TileIndex, TileRange } from './tile-index';
 import { ancestorTile, lonLatToTileCoord, metresPerPixel, tileLonLatBounds, tileRangeCount, tileRangeInBounds, tilesInRange } from './tile-index';
 import { EARTH_RADIUS, crsToLonLat, lonLatToCrs } from '@urban-toolkit/autk-core';
-import type { ResolvedTileSource } from './tile-source';
+import { tileIntersectsSourceBounds, type ResolvedRasterTileSource } from './tile-source';
 
 /** The part of a camera that selection uses. `Camera` from `autk-core` provides it. */
 export interface GroundCamera {
@@ -148,7 +148,7 @@ function windowAround(range: TileRange, centre: { x: number; y: number }, max: n
  */
 export function selectTiles(
     view: TileView,
-    source: ResolvedTileSource,
+    source: ResolvedRasterTileSource,
     options: TileSelectionOptions = {},
 ): TileSelection | null {
     const { camera } = view;
@@ -181,6 +181,19 @@ export function selectTiles(
         south: Math.min(...lonLats.map((p) => p[1])),
         north: Math.max(...lonLats.map((p) => p[1])),
     };
+    let longitudeIntervals: readonly (readonly [number, number])[] = [[bounds.west, bounds.east]];
+    if (source.bounds) {
+        const [west, south, east, north] = source.bounds;
+        bounds.south = Math.max(bounds.south, south);
+        bounds.north = Math.min(bounds.north, north);
+        if (west < east) {
+            bounds.west = Math.max(bounds.west, west);
+            bounds.east = Math.min(bounds.east, east);
+            longitudeIntervals = [[bounds.west, bounds.east]];
+        } else {
+            longitudeIntervals = [[bounds.west, Math.min(bounds.east, east)], [Math.max(bounds.west, west), bounds.east]];
+        }
+    }
 
     // Zoom from the ground size of one screen pixel at the centre of the view.
     const centre = camera.getGroundPoint(0.5, 0.5, reach);
@@ -198,26 +211,31 @@ export function selectTiles(
     let z = Math.min(source.maxZoom, Math.max(source.minZoom, Math.round(exact)));
 
     const wantedZoom = z;
+    if (bounds.west >= bounds.east || bounds.south >= bounds.north) return { z, wantedZoom, tiles: [], bounds, truncated: false };
 
     // Lower the zoom until the footprint fits, counting tiles without listing them.
-    let range = tileRangeInBounds(bounds, z);
-    while (range && tileRangeCount(range) > maxTiles && z > source.minZoom) {
+    const rangesAt = (zoom: number): TileRange[] => {
+        const ranges = longitudeIntervals.flatMap(([west, east]) => {
+            if (west >= east) return [];
+            const range = tileRangeInBounds({ ...bounds, west, east }, zoom);
+            return range ? [range] : [];
+        });
+        const [first, second] = ranges;
+        return first && second && first.x1 + 1 >= second.x0 ? [{ ...first, x1: second.x1 }] : ranges;
+    };
+    const count = (ranges: readonly TileRange[]) => ranges.reduce((total, range) => total + tileRangeCount(range), 0);
+    let ranges = rangesAt(z);
+    while (count(ranges) > maxTiles && z > source.minZoom) {
         z--;
-        range = tileRangeInBounds(bounds, z);
+        ranges = rangesAt(z);
     }
-    if (!range) return { z, wantedZoom, tiles: [], bounds, truncated: false };
-
     const c = lonLatToTileCoord(centreLonLat[0], centreLonLat[1], z);
-    let truncated = false;
-    if (tileRangeCount(range) > maxTiles) {
-        range = windowAround(range, c, maxTiles);
-        truncated = true;
-    }
-
-    const tiles = tilesInRange(range);
+    const truncated = count(ranges) > maxTiles;
+    const tiles = ranges.flatMap(range => tilesInRange(tileRangeCount(range) > maxTiles ? windowAround(range, c, maxTiles) : range))
+        .filter((tile) => tileIntersectsSourceBounds(tile, source.bounds));
     const distance = (t: TileIndex) => Math.hypot(t.x + 0.5 - c.x, t.y + 0.5 - c.y);
     tiles.sort((a, b) => distance(a) - distance(b));
-    return { z, wantedZoom, tiles, bounds, truncated };
+    return { z, wantedZoom, tiles: truncated ? tiles.slice(0, maxTiles) : tiles, bounds, truncated };
 }
 
 /** Clips the ground footprint to a tile rectangle; empty results cost no selection budget. */
@@ -251,7 +269,7 @@ export interface TerrainImageryDetail {
 /** Selects coarse coverage plus finer tiles where a tilted view magnifies the source pixels. */
 export function selectAdaptiveTiles(
     view: TileView & { camera: Camera },
-    source: ResolvedTileSource,
+    source: ResolvedRasterTileSource,
     options: TileSelectionOptions = {},
     previous: readonly TileIndex[] = [],
     terrain?: TerrainImageryDetail,
@@ -293,6 +311,7 @@ export function selectAdaptiveTiles(
 
     type Leaf = { tile: TileIndex; error: number; priority: number; screenError: number; ground: readonly Point[] };
     const measure = (tile: TileIndex, polygon: readonly Point[]): Leaf | null => {
+        if (!tileIntersectsSourceBounds(tile, source.bounds)) return null;
         const { west, south, east, north } = tileLonLatBounds(tile);
         const sw = lonLatToCrs(crs, west, south), ne = lonLatToCrs(crs, east, north);
         const lower: Point = [sw[0] - origin[0], sw[1] - origin[1]];

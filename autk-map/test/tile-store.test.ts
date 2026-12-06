@@ -539,6 +539,24 @@ describe('TileStore statistics', () => {
     expect(h.store.stats.readyBytes).toBe(0);
   });
 
+  it('evicts older raw tile data at the byte limit without evicting tiles in the current frame', async () => {
+    const h = harness({ preloadAncestors: 0, maxCachedTiles: 8, maxCachedBytes: 6, sizeOf: value => value.length });
+    h.store.beginFrame();
+    h.store.update([A, B]);
+    await h.done(urlOf(A), 'aaaa');
+    await h.done(urlOf(B), 'bbbb');
+    h.store.endFrame();
+    expect(h.store.stats.readyBytes).toBe(8);
+
+    h.store.beginFrame();
+    h.store.update([B]);
+    h.store.endFrame();
+    expect(h.store.stats.readyBytes).toBe(4);
+    expect(h.store.get(A)).toBeUndefined();
+    expect(h.store.get(B)?.value).toBe('bbbb');
+    expect(h.disposed).toEqual(['aaaa']);
+  });
+
   it('reports what is loading, queued and waiting to retry', async () => {
     const h = harness({ preloadAncestors: 0, maxConcurrent: 1, maxRetries: 1, now: () => Date.now(), retryCooldownMs: 5000 });
     h.store.update([A, B, C]);

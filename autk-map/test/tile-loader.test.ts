@@ -11,6 +11,7 @@ afterEach(() => {
 interface Pending {
   url: string;
   signal: AbortSignal;
+  finishNetworkRead: () => void;
   resolve: (value: string) => void;
   reject: (error: unknown) => void;
 }
@@ -20,8 +21,8 @@ function harness(options: { maxConcurrent?: number; maxRetries?: number; retryDe
   const events: string[] = [];
   const loader = new TileLoader<string>({
     ...options,
-    load: (url, signal) => new Promise<string>((resolve, reject) => {
-      pending.push({ url, signal, resolve, reject });
+    load: (url, signal, _key, finishNetworkRead) => new Promise<string>((resolve, reject) => {
+      pending.push({ url, signal, finishNetworkRead, resolve, reject });
       signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
     }),
     onLoaded: (key, value) => events.push(`loaded ${key}=${value}`),
@@ -181,6 +182,23 @@ describe('TileLoader failures', () => {
     expect(h.pending[0]!.signal.aborted).toBe(true);
     expect(h.events).toHaveLength(1);
     expect(h.events[0]).toMatch(/^failed a transient Tile request timed out: A/);
+  });
+
+  it('ends the network timeout at the load boundary while preserving view cancellation', async () => {
+    const h = harness({ timeoutMs: 1000, maxRetries: 0 });
+    h.loader.request('a', 'A');
+    await vi.advanceTimersByTimeAsync(500);
+    h.pending[0]!.finishNetworkRead();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(h.pending[0]!.signal.aborted).toBe(false);
+    expect(h.loader.inFlightCount).toBe(1);
+    expect(h.events).toEqual([]);
+
+    h.loader.retainOnly(new Set());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.pending[0]!.signal.aborted).toBe(true);
+    expect(h.loader.inFlightCount).toBe(0);
+    expect(h.events).toEqual(['cancelled a']);
   });
 
   it('lets other tiles run while one waits to retry', async () => {

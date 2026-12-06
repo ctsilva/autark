@@ -22,6 +22,8 @@ import { Pipeline } from './pipeline';
 import { VectorLayer } from './layer-vector';
 import { HEIGHT_UNIFORM_BYTES, HEIGHT_UNIFORM_FLOATS, packHeightUniform } from './height-source';
 import type { HeightSource } from './height-source';
+import { buildingWireframeIndices } from './building-wireframe';
+import type { LayerFeatureStyle } from './types-layers';
 
 /**
  * Picking pipeline for triangle-based vector geometry.
@@ -44,6 +46,11 @@ export class PipelineTrianglePicking extends Pipeline {
 
     /** Render pipeline used for the picking pass. */
     private _pipeline!: GPURenderPipeline;
+    private _wireframePipeline?: GPURenderPipeline;
+    private _wireframeBuffer?: GPUBuffer;
+    private _wireframeData?: Uint32Array<ArrayBuffer>;
+    private _mesh!: VectorLayer;
+    private _featureStyle?: LayerFeatureStyle;
 
     /** Vertex shader module for 2D or 3D picking geometry. */
     protected _vertModule!: GPUShaderModule;
@@ -96,6 +103,7 @@ export class PipelineTrianglePicking extends Pipeline {
         this._positionBuffer?.destroy();
         this._objectIdsBuffer?.destroy();
         this._indicesBuffer?.destroy();
+        this._wireframeBuffer?.destroy();
         this._terrainUniformBuffer?.destroy();
         this._dummyTerrainTexture?.destroy();
         super.destroy();
@@ -113,6 +121,7 @@ export class PipelineTrianglePicking extends Pipeline {
      * @returns Prepares the pipeline for rendering picking passes for `mesh`.
      */
     build(mesh: VectorLayer): void {
+        this._mesh = mesh;
         this.createShaders();
 
         this.createVertexBuffers(mesh);
@@ -122,7 +131,7 @@ export class PipelineTrianglePicking extends Pipeline {
         }
         this.updateVertexBuffers(mesh);
 
-        this.createPipeline();
+        this._pipeline = this.createPipeline();
     }
 
     /**
@@ -292,6 +301,7 @@ export class PipelineTrianglePicking extends Pipeline {
 
     /** Refreshes picking IDs after feature visibility changes. */
     updateFeatureState(layer: VectorLayer): void {
+        this._featureStyle = layer.layerRenderInfo.featureStyle;
         // Prepare per-vertex object IDs
         const numVertices = layer.position.length / this._dimension;
         this._objectIdsData = this._syncFloatLength(this._objectIdsData, numVertices * 3);
@@ -300,6 +310,9 @@ export class PipelineTrianglePicking extends Pipeline {
         for (let compId = 0; compId < layer.components.length; compId++) {
             const color = this._encodeIdToRGB(compId);
             const comp = layer.components[compId];
+            const feature = comp.featureIndex ?? compId;
+            if ((this._featureStyle?.opacity?.[feature] ?? 1) <= 0
+                || (this._dimension === 2 && this._featureStyle?.color?.[feature]?.alpha === 0)) continue;
 
             const sTri = compId > 0 ? layer.components[compId - 1].nTriangles : 0;
             const eTri = comp.nTriangles;
@@ -344,7 +357,7 @@ export class PipelineTrianglePicking extends Pipeline {
      *
      * @returns Creates and stores the render pipeline used by `renderPass`.
      */
-    private createPipeline(): void {
+    private createPipeline(topology: GPUPrimitiveTopology = 'triangle-list'): GPURenderPipeline {
         const positionAttribDesc: GPUVertexAttribute = {
             shaderLocation: 0,
             offset: 0,
@@ -390,7 +403,7 @@ export class PipelineTrianglePicking extends Pipeline {
         const primitive: GPUPrimitiveState = {
             frontFace: 'cw',
             cullMode: 'none',
-            topology: 'triangle-list',
+            topology,
         };
 
         // Depth test
@@ -417,7 +430,21 @@ export class PipelineTrianglePicking extends Pipeline {
             depthStencil,
             label: 'Pipeline triangle picking',
         };
-        this._pipeline = this._renderer.device.createRenderPipeline(pipelineDesc);
+        return this._renderer.device.createRenderPipeline(pipelineDesc);
+    }
+
+    private wireframeBuffer(): GPUBuffer | undefined {
+        const lines = buildingWireframeIndices(this._mesh);
+        if (!lines.length) return undefined;
+        if (lines === this._wireframeData) return this._wireframeBuffer;
+        this._wireframeData = lines;
+        if (this._wireframeBuffer?.size !== lines.byteLength) {
+            this._wireframeBuffer?.destroy();
+            this._wireframeBuffer = this._renderer.device.createBuffer({ label: 'Building wireframe picking indices', size: lines.byteLength,
+                usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+        }
+        this._renderer.device.queue.writeBuffer(this._wireframeBuffer, 0, lines);
+        return this._wireframeBuffer;
     }
 
     /**
@@ -444,8 +471,16 @@ export class PipelineTrianglePicking extends Pipeline {
             depthStencilAttachment: this._renderer.pickingDepthBuffer,
         });
 
+        if (this._featureStyle !== this._mesh.layerRenderInfo.featureStyle) this.updateFeatureState(this._mesh);
+        const wireframe = this._dimension === 3 && this._mesh.layerRenderInfo.wireframe;
+        const indices = wireframe ? this.wireframeBuffer() : this._indicesBuffer;
+        const info = this._mesh.layerRenderInfo;
+        if (!indices?.size || info.opacity * (info.fillOpacity ?? 1) <= 0) {
+            if (ownsPass) passEncoder.end();
+            return;
+        }
         // sets the current pipeline
-        passEncoder.setPipeline(this._pipeline);
+        passEncoder.setPipeline(wireframe ? this._wireframePipeline ??= this.createPipeline('line-list') : this._pipeline);
 
         // updates camera
         this.updateCameraUniforms(camera);
@@ -455,7 +490,7 @@ export class PipelineTrianglePicking extends Pipeline {
         passEncoder.setVertexBuffer(1, this._objectIdsBuffer);
 
         // sets primitive indices buffer
-        passEncoder.setIndexBuffer(this._indicesBuffer, 'uint32');
+        passEncoder.setIndexBuffer(indices, 'uint32');
 
         // sets the uniform buffers
         passEncoder.setBindGroup(0, this._cameraBindGroup);
@@ -464,7 +499,7 @@ export class PipelineTrianglePicking extends Pipeline {
         }
 
         // draw command
-        const indexCount = this._indicesBuffer.size / Uint32Array.BYTES_PER_ELEMENT;
+        const indexCount = indices.size / Uint32Array.BYTES_PER_ELEMENT;
         if (indexCount > 0) { passEncoder.drawIndexed(indexCount); }
         if (ownsPass) {
             passEncoder.end();

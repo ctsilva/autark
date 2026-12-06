@@ -95,8 +95,10 @@ export class KeyEvents {
             this._map.toggleTerrainOverlayBoundsDebug();
         }
 
-        if (event.key.toLowerCase() === 'r') {
+        if (event.key.toLowerCase() === 'r' && this._map.navigationEnabled) {
             this._map.resetCamera();
+            this._map.notifyViewChange('user');
+            this._map.notifyViewSettled('user');
         }
     }
 }

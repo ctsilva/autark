@@ -57,9 +57,14 @@
     "vite-plugin-glsl": "^1.6.2"
   },
   "dependencies": {
-    "@types/geojson": "^7946.0.16",
     "@kninnug/constrainautor": "^4.1.0",
+    "@mapbox/vector-tile": "^2.0.5",
+    "@types/geojson": "^7946.0.16",
     "@urban-toolkit/autk-core": "5.0.0-rc.3",
-    "d3": "^7.9.0"
+    "d3": "^7.9.0",
+    "geotiff": "^3.0.5",
+    "pbf": "5.1.2",
+    "pmtiles": "^4.5.0",
+    "zarrita": "^0.7.7"
   }
 }

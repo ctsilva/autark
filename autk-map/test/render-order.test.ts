@@ -1,67 +1,67 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ColorMapDomainStrategy, ColorMapInterpolator } from '@urban-toolkit/autk-core';
+import { SpriteLayer } from '../src/layer-sprite';
 import { PipelineTriangleFlat } from '../src/pipeline-triangle-flat';
 import { PipelineTriangleBorder } from '../src/pipeline-triangle-border';
 import { PipelineTriangleRaster } from '../src/pipeline-triangle-raster';
-import { PipelineSprite } from '../src/pipeline-sprite';
-import { PipelineSpritePicking } from '../src/pipeline-sprite-picking';
 import { PipelineTrianglePicking } from '../src/pipeline-triangle-picking';
 import { PipelineBuildingSSAO } from '../src/pipeline-triangle-ssao';
 import { FlatMapRenderPath } from '../src/map-flat';
 import { Triangles3DLayer } from '../src/layer-triangles3D';
+import { mockVectorRenderer, stubGpuConstants } from './mock-vector-renderer';
 
-beforeEach(() => {
-    vi.stubGlobal('GPUBufferUsage', { UNIFORM: 1, COPY_DST: 2 });
-    vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2 });
-});
+beforeEach(stubGpuConstants);
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-function renderer() {
-    const device = {
-        createBuffer: vi.fn(descriptor => descriptor),
-        createBindGroupLayout: vi.fn(descriptor => descriptor),
-        createBindGroup: vi.fn(descriptor => descriptor),
-        createPipelineLayout: vi.fn(descriptor => descriptor),
-        createRenderPipeline: vi.fn(descriptor => descriptor),
-    };
-    return { device, canvasFormat: 'bgra8unorm', sampleCount: 4 } as any;
-}
-
 describe('map depth policies', () => {
-    it.each([PipelineTriangleFlat, PipelineTriangleBorder, PipelineTriangleRaster, PipelineSprite, PipelineSpritePicking])(
-        '%s draws 2D primitives without competing through depth', Constructor => {
-            const target = renderer();
-            const pipeline = new Constructor(target) as any;
+    it.each([PipelineTriangleFlat, PipelineTriangleBorder, PipelineTriangleRaster].map(Constructor => ({ name: Constructor.name, Constructor })))(
+        '$name draws 2D primitives without competing through depth', ({ Constructor }) => {
+            const { device, renderer } = mockVectorRenderer();
+            const pipeline = new Constructor(renderer) as any;
             pipeline.createPipeline();
-            expect(target.device.createRenderPipeline.mock.calls[0][0].depthStencil).toEqual({
+            expect(device.createRenderPipeline.mock.calls[0][0].depthStencil).toEqual({
                 format: 'depth32float', depthWriteEnabled: false, depthCompare: 'always',
             });
         },
     );
 
+    it('draws and picks 2D points without competing through depth', () => {
+        const { device, renderer } = mockVectorRenderer();
+        const layer = new SpriteLayer({ id: 'points', typeLayer: 'points' }, {
+            opacity: 1,
+            colormap: { config: { interpolator: ColorMapInterpolator.SEQ_REDS, domainSpec: { type: ColorMapDomainStrategy.MIN_MAX } } },
+        }, { geometry: [], components: [], pointInstances: new Float32Array() });
+        layer.createPipeline(renderer);
+        expect(device.createRenderPipeline).toHaveBeenCalledTimes(2);
+        for (const [descriptor] of device.createRenderPipeline.mock.calls) {
+            expect(descriptor.depthStencil).toEqual({ format: 'depth32float', depthWriteEnabled: false, depthCompare: 'always' });
+        }
+    });
+
     it.each([2, 3])('keeps physical depth for 3D picking only (dimension %s)', dimension => {
-        const target = renderer();
-        const pipeline = new PipelineTrianglePicking(target, dimension) as any;
+        const { device, renderer } = mockVectorRenderer();
+        const pipeline = new PipelineTrianglePicking(renderer, dimension) as any;
         pipeline.createPipeline();
-        expect(target.device.createRenderPipeline.mock.calls[0][0].depthStencil).toEqual({
+        expect(device.createRenderPipeline.mock.calls[0][0].depthStencil).toEqual({
             format: 'depth32float', depthWriteEnabled: dimension === 3,
             depthCompare: dimension === 3 ? 'greater-equal' : 'always',
         });
     });
 
     it('retains nearest-surface depth for building geometry', () => {
-        const target = renderer();
-        new PipelineBuildingSSAO(target).createPipeline01();
-        expect(target.device.createRenderPipeline.mock.calls[0][0].depthStencil).toEqual({
+        const { device, renderer } = mockVectorRenderer();
+        new PipelineBuildingSSAO(renderer).createPipeline01();
+        expect(device.createRenderPipeline.mock.calls[0][0].depthStencil).toEqual({
             format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater-equal',
         });
     });
 
     it('allocates camera matrix bindings without a layer-height uniform', () => {
-        const target = renderer();
-        new PipelineTriangleFlat(target).createCameraUniformBindGroup();
-        expect(target.device.createBuffer.mock.calls.map(([buffer]: any[]) => buffer.size)).toEqual([64, 64]);
-        expect(target.device.createBindGroupLayout.mock.calls[0][0].entries.map((entry: any) => entry.binding)).toEqual([0, 1]);
-        expect(target.device.createBindGroup.mock.calls[0][0].entries.map((entry: any) => entry.binding)).toEqual([0, 1]);
+        const { device, renderer } = mockVectorRenderer();
+        new PipelineTriangleFlat(renderer).createCameraUniformBindGroup();
+        expect(device.createBuffer.mock.calls.map(([buffer]) => buffer.size)).toEqual([64, 64]);
+        expect(device.createBindGroupLayout.mock.calls[0][0].entries.map((entry: any) => entry.binding)).toEqual([0, 1]);
+        expect(device.createBindGroup.mock.calls[0][0].entries.map((entry: any) => entry.binding)).toEqual([0, 1]);
     });
 });
 

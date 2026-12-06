@@ -6,6 +6,8 @@ import { DEFAULT_LINE_WIDTH } from './types-layers';
 import { Pipeline } from './pipeline';
 import type { PolylineLayer } from './layer-polyline';
 import type { Renderer } from './renderer';
+import { updateSizeUniform } from './screen-units';
+import { VertexFeatureStyle } from './vertex-feature-style';
 import expansionSource from './shaders/polyline-expansion.wgsl';
 import vertexSource from './shaders/polyline.vert.wgsl';
 import pickingVertexSource from './shaders/polyline-picking.vert.wgsl';
@@ -23,8 +25,11 @@ export class PipelinePolyline extends Pipeline {
     private _widthBindGroup!: GPUBindGroup;
     private _widthBindGroupLayout!: GPUBindGroupLayout;
     private _pipeline!: GPURenderPipeline;
+    private _styledPipeline?: GPURenderPipeline;
     private _indexCount = 0;
-    private _widthData = new Float32Array(1);
+    private _widthData = new Float32Array(4);
+    private _layer!: PolylineLayer;
+    private _featureStyle!: VertexFeatureStyle;
     private _stateData: Float32Array<ArrayBuffer> | null = null;
     private _positionData: Float32Array<ArrayBuffer> | null = null;
     private _attributesData: Float32Array<ArrayBuffer> | null = null;
@@ -37,11 +42,12 @@ export class PipelinePolyline extends Pipeline {
     }
 
     build(layer: PolylineLayer): void {
+        this._layer = layer;
         this.createVertexBuffers(layer);
         this.createCameraUniformBindGroup();
         if (!this.picking) { this.createColorUniformBindGroup(); }
         this._widthBuffer = this._renderer.device.createBuffer({
-            label: 'Polyline width override', size: 4,
+            label: 'Polyline width override', size: this._widthData.byteLength,
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
         this._widthBindGroupLayout = this._renderer.device.createBindGroupLayout({
@@ -59,12 +65,15 @@ export class PipelinePolyline extends Pipeline {
         });
         this.updateVertexBuffers(layer);
         this.updateColorUniforms(layer);
+        this._pipeline = this.createPipeline(false);
+    }
 
+    private createPipeline(styled: boolean): GPURenderPipeline {
         const device = this._renderer.device;
         const stateAttributes: GPUVertexAttribute[] = this.picking
             ? [{ shaderLocation: 5, offset: 0, format: 'float32x3' }, { shaderLocation: 8, offset: 12, format: 'float32' }]
             : [5, 6, 7, 8].map((shaderLocation, i) => ({ shaderLocation, offset: i * 4, format: 'float32' }));
-        this._pipeline = device.createRenderPipeline({
+        return device.createRenderPipeline({
             label: this.picking ? 'Pipeline polyline picking' : 'Pipeline polyline',
             layout: device.createPipelineLayout({
                 bindGroupLayouts: this.picking
@@ -78,6 +87,7 @@ export class PipelinePolyline extends Pipeline {
                     { arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] },
                     { arrayStride: 4, attributes: [{ shaderLocation: 4, offset: 0, format: 'float32' }] },
                     { arrayStride: 16, attributes: stateAttributes },
+                    VertexFeatureStyle.layout(styled, 9, 10),
                 ],
             },
             fragment: {
@@ -100,6 +110,7 @@ export class PipelinePolyline extends Pipeline {
     createVertexBuffers(layer: PolylineLayer): void {
         const device = this._renderer.device;
         const vertexCount = layer.position.length / 2;
+        this._featureStyle = new VertexFeatureStyle(device, vertexCount, 'polylinesWidth');
         this._positionBuffer = device.createBuffer({ label: 'Polyline centers', size: layer.position.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
         this._attributesBuffer = device.createBuffer({ label: 'Polyline adjacency', size: layer.polylineAttributes.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         this._widthsBuffer = device.createBuffer({ label: 'Polyline default widths', size: vertexCount * 4, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
@@ -144,11 +155,6 @@ export class PipelinePolyline extends Pipeline {
 
     /** Updates only render-state resources; a uniform override never reuploads geometry. */
     updateWidth(layer: PolylineLayer): void {
-        const override = Math.fround(layer.layerRenderInfo.polylinesWidth ?? 0);
-        if (override !== this._widthData[0]) {
-            this._widthData[0] = override;
-            this._renderer.device.queue.writeBuffer(this._widthBuffer, 0, this._widthData);
-        }
         const widths = layer.layerRenderInfo.polylinesWidthByComponent;
         if (this._widthsData && widths === this._defaultWidths) { return; }
         this._defaultWidths = widths;
@@ -170,6 +176,12 @@ export class PipelinePolyline extends Pipeline {
         this.updateWidth(layer);
     }
 
+    protected override resolveLayerOpacity(layer: PolylineLayer): number {
+        const { opacity, strokeOpacity } = layer.layerRenderInfo;
+        // Before stroke opacity was supported for polylines, callers used fill opacity.
+        return strokeOpacity === undefined ? super.resolveLayerOpacity(layer) : opacity * strokeOpacity;
+    }
+
     renderPass(camera: Camera, passEncoder?: GPURenderPassEncoder): void {
         const ownsPass = !passEncoder;
         if (!passEncoder && !this.picking) { return; }
@@ -178,10 +190,22 @@ export class PipelinePolyline extends Pipeline {
             depthStencilAttachment: this._renderer.pickingDepthBuffer,
         });
         this.updateCameraUniforms(camera);
-        passEncoder.setPipeline(this._pipeline);
+        const info = this._layer.layerRenderInfo;
+        if (this.picking && this.resolveLayerOpacity(this._layer) <= 0) {
+            if (ownsPass) passEncoder.end();
+            return;
+        }
+        const pixels = info.sizeUnits === 'pixels';
+        const width = info.polylinesWidth;
+        const widthOverride = width !== undefined && (pixels ? width >= 0 : width > 0) ? width : -1;
+        updateSizeUniform(this._renderer.device.queue, this._widthBuffer, this._widthData, widthOverride, pixels, camera,
+            this._layer.layerInfo.typeLayer === 'roads');
+        const styled = this._featureStyle.update(this._layer);
+        passEncoder.setPipeline(styled ? this._styledPipeline ??= this.createPipeline(true) : this._pipeline);
         passEncoder.setVertexBuffer(0, this._positionBuffer);
         passEncoder.setVertexBuffer(1, this._widthsBuffer);
         passEncoder.setVertexBuffer(2, this._stateBuffer);
+        passEncoder.setVertexBuffer(3, this._featureStyle.buffer);
         passEncoder.setIndexBuffer(this._indicesBuffer, 'uint32');
         if (!this.picking) { passEncoder.setBindGroup(0, this._renderInfoBindGroup); }
         passEncoder.setBindGroup(this.picking ? 0 : 1, this._cameraBindGroup);
@@ -197,6 +221,7 @@ export class PipelinePolyline extends Pipeline {
         this._stateBuffer?.destroy();
         this._indicesBuffer?.destroy();
         this._widthBuffer?.destroy();
+        this._featureStyle?.destroy();
         super.destroy();
     }
 }

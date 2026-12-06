@@ -9,7 +9,11 @@
  * consistently.
  */
 
-import type { TileSource } from './tile-source';
+import type { RasterTileSource } from './tile-source';
+import type { ImageOverlaySource } from './layer-image-overlay';
+import type { RasterColorStyle } from './raster-color-style';
+import type { LayerLabelStyle } from './label-overlay';
+import type { BuildingExtrusionOptions } from '@urban-toolkit/autk-core';
 import type { TerrainTileSource } from './terrain-tile-source';
 import {
     FeatureCollection,
@@ -28,6 +32,7 @@ import type {
 
 import type { 
     LayerRenderInfo, 
+    LayerFeatureStyle,
     LayerThematic 
 } from './types-layers';
 
@@ -67,9 +72,40 @@ export interface SetViewParams {
     center: { latitude: number; longitude: number };
     /** Web Mercator zoom using a 256-pixel reference tile; defaults to 12. */
     zoom?: number;
+    /** Clockwise angle from grid north in degrees; defaults to zero. */
+    bearing?: number;
+    /** Tilt from straight down in degrees, strictly between -90 and 90; defaults to zero. */
+    pitch?: number;
     /** Projection for the new view. Omit to keep the persistent projection. */
     projection?: CameraProjection;
 }
+
+/** Geographic pose of the reference plane at the center of the view. */
+export type MapView = Required<Pick<SetViewParams, 'center' | 'zoom' | 'bearing' | 'pitch'>>;
+
+/** Options for animating between geographic views. */
+export interface FlyToOptions {
+    /** Duration in milliseconds. Defaults to 300; zero applies the view immediately. */
+    duration?: number;
+    /** Maps normalized time to progress. Defaults to smoothstep. */
+    easing?: (progress: number) => number;
+}
+
+/** Layer and search radius for a map feature query. */
+export interface QueryFeaturesOptions {
+    /** ID of the visible vector layer to query. */
+    layer: string;
+    /** Radius of the square search window in CSS pixels. Defaults to zero. */
+    tolerance?: number;
+}
+
+/** Optional overrides when replacing an existing vector layer's collection. */
+export type UpdateCollectionOptions = Pick<LoadCollectionParams, 'sourceCrs' | 'loadConfig'> & {
+    /** Replaces the existing thematic property. Use null to clear it. */
+    property?: string | null;
+    /** Style arrays indexed by the replacement features. Previous arrays are cleared by default. */
+    featureStyle?: LayerFeatureStyle;
+};
 
 /** A normalized raster elevation collection, including its band property. */
 export interface TerrainRasterSource {
@@ -102,6 +138,8 @@ export interface LoadCollectionConfig {
      * Optional flag to preserve buildings that lack valid height metadata.
      */
     buildingsZeroHeight?: boolean;
+    /** Optional custom top and base elevations for collections loaded as `buildings`. */
+    buildingExtrusion?: BuildingExtrusionOptions;
     /**
      * Band values that map to 0 and 255 when a raster layer is drawn as an RGB
      * image (`property` given as three bands). Defaults to `[0, 255]` for 8-bit
@@ -239,16 +277,20 @@ export interface UpdateRasterParams {
  */
 export interface LoadTilesParams {
     /**
-     * Where the tiles come from: a preset from `TILE_SOURCES` or a custom
-     * URL template. The attribution is required and is shown on the map, as
+     * Where the tiles come from: a preset from `TILE_SOURCES`, a custom URL
+     * template, or a tile loading function. Attribution is shown on the map as
      * text or, where the source gives a URL, as a link; the caller is
      * responsible for following the provider's terms of use.
      */
-    source: TileSource;
+    source: RasterTileSource;
+    /** Optional shader expression and color map for raw raster bands. */
+    colorStyle?: RasterColorStyle;
     /** Layer opacity from 0 to 1. Defaults to 1. */
     opacity?: number;
     /** Positive safe integer soft cache limit. Defaults to 256. Invalid values are rejected. */
     maxCachedTiles?: number;
+    /** Soft memory limit for decoded raster tiles, in bytes. Custom loaders default to 64 MiB. */
+    maxCachedBytes?: number;
     /**
      * Adjusts the zoom chosen for the view. Positive values favor sharper tiles
      * and more requests; negative values favor fewer requests.
@@ -261,6 +303,20 @@ export interface LoadTilesParams {
      * source's lowest zoom exceeds the cap, only the nearest tiles are selected. Defaults to 64.
      */
     maxTiles?: number;
+}
+
+/** Parameters for placing a georeferenced image on the map. */
+export interface LoadImageParams extends ImageOverlaySource {
+    /** Layer opacity from 0 to 1. Defaults to 1. */
+    opacity?: number;
+}
+
+/** Text labels anchored to features in a loaded vector layer. */
+export interface SetLayerLabelsParams {
+    collection: FeatureCollection<Geometry | null>;
+    /** Input CRS of the label geometry. Defaults to the workspace CRS. */
+    sourceCrs?: string;
+    style: LayerLabelStyle;
 }
 
 /**

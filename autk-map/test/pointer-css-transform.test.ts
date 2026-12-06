@@ -12,12 +12,15 @@ function setup(scale: number) {
         canvas,
         renderer: { canvas, cssWidth: 200, cssHeight: 100 },
         activeClickLayer: { layerRenderInfo },
+        navigationEnabled: true,
         camera: { zoom: vi.fn(), translate: vi.fn() },
+        notifyViewChange: vi.fn(),
+        notifyViewSettled: vi.fn(),
         requestPickingFrame: vi.fn(),
     };
     const mouse = new MouseEvents(map as never);
     const event = {
-        target: canvas, button: 0, buttons: 1, pointerType: 'mouse',
+        target: canvas, button: 0, buttons: 1, pointerType: 'mouse', pointerId: 1,
         clientX: 110 + 40 * scale, clientY: 70 + 30 * scale,
         preventDefault: vi.fn(), stopPropagation: vi.fn(),
     };
@@ -43,4 +46,30 @@ describe.each([0.5, 1, 2])('pointer coordinates at CSS scale %s', (scale) => {
         mouse.pointerMove({ ...event, clientX: event.clientX + 20 * scale, clientY: event.clientY + 10 * scale } as unknown as PointerEvent);
         expect(map.camera.translate).toHaveBeenCalledWith(-0.1, 0.1);
     });
+});
+
+it('ends a redispatched drag when the pointer is released outside the canvas', () => {
+    const { mouse, map, event } = setup(0.5);
+    const view = new EventTarget();
+    Object.assign(map.canvas, {
+        ownerDocument: { defaultView: view },
+        style: { touchAction: '', getPropertyValue: () => '', setProperty: vi.fn() },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+    });
+    mouse.bindEvents();
+    const down = { ...event, isTrusted: false } as unknown as PointerEvent;
+    const moved = { ...event, clientX: event.clientX + 10 } as unknown as PointerEvent;
+    mouse.pointerDown(down);
+    mouse.pointerMove(moved);
+    expect(map.camera.translate).toHaveBeenCalledTimes(1);
+
+    view.dispatchEvent(Object.assign(new Event('pointerup'), { pointerId: event.pointerId }));
+    expect(map.notifyViewSettled).toHaveBeenCalledOnce();
+    mouse.pointerMove(moved);
+    expect(map.camera.translate).toHaveBeenCalledTimes(1);
+    mouse.pointerDown(down);
+    mouse.pointerMove(moved);
+    expect(map.camera.translate).toHaveBeenCalledTimes(2);
+    mouse.destroyEvents();
 });

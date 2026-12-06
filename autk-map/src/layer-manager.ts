@@ -27,6 +27,11 @@ import { mergeCredits } from './attribution';
 import type { TileCredit } from './attribution';
 import { TileLayer } from './layer-tiles';
 import type { TileLayerOptions } from './layer-tiles';
+import type { RasterTileSource } from './tile-source';
+import { VectorTileLayer } from './layer-vector-tiles';
+import type { VectorTileLayerOptions } from './layer-vector-tiles';
+import { ImageOverlayLayer } from './layer-image-overlay';
+import type { ImageOverlaySource } from './layer-image-overlay';
 import { Triangles3DLayer } from './layer-triangles3D';
 import { Triangles2DLayer } from './layer-triangles2D';
 import { SpriteLayer } from './layer-sprite';
@@ -137,10 +142,28 @@ export class LayerManager {
      * @returns The created layer, or `null` when the id is already used.
      * @throws If the tile source is invalid.
      */
-    addTileLayer(layerInfo: LayerInfo, layerRender: LayerRenderInfo, options: TileLayerOptions): TileLayer | null {
+    addTileLayer<Source extends RasterTileSource>(
+        layerInfo: LayerInfo, layerRender: LayerRenderInfo, options: TileLayerOptions<Source>,
+    ): TileLayer<Source> | null {
         if (this._hasLayerId(layerInfo.id)) { return null; }
         const layer = new TileLayer(layerInfo, layerRender, options, () => this._origin);
         return this._register(layer);
+    }
+
+    /** Adds a layer of streamed vector meshes in the slot for its geometry type. */
+    addVectorTileLayer(
+        layerInfo: LayerInfo, layerRender: LayerRenderInfo, options: VectorTileLayerOptions,
+    ): VectorTileLayer | null {
+        if (this._hasLayerId(layerInfo.id)) return null;
+        return this._register(new VectorTileLayer(layerInfo, layerRender, options, () => this._origin));
+    }
+
+    /** Registers a georeferenced image in the raster imagery stack. */
+    addImageLayer(
+        layerInfo: LayerInfo, layerRender: LayerRenderInfo, source: ImageOverlaySource, crs: string,
+    ): ImageOverlayLayer | null {
+        if (this._hasLayerId(layerInfo.id)) return null;
+        return this._register(new ImageOverlayLayer(layerInfo, layerRender, source, crs, () => this._origin));
     }
 
     /** Reports a duplicate id on the console and returns whether the id is taken. */
@@ -194,6 +217,30 @@ export class LayerManager {
         this._rebuildLayerOrder();
     }
 
+    /** Replaces one layer in its original slot and restores it if building the replacement fails. */
+    replaceLayer(layer: Layer, build: () => void): void {
+        const index = this._added.indexOf(layer);
+        if (index < 0) throw new Error(`Layer "${layer.layerInfo.id}" is no longer registered.`);
+        const id = layer.layerInfo.id;
+        this._added.splice(index, 1);
+        this._rebuildLayerOrder();
+        try {
+            build();
+            const replacement = this.searchByLayerId(id);
+            if (!replacement) throw new Error(`No replacement was created for layer "${id}".`);
+            this._added.splice(this._added.indexOf(replacement), 1);
+            this._added.splice(index, 0, replacement);
+            this._rebuildLayerOrder();
+        } catch (error) {
+            this.removeLayerById(id);
+            this._added.splice(index, 0, layer);
+            this._rebuildLayerOrder();
+            throw error;
+        }
+        layer.setChangeListener(null);
+        layer.destroy();
+    }
+
     /**
      * Returns the layer with the given `layerId`, or `null` if not found.
      *
@@ -214,7 +261,8 @@ export class LayerManager {
     visibleAttribution(): TileCredit[] {
         return mergeCredits(
             this._layers
-                .filter((layer): layer is TileLayer => layer instanceof TileLayer && !layer.layerRenderInfo.isSkip)
+                .filter((layer): layer is TileLayer<RasterTileSource> | VectorTileLayer =>
+                    !layer.layerRenderInfo.isSkip && (layer instanceof TileLayer || layer instanceof VectorTileLayer))
                 .map((layer) => layer.attribution),
         );
     }

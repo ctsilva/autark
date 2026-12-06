@@ -1,0 +1,32 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": 7,
+      "properties": { "kind": "reserve", "name": "Crossing Reserve" },
+      "geometry": {
+        "type": "MultiPolygon",
+        "coordinates": [
+          [
+            [[-12, 26], [12, 26], [12, 41], [-12, 41], [-12, 26]],
+            [[-4, 32], [-4, 37], [4, 37], [4, 32], [-4, 32]]
+          ],
+          [[[16, 27], [20, 27], [20, 32], [16, 32], [16, 27]]]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": 11,
+      "properties": { "kind": "trail", "name": "Ridge Trail" },
+      "geometry": { "type": "LineString", "coordinates": [[-8, 25], [0, 26], [8, 25]] }
+    },
+    {
+      "type": "Feature",
+      "id": 19,
+      "properties": { "kind": "lookout", "name": "East Lookout" },
+      "geometry": { "type": "Point", "coordinates": [8, 30] }
+    }
+  ]
+}

@@ -1,3 +1,4 @@
+import { exampleCode } from './code';
 import { ROAD_LENGTH_WGSL } from './src/autk-map/road-length';
 import referenceDataSource from './src/autk-plot/reference-data.ts?raw';
 import noiseStorySource from './src/autk-plot/scatterplot-series.ts?raw';
@@ -88,6 +89,13 @@ for (const { name, type } of db.getLayersMetadata()) {
 }
 map.fitBounds();
 map.draw();`;
+        case 'D07': return `import { AutkMap, MapRuntimeEvent } from '@urban-toolkit/autk-map';
+
+const map = new AutkMap(document.querySelector('canvas')!, { crs: 'EPSG:3857' });
+await map.init();
+map.setView({ center: { longitude: 6, latitude: 64 }, zoom: 2 });
+${exampleCode('D07', state)}
+map.draw({ onDemand: true });`;
         case 'I01': return `${DB_MAP_EVENTS}
 await db.loadOsm({
   pbfFileUrl: '/data/lower_mnt.osm.pbf',
@@ -218,6 +226,22 @@ map.updateRenderInfo('salzburg-districts', {
 });
 map.fitBounds();
 map.draw();`;
+        case 'S05': return `import { AutkMap } from '@urban-toolkit/autk-map';
+import type { FeatureCollection, Polygon } from 'geojson';
+
+const map = new AutkMap(document.querySelector('canvas')!, { crs: 'EPSG:3857' });
+await map.init();
+map.setView({ center: { longitude: -73.99, latitude: 40.72 }, zoom: 17, pitch: 42 });
+const ring = [[-73.991, 40.72], [-73.99, 40.72], [-73.99, 40.721], [-73.991, 40.721], [-73.991, 40.72]];
+const collection: FeatureCollection<Polygon> = {
+  type: 'FeatureCollection',
+  features: [{
+    type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] },
+    properties: { stories: 7 },
+  }],
+};
+${exampleCode('S05', state)}
+map.draw({ onDemand: true });`;
         case 'B01': return `${TILES}
 map.setView({ center: { latitude: -22.9, longitude: -43.1 }, zoom: 13 });
 map.loadTiles('imagery', { source: TILE_SOURCES.${provider} });
@@ -268,6 +292,37 @@ map.updateColorMap('population', { colorMap: {
 map.updateRenderInfo('population', { isColorMap: true });
 map.fitBounds();
 map.draw();`;
+        case 'B04': return `import { AutkMap, MapRuntimeEvent } from '@urban-toolkit/autk-map';
+import type { CustomTileSource } from '@urban-toolkit/autk-map';
+
+const map = new AutkMap(document.querySelector('canvas')!, { crs: 'EPSG:3857' });
+await map.init();
+map.setView({ center: { latitude: 0, longitude: 0 }, zoom: 0 });
+
+const source: CustomTileSource = {
+  attribution: 'Synthetic raster',
+  maxZoom: 0,
+  async loadTile(_z, _x, _y, signal) {
+    signal.throwIfAborted();
+    return {
+      image: await createImageBitmap(new ImageData(2, 2)),
+      raw: {
+        crs: 'EPSG:3857', width: 2, height: 2,
+        bands: [new Float32Array([0.13, 0.24, 0.35, 0.18]), new Float32Array([0.7, 0.5, 0.3, 0.6])],
+      },
+    };
+  },
+};
+
+${exampleCode('B04', state)}
+map.draw();`;
+        case 'B05': return `import { AutkMap, createGeoZarrTileSource, MapRuntimeEvent } from '@urban-toolkit/autk-map';
+
+const map = new AutkMap(document.querySelector('canvas')!, { crs: 'EPSG:3857' });
+await map.init();
+map.setView({ center: { latitude: 63.55, longitude: -19.95 }, zoom: 9 });
+${exampleCode('B05', state)}
+map.draw({ onDemand: true });`;
         case 'T01': return `${DB_TERRAIN_ONLY}
 await db.loadOsm({
   pbfFileUrl: '/data/niteroi.osm.pbf',

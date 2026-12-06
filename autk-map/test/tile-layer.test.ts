@@ -2,11 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Camera, ColorMap } from '@urban-toolkit/autk-core';
 import { TileLayer } from '../src/layer-tiles';
 import { LayerManager } from '../src/layer-manager';
+import { AutkMap } from '../src/map';
 import { MapStyle } from '../src/map-style';
 import { lonLatToCrs } from '@urban-toolkit/autk-core';
 import type { LayerInfo, LayerRenderInfo } from '../src/types-layers';
 import type { Renderer } from '../src/renderer';
 import type { TileSource } from '../src/tile-source';
+import { MapRuntimeEvent } from '../src/types-events';
 
 // ── A device that records instead of drawing ─────────────────────────────────
 
@@ -20,6 +22,7 @@ function fakeRenderer() {
   const bindGroups: Array<{ id: number; label?: string }> = [];
   const writes: Array<{ label?: string; data: ArrayBufferView }> = [];
   const device = {
+    limits: { maxTextureDimension2D: 8192 },
     createShaderModule: () => fake(),
     createBuffer: (d: { label?: string }) => { const b = fake(d.label); buffers.push(b); return b; },
     createBindGroupLayout: () => fake(),
@@ -115,6 +118,18 @@ function makeLayer({ origin = ORIGIN, ...extra }: { origin?: readonly number[] |
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
+
+it('cancels a pending native raster query when its layer is destroyed', async () => {
+  const identify = vi.fn((_lon: number, _lat: number, signal: AbortSignal) => new Promise<readonly number[]>((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }));
+  const layer = new TileLayer(INFO, RENDER, { source: { attribution: 'Test', loadTile: async () => null, identify } }, () => ORIGIN);
+  const request = layer.identifyAt(1, 2);
+  const completion = expect(request).rejects.toMatchObject({ name: 'AbortError' });
+  layer.destroy();
+  await completion;
+  expect(identify).toHaveBeenCalledWith(1, 2, expect.objectContaining({ aborted: true }));
+});
 
 describe('TileLayer', () => {
   it('exposes the attribution', () => {
@@ -235,6 +250,46 @@ describe('TileLayer', () => {
     layer.prepareRender(camera(2000));
     layer.renderPass(camera(2000), pass);
     expect(calls).toHaveLength(0);
+  });
+
+  it('continues throttled map error events after the console limit', async () => {
+    const manager = new LayerManager();
+    manager.initializeOrigin({ type: 'FeatureCollection', features: [], bbox: [
+      ORIGIN[0] - 1, ORIGIN[1] - 1, ORIGIN[0] + 1, ORIGIN[1] + 1,
+    ] });
+    const { renderer } = fakeRenderer();
+    const emit = vi.fn();
+    const map = Object.assign(Object.create(AutkMap.prototype) as AutkMap, {
+      _layerManager: manager, _renderer: renderer, _workspaceCrs: 'EPSG:3395',
+      _mapEvents: { emit }, _tileErrorTimes: new WeakMap(), _terrainCredits: [],
+      _ui: { refreshLayerList: vi.fn(), setAttribution: vi.fn() }, requestRender: vi.fn(),
+    });
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      map.loadTiles('imagery', { source: SOURCE, maxTiles: 8 });
+      const layer = manager.searchByLayerId('imagery') as TileLayer;
+      layer.prepareRender(camera(2000));
+      const failed = requests.slice(0, 5);
+      expect(failed).toHaveLength(5);
+      for (const request of failed.slice(0, 3)) await request.fail(404);
+      expect(warn).toHaveBeenCalledTimes(3);
+      expect(emit).toHaveBeenCalledTimes(1);
+
+      clock.mockReturnValue(1100);
+      await failed[3]!.fail(404);
+      clock.mockReturnValue(1500);
+      await failed[4]!.fail(404);
+      expect(warn).toHaveBeenCalledTimes(3);
+      expect(emit).toHaveBeenCalledTimes(2);
+      expect(emit).toHaveBeenLastCalledWith(MapRuntimeEvent.LAYER_ERROR, {
+        layerId: 'imagery', message: expect.stringContaining(failed[3]!.url), permanent: true,
+      });
+    } finally {
+      manager.removeLayerById('imagery');
+      clock.mockRestore();
+      warn.mockRestore();
+    }
   });
 
   it('writes opacity through the render-state uniforms', () => {

@@ -22,6 +22,7 @@ import type { ColorRGB } from '@urban-toolkit/autk-core';
 import { Renderer } from './renderer';
 
 const COLORMAP_HEIGHT = 1;
+const COLOR_STOP_FLOATS = 8;
 
 /**
  * Base class for layer rendering pipelines.
@@ -58,6 +59,8 @@ export abstract class Pipeline {
 
     /** Colormap texture. */
     protected _cMapTexture!: GPUTexture;
+    private _colorMapSampler!: GPUSampler;
+    private _explicitStopsBuffer!: GPUBuffer;
 
     /** Flag uniform that enables thematic color mapping. */
     protected _useColorMap!: GPUBuffer;
@@ -68,7 +71,7 @@ export abstract class Pipeline {
     /** Opacity uniform buffer. */
     protected _opacity!: GPUBuffer;
 
-    /** Colormap domain parameters: [min, max, useNormalization, _pad]. */
+    /** Colormap domain parameters: [min, max, mapping mode, index count]. */
     protected _domainBuffer!: GPUBuffer;
 
     /** Render-state bind group shared by fragment shaders. */
@@ -211,13 +214,14 @@ export abstract class Pipeline {
             format: 'rgba8unorm',
         });
 
-        const cMapSampler = this._renderer.device.createSampler({
+        this._colorMapSampler = this._renderer.device.createSampler({
             label: 'Fixed color buffer',
             magFilter: 'linear',
             minFilter: 'linear',
             addressModeU: 'clamp-to-edge',
             addressModeV: 'clamp-to-edge',
         });
+        this._explicitStopsBuffer = this.createStopBuffer(COLOR_STOP_FLOATS * Float32Array.BYTES_PER_ELEMENT);
 
         this._opacity = this._renderer.device.createBuffer({
             label: 'Enable opacity on render',
@@ -278,9 +282,26 @@ export abstract class Pipeline {
                     visibility: GPUShaderStage.FRAGMENT,
                     buffer: {},
                 },
+                {
+                    binding: 9, // explicit color stops
+                    visibility: GPUShaderStage.FRAGMENT,
+                    buffer: { type: 'read-only-storage' },
+                },
             ],
         });
 
+        this.bindColorUniforms();
+    }
+
+    private createStopBuffer(size: number): GPUBuffer {
+        return this._renderer.device.createBuffer({
+            label: 'Explicit colormap stops',
+            size,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+    }
+
+    private bindColorUniforms(): void {
         this._renderInfoBindGroup = this._renderer.device.createBindGroup({
             layout: this._renderInfoBindGroupLayout,
             entries: [
@@ -306,7 +327,7 @@ export abstract class Pipeline {
                 },
                 {
                     binding: 5,
-                    resource: cMapSampler,
+                    resource: this._colorMapSampler,
                 },
                 {
                     binding: 6,
@@ -319,6 +340,10 @@ export abstract class Pipeline {
                 {
                     binding: 8,
                     resource: { buffer: this._invalidValueColorBuffer },
+                },
+                {
+                    binding: 9,
+                    resource: { buffer: this._explicitStopsBuffer },
                 },
             ],
         });
@@ -336,6 +361,14 @@ export abstract class Pipeline {
         return layer.layerRenderInfo.color ?? this._renderer.style.getColor(layer.layerInfo.typeLayer);
     }
 
+    protected useLayerColorAlpha(): boolean { return false; }
+
+    /** Resolves effective opacity for this render pass. */
+    protected resolveLayerOpacity(layer: Layer): number {
+        const info = layer.layerRenderInfo;
+        return info.opacity * (info.fillOpacity ?? 1);
+    }
+
     /**
      * Writes the current layer styling state into the shared render uniforms.
      *
@@ -345,6 +378,7 @@ export abstract class Pipeline {
     updateColorUniforms(layer: Layer): void {
         const { config, computedDomain } = layer.layerRenderInfo.colormap;
         const scale = config.interpolator ?? config;
+        const explicit = config.explicitStops;
 
         const isNumericDomain = Array.isArray(computedDomain)
             && computedDomain.length > 0
@@ -356,8 +390,9 @@ export abstract class Pipeline {
         const colors = {
             color: this.resolveLayerColor(layer),
             highlightColor: this._renderer.style.getHighlightColor(),
-            invalidValueColor: this._renderer.style.getInvalidValueColor(),
-            colorMap: ColorMap.getColorMap(
+            invalidValueColor: explicit?.fallback
+                ? ColorMap.hexToRgba(explicit.fallback) : this._renderer.style.getInvalidValueColor(),
+            colorMap: explicit ? undefined : ColorMap.getColorMap(
                 scale,
                 undefined,
                 ColorMap.getSamplingDomain(scale, computedDomain),
@@ -365,7 +400,7 @@ export abstract class Pipeline {
             useColorMap: Boolean(layer.layerRenderInfo.isColorMap),
             // Programmatic selection is independent of which layer receives pointer clicks.
             useHighlight: layer.supportsHighlight,
-            opacity: layer.layerRenderInfo.opacity,
+            opacity: this.resolveLayerOpacity(layer),
         };
 
         const min = isNumericDomain ? Number(computedDomain[0]) : 0;
@@ -375,7 +410,7 @@ export abstract class Pipeline {
         this._colorData[0] = colors.color.r;
         this._colorData[1] = colors.color.g;
         this._colorData[2] = colors.color.b;
-        this._colorData[3] = 1.0;
+        this._colorData[3] = this.useLayerColorAlpha() ? colors.color.alpha : 1.0;
 
         this._highlightColorData[0] = colors.highlightColor.r;
         this._highlightColorData[1] = colors.highlightColor.g;
@@ -387,29 +422,45 @@ export abstract class Pipeline {
         this._invalidValueColorData[0] = colors.invalidValueColor.r;
         this._invalidValueColorData[1] = colors.invalidValueColor.g;
         this._invalidValueColorData[2] = colors.invalidValueColor.b;
-        this._invalidValueColorData[3] = 1.0;
+        this._invalidValueColorData[3] = colors.invalidValueColor.alpha;
 
         this._useColorMapData[0] = colors.useColorMap ? 1.0 : 0.0;
         this._useHighlightData[0] = colors.useHighlight ? 1.0 : 0.0;
         this._opacityData[0] = colors.opacity;
         this._domainData[0] = min;
         this._domainData[1] = max;
-        this._domainData[2] = isNumericDomain ? 1.0 : (isCategoricalDomain ? 2.0 : 0.0);
-        this._domainData[3] = categoryCount;
+        this._domainData[2] = explicit ? (explicit.interpolation === 'step' ? 3 : 4)
+            : (isNumericDomain ? 1 : (isCategoricalDomain ? 2 : 0));
+        this._domainData[3] = explicit?.stops.length ?? categoryCount;
 
-        const colorMapTexture = new Uint8Array(colors.colorMap);
+        if (explicit) {
+            const stopData = new Float32Array(explicit.stops.length * COLOR_STOP_FLOATS);
+            for (const [index, { value, color }] of explicit.stops.entries()) {
+                const { r, g, b, alpha } = ColorMap.hexToRgba(color);
+                stopData.set([r / 255, g / 255, b / 255, alpha, value], index * COLOR_STOP_FLOATS);
+            }
+            if (stopData.byteLength > this._explicitStopsBuffer.size) {
+                const previous = this._explicitStopsBuffer;
+                this._explicitStopsBuffer = this.createStopBuffer(stopData.byteLength);
+                this.bindColorUniforms();
+                previous.destroy();
+            }
+            this._renderer.device.queue.writeBuffer(this._explicitStopsBuffer, 0, stopData);
+        }
 
         this._renderer.device.queue.writeBuffer(this._colorBuffer, 0, this._colorData);
         this._renderer.device.queue.writeBuffer(this._highlightColorBuffer, 0, this._highlightColorData);
         this._renderer.device.queue.writeBuffer(this._invalidValueColorBuffer, 0, this._invalidValueColorData);
         this._renderer.device.queue.writeBuffer(this._useHighlight, 0, this._useHighlightData);
         this._renderer.device.queue.writeBuffer(this._useColorMap, 0, this._useColorMapData);
-        this._renderer.device.queue.writeTexture(
-            { texture: this._cMapTexture },
-            colorMapTexture,
-            {},
-            { width: DEFAULT_COLORMAP_RESOLUTION, height: COLORMAP_HEIGHT },
-        );
+        if (colors.colorMap) {
+            this._renderer.device.queue.writeTexture(
+                { texture: this._cMapTexture },
+                new Uint8Array(colors.colorMap),
+                {},
+                { width: DEFAULT_COLORMAP_RESOLUTION, height: COLORMAP_HEIGHT },
+            );
+        }
         this._renderer.device.queue.writeBuffer(this._opacity, 0, this._opacityData);
         this._renderer.device.queue.writeBuffer(this._domainBuffer, 0, this._domainData);
     }
@@ -426,6 +477,7 @@ export abstract class Pipeline {
         this._colorBuffer?.destroy();
         this._highlightColorBuffer?.destroy();
         this._invalidValueColorBuffer?.destroy();
+        this._explicitStopsBuffer?.destroy();
         this._useColorMap?.destroy();
         this._useHighlight?.destroy();
         this._opacity?.destroy();

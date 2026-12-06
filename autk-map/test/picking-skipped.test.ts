@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { PipelineTrianglePicking } from '../src/pipeline-triangle-picking';
 
 /** The picking ids the pipeline would upload for a layer of two triangles, one per component. */
-function uploadedIds(skippedVertices: number[]) {
+function uploadedIds(skippedVertices: number[], opacity?: number[]) {
     const writes: Float32Array[] = [];
     const pipeline = Object.create(PipelineTrianglePicking.prototype) as any;
     pipeline._dimension = 2;
@@ -13,8 +13,9 @@ function uploadedIds(skippedVertices: number[]) {
     const layer = {
         position: new Float32Array(12),                        // six vertices
         indices: new Uint32Array([0, 1, 2, 3, 4, 5]),          // two triangles
-        components: [{ nTriangles: 1 }, { nTriangles: 2 }],   // cumulative: one triangle each
+        components: [{ nTriangles: 1, featureIndex: 4 }, { nTriangles: 2, featureIndex: 2 }], // one triangle each
         skippedVertices: new Float32Array(skippedVertices),
+        layerRenderInfo: { opacity: 1, featureStyle: opacity && { opacity } },
     };
     pipeline.updateVertexBuffers(layer);
     return writes[writes.length - 1]; // the object-id buffer is written last
@@ -42,6 +43,13 @@ describe('picking ids of skipped features', () => {
     it('leaves every feature as "no hit" when all are skipped', () => {
         const ids = uploadedIds([1, 1, 1, 1, 1, 1]);
         expect([...ids].every((value) => value === 0)).toBe(true);
+    });
+
+    it('leaves a feature with zero opacity as "no hit" by its source index', () => {
+        const visible = uploadedIds([0, 0, 0, 0, 0, 0]);
+        const ids = uploadedIds([0, 0, 0, 0, 0, 0], [1, 1, 0, 1, 1]);
+        for (const vertex of [0, 1, 2]) expect(idOf(ids, vertex)).toEqual(idOf(visible, vertex));
+        for (const vertex of [3, 4, 5]) expect(idOf(ids, vertex)).toEqual(noHit);
     });
 
     it('restores a feature that is no longer skipped', () => {

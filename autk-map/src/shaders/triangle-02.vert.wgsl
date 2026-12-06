@@ -3,7 +3,9 @@
 
 struct VSOut {
     @builtin(position) outPosition: vec4<f32>,
-    @location(0) outSkipped: f32
+    @location(0) outSkipped: f32,
+    @location(1) outFeatureOpacity: f32,
+    @location(2) outFeatureColor: vec4f,
  };
 
 @vertex
@@ -12,6 +14,8 @@ fn main(@location(0) inPosition: vec2f, @location(3) inSkipped: f32) -> VSOut {
 
     vsOut.outPosition = projection * modelView * vec4f(inPosition.x, inPosition.y, 0.0, 1);
     vsOut.outSkipped = inSkipped;
+    vsOut.outFeatureOpacity = 1.0;
+    vsOut.outFeatureColor = vec4f(-1.0);
 
     return vsOut;
 }

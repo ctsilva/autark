@@ -17,7 +17,9 @@ import rasterFragmentSource from './shaders/raster.frag.wgsl';
 import { Pipeline } from './pipeline';
 import { Renderer } from './renderer';
 import type { Layer } from './layer';
+import type { RasterColorProgram } from './raster-color-style';
 import type { TileFrame } from './tile-frame';
+import { TileLoadError } from './tile-loader';
 
 import { Camera, nextPowerOfTwo } from '@urban-toolkit/autk-core';
 
@@ -31,6 +33,8 @@ export interface TileTexture {
     width: number;
     /** Image height in pixels. */
     height: number;
+    /** Numeric texture layers, when this tile uses the band shader. */
+    bandLayers?: number;
 }
 
 /** Bytes per pixel of the `rgba8unorm` format tile textures use. */
@@ -44,6 +48,11 @@ export class PipelineTiles extends Pipeline {
     private _vertModule!: GPUShaderModule;
     private _fragModule!: GPUShaderModule;
     private _pipeline!: GPURenderPipeline;
+    private _bandPipeline?: {
+        pipeline: GPURenderPipeline;
+        layout: GPUBindGroupLayout;
+        stopBuffer: GPUBuffer;
+    };
 
     private _positionBuffer: GPUBuffer | null = null;
     private _texCoordBuffer: GPUBuffer | null = null;
@@ -59,7 +68,7 @@ export class PipelineTiles extends Pipeline {
      *
      * @param renderer - Renderer providing the device and canvas format.
      */
-    constructor(renderer: Renderer) {
+    constructor(renderer: Renderer, private readonly colorProgram?: RasterColorProgram) {
         super(renderer);
     }
 
@@ -76,7 +85,8 @@ export class PipelineTiles extends Pipeline {
         this.createColorUniformBindGroup();
         this.createCameraUniformBindGroup();
         this.createTileBindGroupLayout();
-        this.createPipeline();
+        this._pipeline = this.createPipeline(this._fragModule, this._tileBindGroupLayout);
+        if (this.colorProgram) this.buildBandPipeline(this.colorProgram);
         this.updateColorUniforms(layer);
     }
 
@@ -94,9 +104,15 @@ export class PipelineTiles extends Pipeline {
      */
     createTileTexture(bitmap: ImageBitmap): TileTexture {
         const device = this._renderer.device;
+        const { width, height } = bitmap;
+        const limit = device.limits.maxTextureDimension2D;
+        if (!(width > 0 && height > 0)) throw new TileLoadError('Raster image must have positive dimensions.', { permanent: true });
+        if (width > limit || height > limit) {
+            throw new TileLoadError(`Raster image ${width} × ${height} exceeds the WebGPU texture limit of ${limit} pixels per side.`, { permanent: true });
+        }
         const texture = device.createTexture({
             label: 'Tile texture',
-            size: { width: bitmap.width, height: bitmap.height },
+            size: { width, height },
             format: 'rgba8unorm',
             usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
         });
@@ -104,7 +120,7 @@ export class PipelineTiles extends Pipeline {
             device.queue.copyExternalImageToTexture(
                 { source: bitmap },
                 { texture, premultipliedAlpha: false },
-                { width: bitmap.width, height: bitmap.height },
+                { width, height },
             );
             const bindGroup = device.createBindGroup({
                 label: 'Tile bind group',
@@ -114,7 +130,42 @@ export class PipelineTiles extends Pipeline {
                     { binding: 1, resource: this._sampler },
                 ],
             });
-            return { texture, bindGroup, width: bitmap.width, height: bitmap.height };
+            return { texture, bindGroup, width, height };
+        } catch (error) {
+            texture.destroy();
+            throw error;
+        }
+    }
+
+    /** Uploads the numeric bands that the shader samples for this tile. */
+    createBandTexture(bands: readonly Float32Array[], width: number, height: number): TileTexture {
+        const device = this._renderer.device;
+        const program = this._bandPipeline;
+        if (!program) throw new Error('Raster band pipeline is unavailable.');
+        if (bands.length > device.limits.maxTextureArrayLayers || Math.max(width, height) > device.limits.maxTextureDimension2D) {
+            throw new Error('Raster band texture exceeds the device limits.');
+        }
+        const texture = device.createTexture({
+            label: 'Raster tile bands',
+            size: { width, height, depthOrArrayLayers: bands.length },
+            format: 'r32float',
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        try {
+            for (let z = 0; z < bands.length; z++) {
+                device.queue.writeTexture(
+                    { texture, origin: { z } }, bands[z]! as Float32Array<ArrayBuffer>, { bytesPerRow: width * 4 }, { width, height },
+                );
+            }
+            const bindGroup = device.createBindGroup({
+                label: 'Raster band tile bind group',
+                layout: program.layout,
+                entries: [
+                    { binding: 0, resource: texture.createView({ dimension: '2d-array' }) },
+                    { binding: 1, resource: { buffer: program.stopBuffer } },
+                ],
+            });
+            return { texture, bindGroup, width, height, bandLayers: bands.length };
         } catch (error) {
             texture.destroy();
             throw error;
@@ -132,7 +183,8 @@ export class PipelineTiles extends Pipeline {
         if (frame.draws.length === 0) return;
         this.uploadFrame(frame);
 
-        passEncoder.setPipeline(this._pipeline);
+        let active = this._pipeline;
+        passEncoder.setPipeline(active);
         this.updateCameraUniforms(camera);
         passEncoder.setVertexBuffer(0, this._positionBuffer!);
         passEncoder.setVertexBuffer(1, this._texCoordBuffer!);
@@ -141,6 +193,12 @@ export class PipelineTiles extends Pipeline {
         passEncoder.setBindGroup(1, this._cameraBindGroup);
 
         for (const draw of frame.draws) {
+            const pipeline = draw.ref.bandLayers !== undefined ? this._bandPipeline?.pipeline : this._pipeline;
+            if (!pipeline) continue;
+            if (active !== pipeline) {
+                passEncoder.setPipeline(pipeline);
+                active = pipeline;
+            }
             passEncoder.setBindGroup(2, draw.ref.bindGroup);
             passEncoder.drawIndexed(draw.indexCount, 1, draw.firstIndex, draw.baseVertex, 0);
         }
@@ -153,6 +211,8 @@ export class PipelineTiles extends Pipeline {
         this._positionBuffer?.destroy();
         this._texCoordBuffer?.destroy();
         this._indicesBuffer?.destroy();
+        this._bandPipeline?.stopBuffer.destroy();
+        this._bandPipeline = undefined;
         this._positionBuffer = this._texCoordBuffer = this._indicesBuffer = null;
         super.destroy();
     }
@@ -210,7 +270,32 @@ export class PipelineTiles extends Pipeline {
         });
     }
 
-    private createPipeline(): void {
+    private buildBandPipeline(program: RasterColorProgram): void {
+        const device = this._renderer.device;
+        const fragment = device.createShaderModule({ code: program.shader, label: 'Raster band style' });
+        const layout = device.createBindGroupLayout({
+            label: 'Raster band tile bind group layout',
+            entries: [
+                { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
+                { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+            ],
+        });
+        const pipeline = this.createPipeline(fragment, layout);
+        const stopBuffer = device.createBuffer({
+            label: 'Raster band color stops',
+            size: program.stops.byteLength,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        try {
+            device.queue.writeBuffer(stopBuffer, 0, program.stops);
+            this._bandPipeline = { pipeline, layout, stopBuffer };
+        } catch (error) {
+            stopBuffer.destroy();
+            throw error;
+        }
+    }
+
+    private createPipeline(fragmentModule: GPUShaderModule, tileLayout: GPUBindGroupLayout): GPURenderPipeline {
         const device = this._renderer.device;
         const vertex: GPUVertexState = {
             module: this._vertModule,
@@ -222,14 +307,14 @@ export class PipelineTiles extends Pipeline {
         };
         const blend: GPUBlendComponent = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' };
         const fragment: GPUFragmentState = {
-            module: this._fragModule,
+            module: fragmentModule,
             entryPoint: 'main',
             targets: [{ format: this._renderer.canvasFormat, blend: { color: blend, alpha: blend } }],
         };
         const layout = device.createPipelineLayout({
-            bindGroupLayouts: [this._renderInfoBindGroupLayout, this._cameraBindGroupLayout, this._tileBindGroupLayout],
+            bindGroupLayouts: [this._renderInfoBindGroupLayout, this._cameraBindGroupLayout, tileLayout],
         });
-        this._pipeline = device.createRenderPipeline({
+        return device.createRenderPipeline({
             label: 'Pipeline Tiles',
             layout,
             vertex,

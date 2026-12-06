@@ -264,7 +264,7 @@ export class TileHeightSource implements StreamingHeightSource {
         this.cacheLimit = Math.max(options.maxCachedTiles ?? DEFAULT_TERRAIN_CACHED_TILES, this.tileBound);
         this.store = new TileStore<DemTile>({
             source,
-            load: options.load ?? ((url, signal) => fetchDemTile(url, signal, source.encoding, source.tileSize)),
+            load: options.load ?? ((url, signal) => fetchDemTile(url, signal, source.encoding, source.tileSize, source.headers)),
             sizeOf: (tile) => tile.heights.byteLength,
             onChange: () => options.onChange?.(),
             onError: options.onError,

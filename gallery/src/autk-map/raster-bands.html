@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Autark — Style and inspect raster bands</title>
+    <link rel="stylesheet" href="../../example.css">
+</head>
+<body class="gallery-example">
+    <a class="skip-link" href="#main">Skip to example</a>
+    <header class="site-header">
+        <nav class="navigation" aria-label="Main navigation">
+            <a class="wordmark" href="../../index.html">Autark<span>Gallery</span></a>
+            <a class="guide-link" href="https://autarkjs.org/autk-map/">Map guide ↗</a>
+        </nav>
+    </header>
+    <main id="main" class="example-main">
+        <a class="back-link" href="../../index.html">← All examples</a>
+        <section class="introduction">
+            <p class="eyebrow">Imagery and terrain</p>
+            <h1>Style and inspect raster bands</h1>
+            <p class="description">The colors show a vegetation index calculated on the GPU from synthetic red and near-infrared bands. Click the map to read the original values.</p>
+        </section>
+        <section class="map-panel" aria-label="Synthetic vegetation index">
+            <div class="panel-header">
+                <h2>Vegetation index</h2>
+                <p class="map-status" role="status" data-example-status>Loading map…</p>
+            </div>
+            <div class="map-stage" aria-busy="true">
+                <canvas aria-label="Map of synthetic vegetation index values" aria-describedby="raster-values"></canvas>
+            </div>
+            <div class="panel-footer"><output id="raster-values" aria-live="polite">Click a colored pixel to inspect its bands.</output></div>
+        </section>
+    </main>
+    <script type="module" src="./raster-bands.ts"></script>
+</body>
+</html>

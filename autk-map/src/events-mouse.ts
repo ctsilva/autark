@@ -5,11 +5,9 @@
  * This module defines the `MouseEvents` class, which translates DOM pointer,
  * wheel, and double-click input into camera navigation and picking behavior
  * for an `AutkMap` instance. It coordinates drag state, pointer-position
- * tracking, and event binding so map interactions continue to work even when
- * listeners are attached at the document level.
+ * tracking, and pointer capture so drags continue outside the canvas.
  */
 
-import { MouseStatus } from './types-events';
 import { AutkMap } from './map';
 
 /**
@@ -20,19 +18,18 @@ import { AutkMap } from './map';
  * orbit-style rotation, scroll-wheel zooming, and forwarding double-click
  * positions to the currently pick-enabled layer.
  *
- * All drag-related listeners (`pointerdown`, `pointermove`, `pointerup`) are
- * registered on the document in capture phase during `bindEvents()`, before
- * any third-party script (e.g. Playwright's recorder) can be injected. This
- * guarantees our handlers fire first regardless of overlay elements or
- * injected capture listeners added later.
+ * Each map listens on its canvas and captures only pointers that start on it.
  */
 export class MouseEvents {
     /** Reference to the owning map instance. */
     private _map!: AutkMap;
     /** Last recorded pointer position in canvas-local CSS pixels. */
     private _lastPoint: number[];
-    /** Current pointer interaction state. */
-    private _status: MouseStatus;
+    /** Mouse or pen pointer currently dragging, separate from touch gestures. */
+    private _dragPointer: number | null = null;
+    private _dragMoved = false;
+    private _suppressClick = false;
+    private _wheelSettle: ReturnType<typeof setTimeout> | undefined;
     /** Active touch pointers keyed by pointer id, stored in canvas-local CSS pixels. */
     private _activePointers: Map<number, number[]> = new Map();
     /** Previous two-finger gesture center in canvas-local CSS pixels. */
@@ -49,11 +46,12 @@ export class MouseEvents {
     /** Bound pointercancel handler reference used for safe add/remove listener calls. */
     private _onPointerCancel: (e: PointerEvent) => void;
     /** Bound contextmenu handler reference used for safe add/remove listener calls. */
-    private _onContextMenu: (e: PointerEvent) => void;
+    private _onContextMenu: (e: MouseEvent) => void;
     /** Bound pointermove handler reference used for safe add/remove listener calls. */
     private _onPointerMove: (e: PointerEvent) => void;
     /** Bound double-click handler reference used for safe add/remove listener calls. */
     private _onDblClick: (e: MouseEvent) => void;
+    private _onClick: (e: MouseEvent) => void;
     /** Previous inline touch-action value restored during teardown. */
     private _previousTouchAction: string = '';
     /** Previous inline iOS touch callout value restored during teardown. */
@@ -71,7 +69,6 @@ export class MouseEvents {
     constructor(map: AutkMap) {
         this._map = map;
         this._lastPoint = [0, 0];
-        this._status = MouseStatus.IDLE;
 
         this._onWheel = this.mouseWheel.bind(this);
         this._onPointerDown = this.pointerDown.bind(this);
@@ -80,19 +77,13 @@ export class MouseEvents {
         this._onContextMenu = this.contextMenu.bind(this);
         this._onPointerMove = this.pointerMove.bind(this);
         this._onDblClick = this.mouseDoubleClick.bind(this);
+        this._onClick = this.mouseClick.bind(this);
     }
 
     /**
      * Attaches all pointer listeners.
      *
-     * Drag listeners are registered on the document in capture phase so they
-     * are added before Playwright's recorder (or any other injected script)
-     * and therefore fire first in the event propagation chain.
-     *
-     * Canvas-scoped listeners handle wheel, context-menu suppression, and
-     * double-click picking. Document-scoped listeners allow an active drag to
-     * continue receiving move and release events even when the pointer leaves
-     * the canvas bounds.
+     * Pointer capture keeps an active drag on the canvas through release or cancellation.
      *
      * @returns Attaches the bound event handlers to the canvas and document.
      */
@@ -103,17 +94,23 @@ export class MouseEvents {
         this._previousTouchAction = canvasStyle.touchAction;
         this._previousWebkitTouchCallout = canvasStyle.getPropertyValue('-webkit-touch-callout');
 
-        canvasStyle.touchAction = 'none';
+        this.updateTouchAction();
         canvasStyle.setProperty('-webkit-touch-callout', 'none');
 
         canvas.addEventListener('wheel', this._onWheel, { passive: false });
-        canvas.addEventListener('contextmenu', this._onContextMenu as any, false);
+        canvas.addEventListener('contextmenu', this._onContextMenu);
         canvas.addEventListener('dblclick', this._onDblClick, false);
+        canvas.addEventListener('click', this._onClick);
         canvas.addEventListener('pointerleave', this.onHoverLeave);
-        document.addEventListener('pointerdown', this._onPointerDown, { capture: true });
-        document.addEventListener('pointermove', this._onPointerMove, { capture: true });
-        document.addEventListener('pointerup',   this._onPointerUp,   { capture: true });
-        document.addEventListener('pointercancel', this._onPointerCancel, { capture: true });
+        canvas.addEventListener('pointerdown', this._onPointerDown);
+        canvas.addEventListener('pointermove', this._onPointerMove);
+        canvas.addEventListener('pointerup', this._onPointerUp);
+        canvas.addEventListener('pointercancel', this._onPointerCancel);
+        canvas.addEventListener('lostpointercapture', this._onPointerCancel);
+        const view = canvas.ownerDocument?.defaultView;
+        view?.addEventListener('pointerup', this._onOutsideRelease, true);
+        view?.addEventListener('pointercancel', this._onOutsideRelease, true);
+        view?.addEventListener('blur', this._onWindowBlur);
     }
 
     /**
@@ -123,7 +120,7 @@ export class MouseEvents {
      * handling and to release the listener references registered by
      * `bindEvents()`.
      *
-     * @returns Detaches the registered event handlers from the canvas and document.
+     * @returns Detaches the registered event handlers from the canvas.
      */
     destroyEvents(): void {
         const canvas = this._map.renderer.canvas;
@@ -133,71 +130,93 @@ export class MouseEvents {
         canvasStyle.setProperty('-webkit-touch-callout', this._previousWebkitTouchCallout);
 
         canvas.removeEventListener('wheel', this._onWheel);
-        canvas.removeEventListener('contextmenu', this._onContextMenu as any);
+        canvas.removeEventListener('contextmenu', this._onContextMenu);
         canvas.removeEventListener('dblclick', this._onDblClick);
+        canvas.removeEventListener('click', this._onClick);
         canvas.removeEventListener('pointerleave', this.onHoverLeave);
         this.endHover();
-        document.removeEventListener('pointerdown', this._onPointerDown, { capture: true });
-        document.removeEventListener('pointermove', this._onPointerMove, { capture: true });
-        document.removeEventListener('pointerup',   this._onPointerUp,   { capture: true });
-        document.removeEventListener('pointercancel', this._onPointerCancel, { capture: true });
+        canvas.removeEventListener('pointerdown', this._onPointerDown);
+        canvas.removeEventListener('pointermove', this._onPointerMove);
+        canvas.removeEventListener('pointerup', this._onPointerUp);
+        canvas.removeEventListener('pointercancel', this._onPointerCancel);
+        canvas.removeEventListener('lostpointercapture', this._onPointerCancel);
+        const view = canvas.ownerDocument?.defaultView;
+        view?.removeEventListener('pointerup', this._onOutsideRelease, true);
+        view?.removeEventListener('pointercancel', this._onOutsideRelease, true);
+        view?.removeEventListener('blur', this._onWindowBlur);
+        this.cancelNavigation();
     }
 
-    /**
-     * Suppresses the browser context menu over the map canvas.
-     *
-     * @param event Pointer event raised for the context-menu gesture.
-     * @returns Prevents the browser context menu from opening and stops further propagation.
-     */
-    contextMenu(event: PointerEvent): void {
+    private readonly _onOutsideRelease = (event: PointerEvent): void => {
+        if (event.target === this._map.canvas || this._map.canvas.hasPointerCapture?.(event.pointerId)) return;
+        this.finishPointer(event, false);
+    };
+
+    private readonly _onWindowBlur = (): void => {
+        this.cancelNavigation();
+    };
+
+    /** Suppresses the browser menu while allowing the host to handle the event. */
+    contextMenu(event: MouseEvent): void {
         event.preventDefault();
-        event.stopPropagation();
+    }
+
+    /** Restores the host's touch action while map navigation is disabled. */
+    updateTouchAction(): void {
+        this._map.canvas.style.touchAction = this._map.navigationEnabled ? 'none' : this._previousTouchAction;
+    }
+
+    /** Releases pointers when navigation is disabled or the map is destroyed. */
+    cancelNavigation(): void {
+        const canvas = this._map.canvas;
+        const pointers = [...this._activePointers.keys()];
+        if (this._dragPointer !== null) pointers.push(this._dragPointer);
+        this._dragPointer = null;
+        this._activePointers.clear();
+        this._clearGestureState();
+        for (const id of pointers) {
+            if (canvas.hasPointerCapture?.(id)) canvas.releasePointerCapture(id);
+        }
+        this.finishDrag();
+        if (this._wheelSettle !== undefined) {
+            clearTimeout(this._wheelSettle);
+            this._wheelSettle = undefined;
+        }
     }
 
     /**
      * Starts a drag when the pointer goes down over the canvas.
      *
-     * The canvas bounds check is necessary because this listener fires for
-     * all document `pointerdown` events. Clicking the canvas also gives it
-     * keyboard focus so canvas-scoped shortcuts become active. Only
-     * primary-button and middle-button presses over the map canvas begin a drag
-     * interaction.
+     * Primary-button and middle-button presses begin a drag and focus the canvas.
      *
      * @param event Pointer event raised on press.
      * @returns Records the drag start position and switches the interaction state to drag when the event targets the canvas.
      */
     pointerDown(event: PointerEvent): void {
         const canvas = this._map.renderer.canvas;
-        if (event.target !== canvas) return;
-
-        this._map.canvas.focus({ preventScroll: true });
-
+        this._suppressClick = false;
+        canvas.focus({ preventScroll: true });
         if (this._map.handleSelectionPointerDown?.(event)) return;
+        if (!this._map.navigationEnabled || (event.button !== 0 && event.button !== 1)) return;
+        const touch = event.pointerType === 'touch';
+        if (this._dragPointer !== null || (!touch && this._activePointers.size > 0)) return;
 
-        if (event.button === 0 || event.button === 1) {
-            if (event.pointerType === 'touch') this.endHover();
-            event.preventDefault();
-            event.stopPropagation();
+        event.preventDefault();
+        this._lastPoint = this._getPoint(event);
+        if (event.isTrusted) canvas.setPointerCapture(event.pointerId);
 
-            const point = this._getPoint(event);
-            this._lastPoint = point;
-            this._status = MouseStatus.DRAG;
-
-            if (event.pointerType === 'touch') {
-                this._activePointers.set(event.pointerId, point);
-                canvas.setPointerCapture?.(event.pointerId);
-                if (this._activePointers.size >= 2) {
-                    this._updateGestureState();
-                }
-            }
+        if (touch) {
+            this.endHover();
+            this._activePointers.set(event.pointerId, this._lastPoint);
+            if (this._activePointers.size >= 2) this._updateGestureState();
+        } else {
+            this._dragPointer = event.pointerId;
         }
     }
 
     /**
      * Applies camera pan or orbit while dragging.
      *
-     * If pointerdown was deferred (e.g. by Playwright's recorder), we detect
-     * drag start here by checking `event.buttons` while in the idle state.
      * During a drag, `Shift` + primary button rotates the camera by updating
      * yaw and pitch; all other supported drags translate the camera.
      *
@@ -210,7 +229,8 @@ export class MouseEvents {
     pointerMove(event: PointerEvent): void {
         if (this._map.handleSelectionPointerMove?.(event)) return;
 
-        if (event.pointerType === 'touch' && this._activePointers.has(event.pointerId)) {
+        const activeTouch = this._activePointers.has(event.pointerId);
+        if (activeTouch) {
             this._activePointers.set(event.pointerId, this._getPoint(event));
             if (this._activePointers.size >= 2) {
                 this._handleMultiTouchMove(event);
@@ -218,13 +238,7 @@ export class MouseEvents {
             }
         }
 
-        if (this._status === MouseStatus.IDLE && (event.buttons === 1 || event.buttons === 4)
-                && event.target === this._map.renderer.canvas) {
-            this._lastPoint = this._getPoint(event);
-            this._status = MouseStatus.DRAG;
-        }
-
-        if (this._status !== MouseStatus.DRAG) {
+        if (!activeTouch && event.pointerId !== this._dragPointer) {
             if (this._map.tracksHover && event.pointerType !== 'touch' && event.target === this._map.renderer.canvas) {
                 this.hoverPoint = [...this._getPoint(event), event.clientX, event.clientY];
                 if (this.hoverTimer === null) {
@@ -247,7 +261,6 @@ export class MouseEvents {
         const cssWidth = this._map.renderer.cssWidth;
         const cssHeight = this._map.renderer.cssHeight;
         event.preventDefault();
-        event.stopPropagation();
 
         const point = this._getPoint(event);
         const dx = -point[0] + this._lastPoint[0];
@@ -263,9 +276,8 @@ export class MouseEvents {
         }
 
         this._lastPoint = point;
-        if (event.pointerType === 'touch') {
-            this._activePointers.set(event.pointerId, point);
-        }
+        this._dragMoved = true;
+        this._map.notifyViewChange('user');
     }
 
     /**
@@ -277,13 +289,18 @@ export class MouseEvents {
      * @returns Resets the interaction state to idle and suppresses the handled release event.
      */
     pointerUp(event: PointerEvent): void {
-        const consumed = event.type === 'pointercancel'
+        const consumed = event.type === 'pointercancel' || event.type === 'lostpointercapture'
             ? this._map.handleSelectionPointerCancel?.(event)
             : this._map.handleSelectionPointerUp?.(event);
         if (consumed) return;
+        this.finishPointer(event);
+    }
 
+    private finishPointer(event: PointerEvent, preventDefault = true): void {
         const canvas = this._map.renderer.canvas;
         const wasTouchPointer = this._activePointers.delete(event.pointerId);
+        if (this._dragPointer === event.pointerId) this._dragPointer = null;
+        else if (!wasTouchPointer) return;
         if (canvas.hasPointerCapture?.(event.pointerId)) {
             canvas.releasePointerCapture(event.pointerId);
         }
@@ -294,22 +311,25 @@ export class MouseEvents {
             } else if (this._activePointers.size === 1) {
                 this._lastPoint = Array.from(this._activePointers.values())[0];
                 this._clearGestureState();
-                this._status = MouseStatus.DRAG;
             } else {
                 this._clearGestureState();
-                this._status = MouseStatus.IDLE;
             }
-
-            event.preventDefault();
-            event.stopPropagation();
-            return;
         }
+        if (preventDefault) event.preventDefault();
+        if (this._activePointers.size === 0) this.finishDrag();
+    }
 
-        if (this._status !== MouseStatus.DRAG) return;
+    private finishDrag(): void {
+        if (!this._dragMoved) return;
+        this._dragMoved = false;
+        this._suppressClick = true;
+        this._map.notifyViewSettled('user');
+    }
 
-        event.preventDefault();
-        event.stopPropagation();
-        this._status = MouseStatus.IDLE;
+    private mouseClick(event: MouseEvent): void {
+        if (this._suppressClick || event.button !== 0) return;
+        const [x, y] = this._getPoint(event);
+        this._map.notifyPointerClick(x, y);
     }
 
     /**
@@ -322,15 +342,21 @@ export class MouseEvents {
      * @returns Updates the camera zoom and suppresses the browser's default scroll handling.
      */
     mouseWheel(event: WheelEvent) {
+        if (!this._map.navigationEnabled) return;
         this.endHover();
         event.preventDefault();
-        event.stopPropagation();
 
         const [px, py] = this._getPoint(event);
         const x = px / this._map.renderer.cssWidth;
         const y = 1.0 - py / this._map.renderer.cssHeight;
 
         this._map.camera.zoom(event.deltaY * 0.01, x, y);
+        this._map.notifyViewChange('user');
+        clearTimeout(this._wheelSettle);
+        this._wheelSettle = setTimeout(() => {
+            this._wheelSettle = undefined;
+            this._map.notifyViewSettled('user');
+        }, 120);
     }
 
     /**
@@ -369,7 +395,6 @@ export class MouseEvents {
      */
     private _handleMultiTouchMove(event: PointerEvent): void {
         event.preventDefault();
-        event.stopPropagation();
 
         const gesture = this._getGesture();
         if (!gesture) return;
@@ -389,6 +414,8 @@ export class MouseEvents {
                 this._map.camera.yaw(centerDx / cssWidth);
                 this._map.camera.pitch(centerDy / cssHeight);
             }
+            this._dragMoved = true;
+            this._map.notifyViewChange('user');
         }
 
         this._lastGestureCenter = center;

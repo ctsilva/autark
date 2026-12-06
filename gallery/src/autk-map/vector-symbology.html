@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Autark — Style vector features</title>
+    <link rel="stylesheet" href="../../example.css">
+</head>
+<body class="gallery-example">
+    <a class="skip-link" href="#main">Skip to example</a>
+    <header class="site-header">
+        <nav class="navigation" aria-label="Main navigation">
+            <a class="wordmark" href="../../index.html">Autark<span>Gallery</span></a>
+        </nav>
+    </header>
+    <main id="main" class="example-main">
+        <a class="back-link" href="../../index.html">← All examples</a>
+        <section class="introduction">
+            <p class="eyebrow">Symbology</p>
+            <h1>Style vector features</h1>
+            <p class="description">Three sample buildings use their story counts for height and color. Zoom to compare the buildings with the fixed-size point symbols.</p>
+        </section>
+        <section class="map-panel">
+            <div class="panel-header">
+                <h2>Building heights</h2>
+                <p class="map-status" role="status" data-example-status>Loading map…</p>
+            </div>
+            <div class="map-stage" aria-busy="true">
+                <canvas aria-label="Three buildings colored by story count"></canvas>
+            </div>
+            <div class="panel-footer">
+                <label><input type="checkbox" id="wireframe"> Show wireframe</label>
+                <label><input type="checkbox" id="entrances" checked> Show entrances</label>
+            </div>
+        </section>
+    </main>
+    <script type="module" src="./vector-symbology.ts"></script>
+</body>
+</html>

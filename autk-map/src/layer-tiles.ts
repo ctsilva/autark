@@ -24,20 +24,29 @@ import { fetchTileImage } from './tile-loader';
 import { applyTileTheme } from './tile-theme';
 import { isSupportedCrs } from '@urban-toolkit/autk-core';
 import { selectAdaptiveTiles, selectTiles } from './tile-selection';
-import { tileKey, type TileIndex } from './tile-index';
+import { ancestorTile, lonLatToTileCoord, tileKey, type TileIndex } from './tile-index';
 import type { TerrainImageryDetail, TileSelectionOptions } from './tile-selection';
-import { resolveTileSource } from './tile-source';
-import type { ResolvedTileSource, TileSource } from './tile-source';
+import { resolveRasterTileSource } from './tile-source';
+import type {
+    CustomTileSource, RasterTileSource, ResolvedCustomTileSource, ResolvedRasterTileSource,
+    ResolvedTileSource, TileSource,
+} from './tile-source';
 import { TileStore } from './tile-store';
+import { locateTileSamples, sampleTileBands, type LocatedTileSamples, type RasterTileSample } from './raster-tile-samples';
+import { compileRasterColorStyle, rasterBandsForGpu, type RasterColorProgram, type RasterColorStyle } from './raster-color-style';
 
 /** Options for a {@link TileLayer}. */
-export interface TileLayerOptions extends TileSelectionOptions {
+export interface TileLayerOptions<Source extends RasterTileSource = TileSource> extends TileSelectionOptions {
     /** Where the tiles come from. */
-    source: TileSource;
+    source: Source;
     /** Coordinate system of the map. Defaults to `'EPSG:3395'`. */
     crs?: string;
     /** Tiles kept in memory. Defaults to 256. */
     maxCachedTiles?: number;
+    /** Soft byte limit for cached textures and raw bands. Custom sources default to 64 MiB. */
+    maxCachedBytes?: number;
+    /** Optional GPU treatment for tiles that supply raw samples. */
+    colorStyle?: RasterColorStyle;
 }
 
 /** A snapshot of what a {@link TileLayer} is doing. Reading it changes nothing and asks for no frame. */
@@ -68,7 +77,7 @@ export interface TileLayerStats {
     cachedTextures: number;
     /** Soft limit on the textures held. */
     cacheLimit: number;
-    /** Estimated size of the held textures: their pixels at 4 bytes each. Excludes driver overhead and other resources. */
+    /** Estimated GPU texture and retained raw sample bytes. Excludes driver overhead and other resources. */
     textureBytes: number;
     /** Load attempts started over the layer's lifetime, retries included. The browser may answer some from its HTTP cache, so this is not a count of network transfers. */
     requests: number;
@@ -81,7 +90,8 @@ export interface TileLayerStats {
 }
 
 const DEFAULT_CRS: string = DEFAULT_WORKSPACE_CRS;
-const MAX_REPORTED_ERRORS = 3;
+const MAX_LOGGED_ERRORS = 3;
+const DEFAULT_MAX_CACHED_BYTES = 64 * 1024 * 1024;
 
 /** What the last selection holds, kept for {@link TileLayerStats}. */
 interface SelectionSummary {
@@ -96,6 +106,10 @@ interface SelectionSummary {
 
 const NO_SELECTION: SelectionSummary = { zoom: null, wantedZoom: null, selected: 0, truncated: false, ready: 0, fallback: 0, missing: 0 };
 
+interface LoadedTileTexture extends TileTexture {
+    raw?: LocatedTileSamples;
+}
+
 const EMPTY_FRAME: TileFrame<TileTexture> = {
     positions: new Float32Array(0),
     texCoords: new Float32Array(0),
@@ -103,23 +117,27 @@ const EMPTY_FRAME: TileFrame<TileTexture> = {
     draws: [],
 };
 
-/** Layer that draws tiles from a {@link TileSource}. */
-export class TileLayer extends Layer {
-    private readonly _source: ResolvedTileSource;
+/** Layer that draws tiles from a {@link RasterTileSource}. */
+export class TileLayer<Source extends RasterTileSource = TileSource> extends Layer {
+    private readonly _source: ResolvedRasterTileSource;
     private readonly _crs: string;
-    private readonly _options: TileLayerOptions;
+    private readonly _options: TileLayerOptions<Source>;
     private readonly _getOrigin: () => readonly number[] | undefined;
+    private readonly _colorProgram?: RasterColorProgram;
+    private readonly _identifyLifetime = new AbortController();
 
     private _pipeline: PipelineTiles | null = null;
     private _renderer: Renderer | null = null;
-    private _store: TileStore<TileTexture> | null = null;
+    private _store: TileStore<LoadedTileTexture> | null = null;
     private _frame: TileFrame<TileTexture> = EMPTY_FRAME;
     private _underlayFrame: TileFrame<TileTexture> = EMPTY_FRAME;
     private _underlayPipeline: PipelineTiles | null = null;
     private _previousUnderlayTiles: readonly TileIndex[] = [];
-    private _reportedErrors = 0;
+    private _loggedErrors = 0;
+    private _onError?: (message: string, permanent: boolean) => void;
     private _selection: SelectionSummary = NO_SELECTION;
     private _previousAdaptiveTiles: readonly TileIndex[] = [];
+    private _sampleTiles: FrameTile<LoadedTileTexture>[] = [];
 
     /**
      * Creates a tile layer. GPU resources are created later, by {@link createPipeline}.
@@ -133,11 +151,11 @@ export class TileLayer extends Layer {
     constructor(
         layerInfo: LayerInfo,
         layerRenderInfo: LayerRenderInfo,
-        options: TileLayerOptions,
+        options: TileLayerOptions<Source>,
         getOrigin: () => readonly number[] | undefined,
     ) {
         super(layerInfo, layerRenderInfo);
-        this._source = resolveTileSource(options.source);
+        this._source = resolveRasterTileSource(options.source);
         this._crs = options.crs ?? DEFAULT_CRS;
         if (!isSupportedCrs(this._crs)) throw new Error(`Unsupported tile CRS: ${this._crs}.`);
         for (const name of ['maxCachedTiles', 'maxTiles'] as const) {
@@ -145,6 +163,9 @@ export class TileLayer extends Layer {
             if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) {
                 throw new Error(`Tile ${name} must be a positive integer.`);
             }
+        }
+        if (options.maxCachedBytes !== undefined && (!Number.isSafeInteger(options.maxCachedBytes) || options.maxCachedBytes < 0)) {
+            throw new Error('Tile maxCachedBytes must be a nonnegative integer.');
         }
         if (options.zoomBias !== undefined && !Number.isFinite(options.zoomBias)) throw new Error('Tile zoomBias must be finite.');
         if (options.maxDistanceInHeights !== undefined && (!Number.isFinite(options.maxDistanceInHeights) || options.maxDistanceInHeights <= 0)) {
@@ -155,10 +176,16 @@ export class TileLayer extends Layer {
         }
         this._options = options;
         this._getOrigin = getOrigin;
+        this._colorProgram = options.colorStyle && compileRasterColorStyle(options.colorStyle);
     }
 
     /** The resolved tile source. */
-    get source(): ResolvedTileSource {
+    get source(): Source extends CustomTileSource ? ResolvedCustomTileSource : ResolvedTileSource {
+        return this._source as Source extends CustomTileSource ? ResolvedCustomTileSource : ResolvedTileSource;
+    }
+
+    /** The resolved raster source for code that handles both URL and function sources. */
+    get rasterSource(): ResolvedRasterTileSource {
         return this._source;
     }
 
@@ -201,43 +228,59 @@ export class TileLayer extends Layer {
         return this._store ? this._store.pendingCount + this._store.inFlightCount : 0;
     }
 
+    /** @internal Receives tile failures while the layer is registered with a map. */
+    setErrorListener(listener: (message: string, permanent: boolean) => void): void {
+        this._onError = listener;
+    }
+
     override get supportsColorMap(): boolean { return false; }
 
     createPipeline(renderer: Renderer): void {
-        const pipeline = new PipelineTiles(renderer);
+        const pipeline = new PipelineTiles(renderer, this._colorProgram);
         this._renderer = renderer;
         this._pipeline = pipeline;
         pipeline.build(this);
 
-        this._store = new TileStore<TileTexture>({
+        this._store = new TileStore<LoadedTileTexture>({
             source: this._source,
             maxCachedTiles: this._options.maxCachedTiles,
-            load: async (url, signal) => {
-                let bitmap = await fetchTileImage(url, signal);
+            maxCachedBytes: this._options.maxCachedBytes ?? ('loadTile' in this._source ? DEFAULT_MAX_CACHED_BYTES : undefined),
+            load: async (url, signal, tile) => {
+                const result = 'loadTile' in this._source
+                    ? await this._source.loadTile(tile.z, tile.x, tile.y, signal)
+                    : await fetchTileImage(url, signal, undefined, this._source.headers);
+                if (result === null) return null;
+                let bitmap = 'image' in result ? result.image : result;
                 try {
                     // A tile cancelled while it downloaded must not cost a texture.
                     signal.throwIfAborted();
+                    const raw = 'image' in result && result.raw ? locateTileSamples(tile, result.raw) : undefined;
+                    if (raw && this._colorProgram) {
+                        const bands = rasterBandsForGpu(tile, raw, this._colorProgram.bands);
+                        return { ...pipeline.createBandTexture(bands, raw.width, raw.height), raw };
+                    }
                     if (this._source.theme && this._source.theme !== 'original') {
                         const themed = applyTileTheme(bitmap, this._source.theme);
                         bitmap.close();
                         bitmap = themed;
                     }
-                    return pipeline.createTileTexture(bitmap);
+                    return { ...pipeline.createTileTexture(bitmap), raw };
                 } finally {
                     bitmap.close();
                 }
             },
             dispose: (value) => value.texture.destroy(),
-            sizeOf: (value) => value.width * value.height * TILE_TEXTURE_BYTES_PER_PIXEL,
+            sizeOf: (value) => value.width * value.height * (value.bandLayers ?? 1) * TILE_TEXTURE_BYTES_PER_PIXEL
+                + (value.raw?.bands.reduce((sum, band) => sum + band.byteLength, 0) ?? 0),
             onChange: () => this.makeLayerDataDirty(),
             onError: (tile, error, permanent) => {
-                if (this._reportedErrors >= MAX_REPORTED_ERRORS) return;
-                this._reportedErrors++;
                 const reason = error instanceof Error ? error.message : String(error);
-                console.warn(
-                    `Tile layer '${this._layerInfo.id}': tile ${tile.z}/${tile.x}/${tile.y} ${permanent ? 'is unavailable' : 'failed to load'}: ${reason}`
-                    + (this._reportedErrors === MAX_REPORTED_ERRORS ? ' (further tile errors are not reported)' : ''),
-                );
+                const message = `Tile layer '${this._layerInfo.id}': tile ${tile.z}/${tile.x}/${tile.y} ${permanent ? 'is unavailable' : 'failed to load'}: ${reason}`;
+                if (this._loggedErrors < MAX_LOGGED_ERRORS) {
+                    this._loggedErrors++;
+                    console.warn(message + (this._loggedErrors === MAX_LOGGED_ERRORS ? ' (further tile errors are omitted from the console)' : ''));
+                }
+                this._onError?.(message, permanent);
             },
         });
     }
@@ -259,6 +302,7 @@ export class TileLayer extends Layer {
         this._frame = this._underlayFrame = EMPTY_FRAME;
         this._selection = NO_SELECTION;
         this._previousAdaptiveTiles = this._previousUnderlayTiles = [];
+        this._sampleTiles = [];
         this._store?.update([]);
         this._store?.endFrame();
     }
@@ -266,6 +310,7 @@ export class TileLayer extends Layer {
     override prepareRender(camera: Camera, targetViewport?: readonly [number, number], terrain?: TerrainImageryDetail): void {
         this._frame = this._underlayFrame = EMPTY_FRAME;
         this._selection = NO_SELECTION;
+        this._sampleTiles = [];
         const store = this._store;
         const origin = this._getOrigin();
         if (!store || !origin || origin.length < 2) return;
@@ -291,7 +336,7 @@ export class TileLayer extends Layer {
         ].map(tile => [tileKey('', tile), tile]));
         store.update([...wanted.values()]);
 
-        const items = new Map<string, FrameTile<TileTexture>>();
+        const items = new Map<string, FrameTile<LoadedTileTexture>>();
         let ready = 0;
         let fallbackCount = 0;
         for (const [key, tile] of wanted) {
@@ -316,9 +361,48 @@ export class TileLayer extends Layer {
             fallback: fallbackCount,
             missing: wanted.size - ready - fallbackCount,
         };
-        if (selection) this._frame = buildTileFrame(selection.tiles.flatMap(tile => items.get(tileKey('', tile)) ?? []), this._crs, view.origin);
-        if (underlay) this._underlayFrame = buildTileFrame(underlay.tiles.flatMap(tile => items.get(tileKey('', tile)) ?? []), this._crs, view.origin);
+        const frames = (tiles: readonly TileIndex[]) => tiles.flatMap(tile => items.get(tileKey('', tile)) ?? []);
+        const mainItems = selection ? frames(selection.tiles) : [];
+        const underlayItems = underlay ? frames(underlay.tiles) : [];
+        this._sampleTiles = (underlayItems.length ? [...mainItems, ...underlayItems] : mainItems).filter(item => item.ref.raw !== undefined);
+        if (selection) this._frame = buildTileFrame(mainItems, this._crs, view.origin, this._source.bounds);
+        if (underlay) this._underlayFrame = buildTileFrame(underlayItems, this._crs, view.origin, this._source.bounds);
         store.endFrame();
+    }
+
+    /** Reads the original values of the best visible tile at the given longitude and latitude. */
+    sampleAt(longitude: number, latitude: number): RasterTileSample | null {
+        if (!this.canSample(longitude, latitude)) return null;
+        let best: RasterTileSample | null = null;
+        for (const { tile, ref, levels } of this._sampleTiles) {
+            const { x, y } = lonLatToTileCoord(longitude, latitude, tile.z);
+            if (x < tile.x || x > tile.x + 1 || y < tile.y || y > tile.y + 1) continue;
+            const sampledTile = levels ? ancestorTile(tile, levels) : tile;
+            if (sampledTile && (!best || sampledTile.z > best.tile.z)) {
+                best = sampleTileBands(sampledTile, ref.raw!, longitude, latitude) ?? best;
+            }
+        }
+        return best;
+    }
+
+    /** Queries native samples when available, including when the display uses a coarser overview. */
+    async identifyAt(longitude: number, latitude: number, signal?: AbortSignal): Promise<readonly (number | null)[] | null> {
+        if (!this.canSample(longitude, latitude)) return null;
+        const lifetime = this._identifyLifetime.signal;
+        const request = signal ? AbortSignal.any([lifetime, signal]) : lifetime;
+        request.throwIfAborted();
+        if (!('loadTile' in this._source) || !this._source.identify) return this.sampleAt(longitude, latitude)?.values ?? null;
+        const values = await this._source.identify(longitude, latitude, request);
+        request.throwIfAborted();
+        return this.canSample(longitude, latitude) ? values : null;
+    }
+
+    private canSample(longitude: number, latitude: number): boolean {
+        if (this.layerRenderInfo.isSkip || !Number.isFinite(longitude) || !Number.isFinite(latitude)) return false;
+        if (!this._source.bounds) return true;
+        const [west, south, east, north] = this._source.bounds;
+        const inLongitude = west < east ? longitude >= west && longitude <= east : longitude >= west || longitude <= east;
+        return inLongitude && latitude >= south && latitude <= north;
     }
 
     renderPass(camera: Camera, passEncoder: GPURenderPassEncoder): void {
@@ -338,7 +422,7 @@ export class TileLayer extends Layer {
     renderTerrainUnderlay(camera: Camera, passEncoder: GPURenderPassEncoder): void {
         if (!this._renderer || !this._underlayFrame.draws.length) return;
         if (!this._underlayPipeline) {
-            const pipeline = new PipelineTiles(this._renderer);
+            const pipeline = new PipelineTiles(this._renderer, this._colorProgram);
             try { pipeline.build(this); }
             catch (error) { pipeline.destroy(); throw error; }
             this._underlayPipeline = pipeline;
@@ -347,9 +431,11 @@ export class TileLayer extends Layer {
     }
 
     override destroy(): void {
+        this._identifyLifetime.abort();
         this._store?.destroy();
         this._store = null;
         this._frame = this._underlayFrame = EMPTY_FRAME;
+        this._sampleTiles = [];
         this._underlayPipeline?.destroy();
         this._underlayPipeline = null;
         this._pipeline?.destroy();

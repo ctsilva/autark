@@ -26,8 +26,10 @@ export async function runWebGpuCases() {
     let ui: AutkMapUi;
     const map = {
         canvas,
+        selectionTool: 'none',
         layerManager: { layers, searchByLayerId: (id: string) => layers.find(layer => layer.layerInfo.id === id) },
-        updateRenderInfo: (id: string, { renderInfo }: { renderInfo: Partial<LayerRenderInfo> }) => {
+        updateRenderInfo: (id: string, patch: { renderInfo: Partial<LayerRenderInfo> } | Partial<LayerRenderInfo>) => {
+            const renderInfo = 'renderInfo' in patch ? patch.renderInfo : patch;
             const layer = layers.find(candidate => candidate.layerInfo.id === id)!;
             Object.assign(layer.layerRenderInfo, renderInfo);
             if ('isColorMap' in renderInfo) ui.refreshLegend(layer);
@@ -37,12 +39,12 @@ export async function runWebGpuCases() {
     ui = new AutkMapUi(map);
     const assert = (value: boolean, message: string) => { if (!value) throw new Error(message); };
     const button = (id: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="Show legend for ${id}"]`)!;
-    const selected = () => [...host.querySelectorAll('button[aria-pressed="true"]')];
+    const selected = () => [...host.querySelectorAll('button[aria-label^="Show legend for "][aria-pressed="true"]')];
     try {
         ui.buildUi();
         ui.refreshLegend(layers[0]);
-        host.querySelector<HTMLElement>('#autkMapUi')!.click();
-        const legend = host.querySelector<HTMLElement>('#autkMapLegend')!;
+        host.querySelector<HTMLElement>('[id^="autkMapUi-"]')!.click();
+        const legend = host.querySelector<HTMLElement>('[id^="autkMapLegend-"]')!;
         assert(selected().length === 1 && button('lines').getAttribute('aria-pressed') === 'true', 'Only the visible legend can have an active button');
         button('stations').click();
         assert(selected().length === 1 && ui.activeLayer === layers[1], 'Selecting a legend must deselect the previous one');

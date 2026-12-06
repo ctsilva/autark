@@ -1,15 +1,12 @@
 import type { FeatureCollection } from 'geojson';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PolylineBuilder, ColorMapDomainStrategy, ColorMapInterpolator } from '@urban-toolkit/autk-core';
+import { Camera, PolylineBuilder, ColorMapDomainStrategy, ColorMapInterpolator } from '@urban-toolkit/autk-core';
 import { PolylineLayer } from '../src/layer-polyline';
 import { PipelinePolyline } from '../src/pipeline-polyline';
-import { MapStyle } from '../src/map-style';
+import { DEFAULT_LINE_WIDTH } from '../src/types-layers';
+import { mockVectorPass, mockVectorRenderer, stubGpuConstants } from './mock-vector-renderer';
 
-beforeEach(() => {
-    vi.stubGlobal('GPUBufferUsage', { VERTEX: 1, INDEX: 2, COPY_DST: 4, UNIFORM: 8, STORAGE: 16 });
-    vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2 });
-    vi.stubGlobal('GPUTextureUsage', { TEXTURE_BINDING: 1, COPY_DST: 2 });
-});
+beforeEach(stubGpuConstants);
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 function fixture() {
@@ -23,20 +20,7 @@ function fixture() {
         colormap: { config: { interpolator: ColorMapInterpolator.SEQ_REDS, domainSpec: { type: ColorMapDomainStrategy.MIN_MAX } } },
     }, { geometry: data.geometry, components: data.components, polylineAttributes: data.attributes,
         thematic: [{ value: 2, valid: 1 }, { value: 5, valid: 1 }] });
-    const uploads: Array<{ label: string; data: number[] }> = [];
-    const device = {
-        createBuffer: vi.fn(descriptor => ({ ...descriptor, destroy: vi.fn() })),
-        createShaderModule: vi.fn(descriptor => descriptor),
-        createBindGroupLayout: vi.fn(descriptor => descriptor),
-        createBindGroup: vi.fn(descriptor => descriptor),
-        createPipelineLayout: vi.fn(descriptor => descriptor),
-        createRenderPipeline: vi.fn(descriptor => descriptor),
-        createSampler: vi.fn(() => ({})),
-        createTexture: vi.fn(() => ({ createView: () => ({}), destroy: vi.fn() })),
-        queue: { writeBuffer: vi.fn((buffer, _offset, data) => uploads.push({ label: buffer.label, data: Array.from(data) })), writeTexture: vi.fn() },
-    };
-    const renderer = { device, style: new MapStyle(), canvasFormat: 'bgra8unorm', sampleCount: 4 } as any;
-    return { layer, device, renderer, uploads };
+    return { layer, ...mockVectorRenderer() };
 }
 
 describe('shader-expanded polyline GPU boundary', () => {
@@ -49,8 +33,13 @@ describe('shader-expanded polyline GPU boundary', () => {
         expect(expansion(visible.vertex.module.code)).toBe(expansion(picking.vertex.module.code));
         expect(visible.vertex.module.code).toMatch(/denominator\s*>=\s*0\.25/);
         expect(picking.fragment.module.code).toContain('discard');
-        expect(visible.vertex.buffers.map((buffer: GPUVertexBufferLayout) => buffer.arrayStride)).toEqual([8, 4, 16]);
-        expect(picking.vertex.buffers.map((buffer: GPUVertexBufferLayout) => buffer.arrayStride)).toEqual([8, 4, 16]);
+        for (const pipeline of [visible, picking]) {
+            const buffers: GPUVertexBufferLayout[] = pipeline.vertex.buffers;
+            const stride = (location: number) => buffers.find(buffer =>
+                Array.from(buffer.attributes).some(attribute => attribute.shaderLocation === location))?.arrayStride;
+            expect([stride(0), stride(4), stride(5)]).toEqual([8, 4, 16]);
+            expect(stride(9)).toBe(0); // Constant default style is shared by every vertex.
+        }
         expect(visible.layout.bindGroupLayouts[2].entries[1].buffer.type).toBe('read-only-storage');
         expect(visible.multisample.count).toBe(4);
         expect(picking.multisample.count).toBe(1);
@@ -63,18 +52,21 @@ describe('shader-expanded polyline GPU boundary', () => {
         const { layer, renderer, uploads } = fixture();
         const visible = new PipelinePolyline(renderer);
         const picking = new PipelinePolyline(renderer, true);
+        const camera = new Camera();
+        const pass = mockVectorPass() as unknown as GPURenderPassEncoder;
         visible.build(layer);
         picking.build(layer);
         const defaultWidths = uploads.find(upload => upload.label === 'Polyline default widths')!.data;
         expect(defaultWidths).toEqual([...Array(10).fill(20), ...Array(10).fill(7)]);
         uploads.length = 0;
         layer.updateLayerRenderInfo({ polylinesWidth: 12 });
-        visible.updateWidth(layer);
-        picking.updateWidth(layer);
-        expect(uploads).toEqual([
-            { label: 'Polyline width override', data: [12] },
-            { label: 'Polyline width override', data: [12] },
+        picking.renderPass(camera, pass);
+        visible.renderPass(camera, pass);
+        const writes = uploads.filter(upload => !upload.label.includes('matrix'));
+        expect(writes.map(({ label, data }) => [label, data[0]])).toEqual([
+            ['Polyline width override', 12], ['Polyline width override', 12],
         ]);
+        expect(pass.drawIndexed).toHaveBeenCalledTimes(2);
     });
 
     it('uses the centralized generic width when no width is supplied to the renderer', () => {
@@ -83,10 +75,10 @@ describe('shader-expanded polyline GPU boundary', () => {
         layer.updateLayerRenderInfo({ polylinesWidthByComponent: undefined });
         const pipeline = new PipelinePolyline(renderer);
         pipeline.build(layer);
-        expect(uploads.find(upload => upload.label === 'Polyline default widths')!.data).toEqual(Array(20).fill(12));
+        expect(uploads.find(upload => upload.label === 'Polyline default widths')!.data).toEqual(Array(20).fill(DEFAULT_LINE_WIDTH));
         layer.updateLayerRenderInfo({ polylinesWidth: 24 });
-        pipeline.updateWidth(layer);
-        expect(uploads.at(-1)).toEqual({ label: 'Polyline width override', data: [24] });
+        pipeline.renderPass(new Camera(), mockVectorPass() as unknown as GPURenderPassEncoder);
+        expect(uploads.findLast(upload => upload.label === 'Polyline width override')?.data[0]).toBe(24);
     });
 
     it('reads the hover mask once per visible upload and never for picking', () => {

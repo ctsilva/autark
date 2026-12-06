@@ -53,8 +53,8 @@ export function isPermanentStatus(status: number): boolean {
  * @returns The decoded image.
  * @throws {TileLoadError} For a non-success status or an undecodable image.
  */
-export async function fetchTileImage(url: string, signal: AbortSignal, options?: ImageBitmapOptions): Promise<ImageBitmap> {
-    const response = await fetch(url, { signal, mode: 'cors', credentials: 'omit' });
+export async function fetchTileImage(url: string, signal: AbortSignal, options?: ImageBitmapOptions, headers?: HeadersInit): Promise<ImageBitmap> {
+    const response = await fetch(url, { signal, mode: 'cors', credentials: 'omit', ...(headers === undefined ? {} : { headers }) });
     if (!response.ok) {
         throw new TileLoadError(`Tile request failed with status ${response.status}: ${url}`, {
             status: response.status,
@@ -71,8 +71,11 @@ export async function fetchTileImage(url: string, signal: AbortSignal, options?:
 
 /** Options for a {@link TileLoader}. */
 export interface TileLoaderOptions<T> {
-    /** Loads one tile. It should reject with an `AbortError` when `signal` aborts. */
-    load: (url: string, signal: AbortSignal) => Promise<T>;
+    /**
+     * Loads one tile and observes cancellation through `signal`. Call `finishNetworkRead`
+     * before post-download work with its own timeout.
+     */
+    load: (url: string, signal: AbortSignal, key: string, finishNetworkRead: () => void) => Promise<T>;
     /** A tile loaded. */
     onLoaded: (key: string, value: T) => void;
     /** A tile failed for good, after any retries. */
@@ -87,7 +90,7 @@ export interface TileLoaderOptions<T> {
     maxRetries?: number;
     /** Delay before the first retry in ms, doubled for each further one. Defaults to 500. */
     retryDelayMs?: number;
-    /** Gives up on a request after this many ms and treats it as a transient failure. Defaults to 15000. */
+    /** Times out the request through `finishNetworkRead` or load completion. Defaults to 15000 ms. */
     timeoutMs?: number;
 }
 
@@ -235,14 +238,20 @@ export class TileLoader<T> {
         this.active++;
 
         let timedOut = false;
-        task.timer = setTimeout(() => {
+        const timeout = setTimeout(() => {
             timedOut = true;
             controller.abort();
         }, this.timeoutMs);
+        task.timer = timeout;
+        const finishNetworkRead = () => {
+            clearTimeout(timeout);
+            if (task.timer === timeout) task.timer = undefined;
+            controller.signal.throwIfAborted();
+        };
 
         let promise: Promise<T>;
         try {
-            promise = this.options.load(task.url, controller.signal);
+            promise = this.options.load(task.url, controller.signal, task.key, finishNetworkRead);
         } catch (error) {
             promise = Promise.reject(error);
         }

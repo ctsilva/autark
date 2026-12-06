@@ -55,6 +55,17 @@ describe('numbers colored by a categorical color map', () => {
       .toEqual(colorByCluster(['h', 'a', 'g', 'b'], ColorMapInterpolator.CAT_TABLEAU10).values);
   });
 
+  it('keeps numeric strings and mixed text as authored labels for explicit categorical palettes', () => {
+    expect(colorByCluster(['075', 75, '1.0', 1, 'road', '075'], ColorMapInterpolator.CAT_TABLEAU10, {
+      type: 'categorical', domainSpec: { type: ColorMapDomainStrategy.MIN_MAX },
+      colors: ['#ff0000', '#00ff00', '#0000ff', '#ff00ff', '#00ffff'],
+    })).toEqual({
+      labels: ['075', '75', '1.0', '1', 'road'],
+      values: [0, 1, 2, 3, 4, 0],
+      valid: [1, 1, 1, 1, 1, 1],
+    });
+  });
+
   it('maps numeric codes to the same short palette as scalar rasters and flags unknown codes', () => {
     const interpolator = ColorMapInterpolator.CAT_TABLEAU10;
     const colors = ['#ff0000', '#0000ff'] as const;

@@ -26,6 +26,8 @@ export class Renderer {
     private static readonly PICK_READBACK_BYTES_PER_ROW = 256;
     private static readonly PICK_READBACK_BUFFER_COUNT = 2;
     private static _sharedDevicePromise: Promise<GPUDevice | null> | null = null;
+    private static readonly _lostDevices = new WeakMap<GPUDevice, GPUDeviceLostInfo>();
+    private static readonly _deviceLossListeners = new WeakMap<GPUDevice, Set<(info: GPUDeviceLostInfo) => void>>();
     /** HTML canvas used as the backing render surface. */
     protected _canvas: HTMLCanvasElement;
 
@@ -190,9 +192,32 @@ export class Renderer {
         return this._context;
     }
 
+    /** Whether this renderer finished setting up its canvas and its device is still available. */
+    get isInitialized(): boolean {
+        return this._isInitialized && !Renderer._lostDevices.has(this._device);
+    }
+
     /** Logical GPU device. */
     get device(): GPUDevice {
         return this._device;
+    }
+
+    /** Subscribes to loss of the current shared device. */
+    onDeviceLost(listener: (info: GPUDeviceLostInfo) => void): () => void {
+        const device = this._device;
+        if (!device) return () => {};
+        const loss = Renderer._lostDevices.get(device);
+        if (loss) {
+            listener(loss);
+            return () => {};
+        }
+        let listeners = Renderer._deviceLossListeners.get(device);
+        if (!listeners) {
+            listeners = new Set();
+            Renderer._deviceLossListeners.set(device, listeners);
+        }
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
     }
 
     /** Main color attachment used by the primary render pass. */
@@ -260,16 +285,20 @@ export class Renderer {
      * @throws Never throws. Failures log to console and leave the renderer uninitialized.
      */
     async init(): Promise<void> {
+        this._isInitialized = false;
         const api = await this.initWebGPU();
 
         if (api) {
             this.configureContext();
+            if (!this._context) {
+                console.error('Renderer initialization failed: the canvas has no WebGPU context.');
+                return;
+            }
             this.configureFrameBuffer();
             this.configureDepthBuffer();
             this.configurePickingBuffer();
             this._isInitialized = true;
         } else {
-            this._isInitialized = false;
             console.error('Renderer initialization failed: WebGPU is not available.');
         }
     }
@@ -294,9 +323,16 @@ export class Renderer {
                     const adapter = await entry.requestAdapter();
                     if (adapter === null) return null;
                     const device = await adapter.requestDevice();
-                    device.lost?.then(() => {
+                    device.lost?.then(info => {
+                        Renderer._lostDevices.set(device, info);
                         if (Renderer._sharedDevicePromise === pending) {
                             Renderer._sharedDevicePromise = null;
+                        }
+                        const listeners = Renderer._deviceLossListeners.get(device);
+                        Renderer._deviceLossListeners.delete(device);
+                        for (const listener of listeners ?? []) {
+                            try { listener(info); }
+                            catch (error) { console.error('Autark device-loss listener failed:', error); }
                         }
                     });
                     return device;
@@ -950,6 +986,48 @@ export class Renderer {
                 slot.buffer.unmap();
             }
             slot.busy = false;
+        }
+    }
+
+    /** Copies a CSS-pixel picking window from the current pass and returns its distinct component IDs. */
+    async readPickingWindow(x: number, y: number, tolerance: number): Promise<number[]> {
+        const [left, top] = this.toPixelCoordinates(x - tolerance, y - tolerance);
+        const [right, bottom] = this.toPixelCoordinates(x + tolerance, y + tolerance);
+        const width = right - left + 1;
+        const height = bottom - top + 1;
+        const alignment = Renderer.PICK_READBACK_BYTES_PER_ROW;
+        const bytesPerRow = Math.ceil(width * 4 / alignment) * alignment;
+        const size = bytesPerRow * height;
+        if (size > this._device.limits.maxBufferSize) {
+            this.finish();
+            throw new Error('Picking window exceeds the device readback limit.');
+        }
+        const buffer = this._device.createBuffer({
+            label: 'Picking window readback',
+            size,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        try {
+            this._beginFrame();
+            this.commandEncoder.copyTextureToBuffer(
+                { texture: this._pickingTexture, origin: { x: left, y: top } },
+                { buffer, bytesPerRow },
+                { width, height, depthOrArrayLayers: 1 },
+            );
+            this.finish();
+            await buffer.mapAsync(GPUMapMode.READ);
+            const bytes = new Uint8Array(buffer.getMappedRange());
+            const ids = new Set<number>();
+            for (let row = 0; row < height; row++) {
+                const end = row * bytesPerRow + width * 4;
+                for (let offset = row * bytesPerRow; offset < end; offset += 4) {
+                    const id = this._decodeColorToId(bytes[offset], bytes[offset + 1], bytes[offset + 2]);
+                    if (id >= 0) ids.add(id);
+                }
+            }
+            return [...ids];
+        } finally {
+            buffer.destroy();
         }
     }
 

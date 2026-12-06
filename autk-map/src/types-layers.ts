@@ -46,9 +46,17 @@ export interface LayerColormap {
 
 /** Mutable render state associated with a layer. */
 export interface LayerRenderInfo {
-    /** Point radius in local planar units. Defaults to DEFAULT_POINT_SIZE (64); camera transforms provide all zoom scaling. */
+    /** Optional overrides indexed by source feature in the layer's collection. */
+    featureStyle?: LayerFeatureStyle;
+    /** Units for point radius and line width. Defaults to local planar meters. */
+    sizeUnits?: 'meters' | 'pixels';
+    /** Point radius. Defaults to DEFAULT_POINT_SIZE (64). */
     pointSize?: number;
-    /** Full polyline/road width in local planar units. Defaults to DEFAULT_LINE_WIDTH (12) for polylines; overrides road category widths when set. */
+    /** Full circular point outline width in CSS pixels. Defaults to zero. */
+    pointStrokeWidth?: number;
+    /** An optional image-backed symbol for every point in the layer. */
+    pointMarker?: PointMarkerStyle;
+    /** Full polyline/road width. Defaults to DEFAULT_LINE_WIDTH (12) for polylines; overrides road category widths when set. */
     polylinesWidth?: number;
     /** Default full widths per component, used for OSM road styling when polylinesWidth is omitted. */
     polylinesWidthByComponent?: Float32Array;
@@ -58,12 +66,26 @@ export interface LayerRenderInfo {
     strokeColor?: ColorRGB;
     /** Draws available polygon borders unless false. Can be toggled through updateRenderInfo without rebuilding geometry. */
     showBorders?: boolean;
+    /** Units for polygon border widths. Defaults to CSS pixels. */
+    borderUnits?: 'meters' | 'pixels';
+    /** Full polygon outline width. Omit for the default one-device-pixel line. */
+    borderWidth?: number;
     /** Layer opacity in the range `[0, 1]`. */
     opacity: number;
+    /** Optional multiplier for the layer's fill opacity. Defaults to 1. */
+    fillOpacity?: number;
+    /** Optional multiplier for the layer's outline opacity. Defaults to 1. */
+    strokeOpacity?: number;
     /** Enables thematic color interpolation when `true`. */
     isColorMap?: boolean;
     /** Skips rendering work for this layer when `true`. */
     isSkip?: boolean;
+    /** Smallest geographic zoom at which this layer is visible, inclusive. */
+    minZoom?: number;
+    /** Largest geographic zoom at which this layer is visible, inclusive. */
+    maxZoom?: number;
+    /** Draws 3D triangle edges for a buildings layer. Defaults to false. */
+    wireframe?: boolean;
     /** Enables click and double-click picking for this layer when `true`. Only one layer is the click layer. */
     isClick?: boolean;
     /** Enables pointer hover for this layer when `true`. Only one layer is the hover layer. */
@@ -72,6 +94,35 @@ export interface LayerRenderInfo {
     colormap: LayerColormap;
     /** Pending canvas-relative pick coordinates `[x, y]` in CSS pixels, if any. */
     pickedComps?: number[];
+}
+
+export const DEFAULT_POINT_MARKER_SIZE = [24, 24] as const;
+
+/** A bitmap point symbol with dimensions in CSS pixels. */
+export interface PointMarkerStyle {
+    /** A decoded image. The caller retains ownership. Defaults to a built-in pin. */
+    image?: ImageBitmap;
+    /** Full width and height. Defaults to 24 × 24 CSS pixels. */
+    size?: readonly [width: number, height: number];
+    /** Relative anchor, with `[0,0]` at the top left. Defaults to the center of a custom image or the pin's tip. */
+    anchor?: readonly [x: number, y: number];
+}
+
+/** Resolved, per-feature symbols. Missing entries inherit the layer's render style. */
+export interface LayerFeatureStyle {
+    pointSize?: ArrayLike<number>;
+    pointStrokeWidth?: ArrayLike<number>;
+    polylinesWidth?: ArrayLike<number>;
+    borderWidth?: ArrayLike<number>;
+    opacity?: ArrayLike<number>;
+    color?: readonly (ColorRGB | undefined)[];
+    strokeColor?: readonly (ColorRGB | undefined)[];
+}
+
+/** Whether a layer is visible in the current geographic view. */
+export function isLayerVisible(renderInfo: LayerRenderInfo, zoom?: number | null): boolean {
+    if (renderInfo.isSkip) return false;
+    return zoom == null || (zoom >= (renderInfo.minZoom ?? -Infinity) && zoom <= (renderInfo.maxZoom ?? Infinity));
 }
 
 /** Render-ready layer payload produced by loaders and triangulation steps. */

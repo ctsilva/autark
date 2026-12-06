@@ -23,14 +23,75 @@ import { PipelineBuildingSSAO } from './pipeline-triangle-ssao';
 import { Renderer } from './renderer';
 import { TerrainRenderer } from './renderer-terrain';
 import type { TerrainDebugOptions } from './renderer-terrain';
+import { setTerrainSymbolViewport } from './screen-units';
 import { heightAt, isStreamingHeightSource } from './height-source';
 import type { HeightSource } from './height-source';
+import { isLayerVisible } from './types-layers';
 
 /** Maximum requested overlay texture dimension before clamping to device limits. */
 const TERRAIN_OVERLAY_TEXTURE_SIZE = 4096;
 
 /** Pixel rectangle inside the overlay texture used for the current visible bounds. */
 type OverlayPixelRect = { x: number; y: number; width: number; height: number };
+
+type TerrainFitBounds = readonly [number, number, number, number];
+type Vector3 = readonly [number, number, number];
+
+/** Frames terrain in a CSS-pixel viewport while preserving the projection, bearing, and downward pitch. */
+export function fitTerrainCamera(
+    camera: Camera,
+    bounds: TerrainFitBounds,
+    [minHeight, maxHeight]: readonly [number, number],
+    [width, height]: readonly [number, number],
+): boolean {
+    const [west, south, east, north] = bounds;
+    if (!bounds.every(Number.isFinite) || west > east || south > north || !(width > 0 && height > 0)) return false;
+
+    const state = camera.saveState();
+    const downward = state.direction[2] < -1e-6;
+    const forward = downward ? state.direction : [0, 0, -1] as const;
+    const up = downward ? state.up : [0, 1, 0];
+    const [fx, fy, fz] = forward;
+    const [ux, uy, uz] = up;
+    const cross: Vector3 = [fy * uz - fz * uy, fz * ux - fx * uz, fx * uy - fy * ux];
+    const length = Math.hypot(...cross);
+    const right: Vector3 = [cross[0] / length, cross[1] / length, cross[2] / length];
+    const [rx, ry, rz] = right;
+    const screenUp: Vector3 = [ry * fz - rz * fy, rz * fx - rx * fz, rx * fy - ry * fx];
+    const centerX = (west + east) * 0.5;
+    const centerY = (south + north) * 0.5;
+    const extentX = Math.max((east - west) * 0.5, 0.5);
+    const extentY = Math.max((north - south) * 0.5, 0.5);
+    const tanY = Math.tan(camera.getFovyRadians() * 0.5);
+    const tanX = tanY * width / height;
+    const margin = 1.08;
+    const low = Math.min(0, minHeight);
+    const high = Math.max(0, maxHeight);
+    let distance = (high + state.near * 2) / -fz;
+    let furthestDepth = 0;
+    for (const x of [-extentX, extentX]) {
+        for (const y of [-extentY, extentY]) {
+            for (const z of [low, high]) {
+                const depth = x * fx + y * fy + z * fz;
+                const u = Math.abs(x * rx + y * ry + z * rz);
+                const v = Math.abs(x * screenUp[0] + y * screenUp[1] + z * screenUp[2]);
+                const perspectiveOffset = state.projection === 'perspective' ? depth : 0;
+                distance = Math.max(distance, state.near * 2 - depth, margin * Math.max(u / tanX, v / tanY) - perspectiveOffset);
+                furthestDepth = Math.max(furthestDepth, depth);
+            }
+        }
+    }
+
+    camera.resize(width, height);
+    camera.restoreState({
+        ...state,
+        eye: [centerX - fx * distance, centerY - fy * distance, -fz * distance],
+        lookAt: [centerX, centerY, 0],
+        up: [...up], direction: [fx, fy, fz], framingDistance: distance,
+        far: Math.max(state.far, 1.1 * (distance + furthestDepth)), orthographicBounds: null,
+    });
+    return true;
+}
 
 /**
  * Coordinates one terrain-mode map frame.
@@ -90,6 +151,7 @@ export class TerrainMapRenderPath {
         fitInitialView = true,
         /** Optional internal 2D overlay layers (such as native selection polygons) draped on top of terrain. */
         private readonly getOverlayLayers?: (outlineWidthWorld: number) => readonly Layer[],
+        private readonly getZoom?: () => number | null,
     ) {
         this.heightSource = heightSource;
         const overlaySize = this.getTerrainOverlayTextureSize();
@@ -104,6 +166,14 @@ export class TerrainMapRenderPath {
     /** Terrain elevation at local workspace `(x, y)`, matching the terrain shader. */
     sampleHeight(x: number, y: number): number {
         return heightAt(this.heightSource, x, y);
+    }
+
+    /** Fits a workspace-relative extent including the active terrain's elevation range. */
+    fitBounds(bounds: TerrainFitBounds): boolean {
+        const changed = fitTerrainCamera(this.camera, bounds,
+            [this.heightSource.minHeight, this.heightSource.maxHeight], [this.renderer.cssWidth, this.renderer.cssHeight]);
+        if (changed) this.requestRender();
+        return changed;
     }
 
     /**
@@ -205,12 +275,13 @@ export class TerrainMapRenderPath {
         if (!activeTerrain) {
             return;
         }
+        const zoom = this.getZoom?.();
+        const visible = this.layerManager.layers.filter(layer => isLayerVisible(layer.layerRenderInfo, zoom));
         const surfaces = this.layerManager.layers.filter((layer): layer is Triangles2DLayer =>
             layer instanceof Triangles2DLayer && layer.layerInfo.typeLayer === 'surface');
-        const imagery = this.layerManager.layers.some(layer => !layer.layerRenderInfo.isSkip
-            && (layer.layerInfo.typeLayer === 'tiles' || layer instanceof RasterLayer && layer.rasterMode === 'rgb'));
+        const imagery = visible.some(layer => layer.layerInfo.typeLayer === 'tiles' || layer instanceof RasterLayer && layer.rasterMode === 'rgb');
         activeTerrain.setSurfaceGeometry(!imagery && surfaces.length
-            ? surfaces.filter(layer => !layer.layerRenderInfo.isSkip) : null);
+            ? surfaces.filter(layer => isLayerVisible(layer.layerRenderInfo, zoom)) : null);
         const pendingPick = this.picking.consumePendingPick();
         const fallbackBounds = this.computeTerrainVisibleBounds(activeTerrain.bounds);
         const waterColor = this.getTerrainWaterColor();
@@ -241,6 +312,10 @@ export class TerrainMapRenderPath {
         // Layers that choose detail by pixels (tile layers) read the viewport, so it
         // is the pixel rectangle the overlay is drawn into.
         this.terrainOverlayCamera.resize(overlayPixelRect.width, overlayPixelRect.height);
+        const unitsPerCssPx = this.groundUnitsPerCssPixel();
+        const overlayWorldWidth = overlayBounds[2] - overlayBounds[0];
+        const overlayWorldHeight = overlayBounds[3] - overlayBounds[1];
+        setTerrainSymbolViewport(this.terrainOverlayCamera, overlayWorldWidth / unitsPerCssPx, overlayWorldHeight / unitsPerCssPx);
 
         const overlayViewport = [overlayPixelRect.width, overlayPixelRect.height] as const;
         const imageryDetail: TerrainImageryDetail = {
@@ -250,26 +325,19 @@ export class TerrainMapRenderPath {
         };
         let extraOverlayLayers: readonly Layer[] = [];
         if (this.getOverlayLayers) {
-            const overlayUnitsPerTexel = Math.max(
-                (overlayBounds[2] - overlayBounds[0]) / Math.max(overlayPixelRect.width, 1),
-                (overlayBounds[3] - overlayBounds[1]) / Math.max(overlayPixelRect.height, 1),
-            );
-            // Navigation stores a unit-distance look-at point; use the retained framing distance.
-            const viewDist = this.camera.saveState().framingDistance;
-            const cssHeight = Math.max(1, this.renderer.pixelHeight / Math.max(1, this.renderer.devicePixelRatio));
-            const unitsPerCssPx = (2 * Math.max(viewDist, 1) * Math.tan(this.camera.getFovyRadians() * 0.5)) / cssHeight;
+            const overlayUnitsPerTexel = Math.max(overlayWorldWidth / overlayPixelRect.width, overlayWorldHeight / overlayPixelRect.height);
             const overlayOutlineWidth = Math.max(2.5 * unitsPerCssPx, 2.5 * overlayUnitsPerTexel, 1);
             extraOverlayLayers = this.getOverlayLayers(overlayOutlineWidth);
         }
 
-        this.layerManager.layers.forEach((layer) => {
-            if (!layer.layerRenderInfo.isSkip && !(layer instanceof Triangles3DLayer)) {
+        visible.forEach((layer) => {
+            if (!(layer instanceof Triangles3DLayer)) {
                 if (layer instanceof TileLayer) layer.prepareRender(this.terrainOverlayCamera, overlayViewport, imageryDetail);
                 else layer.prepareRender(this.terrainOverlayCamera, overlayViewport);
             }
         });
         extraOverlayLayers.forEach((layer) => {
-            if (!layer.layerRenderInfo.isSkip && !(layer instanceof Triangles3DLayer)) {
+            if (isLayerVisible(layer.layerRenderInfo, zoom) && !(layer instanceof Triangles3DLayer)) {
                 layer.prepareRender(this.terrainOverlayCamera, overlayViewport);
             }
         });
@@ -280,13 +348,13 @@ export class TerrainMapRenderPath {
         });
         overlayPass.setViewport(overlayPixelRect.x, overlayPixelRect.y, overlayPixelRect.width, overlayPixelRect.height, 0, 1);
         overlayPass.setScissorRect(overlayPixelRect.x, overlayPixelRect.y, overlayPixelRect.width, overlayPixelRect.height);
-        this.layerManager.layers.forEach((layer) => {
-            if (!layer.layerRenderInfo.isSkip && !(layer instanceof Triangles3DLayer)) {
+        visible.forEach((layer) => {
+            if (!(layer instanceof Triangles3DLayer)) {
                 layer.renderPass(this.terrainOverlayCamera, overlayPass);
             }
         });
         extraOverlayLayers.forEach((layer) => {
-            if (!layer.layerRenderInfo.isSkip && !(layer instanceof Triangles3DLayer)) {
+            if (isLayerVisible(layer.layerRenderInfo, zoom) && !(layer instanceof Triangles3DLayer)) {
                 layer.renderPass(this.terrainOverlayCamera, overlayPass);
             }
         });
@@ -295,8 +363,8 @@ export class TerrainMapRenderPath {
         activeTerrain.updateOverlay(overlayBounds, overlayUvRect);
         const terrainPass = this.renderer.beginMainRenderPass();
         // Tiles do not write depth: terrain covers the underlay even where its elevation is negative.
-        for (const layer of this.layerManager.layers) {
-            if (layer instanceof TileLayer && !layer.layerRenderInfo.isSkip) {
+        for (const layer of visible) {
+            if (layer instanceof TileLayer) {
                 layer.renderTerrainUnderlay(this.camera, terrainPass);
             }
         }
@@ -317,9 +385,7 @@ export class TerrainMapRenderPath {
         activeTerrain.renderDepth(terrainDepthPass);
         terrainDepthPass.end();
 
-        const visible3DLayers = this.layerManager.layers.filter(
-            (layer): layer is Triangles3DLayer => !layer.layerRenderInfo.isSkip && layer instanceof Triangles3DLayer
-        );
+        const visible3DLayers = visible.filter((layer): layer is Triangles3DLayer => layer instanceof Triangles3DLayer);
         if (visible3DLayers.length > 0) {
             const heightSource = activeTerrain.heightSource;
             const terrainHeightView = activeTerrain.terrainHeightTextureView;
@@ -340,10 +406,12 @@ export class TerrainMapRenderPath {
         }
         let pickReadbackSlot: number | null = null;
         if (pendingPick) {
-            const terrainView = [activeTerrain.heightSource.version, activeTerrain.surfaceRevision];
+            const pickVisible = isLayerVisible(pendingPick.layer.layerRenderInfo, zoom);
+            const terrainView = [activeTerrain.heightSource.version, activeTerrain.surfaceRevision, Number(pickVisible)];
             if (!(pendingPick.layer instanceof Triangles3DLayer)) terrainView.push(...overlayBounds, ...overlayUvRect);
-            this.picking.renderPickIfNeeded(pendingPick, this.camera, () => {
-                this.renderTerrainPickingPass(pendingPick, activeTerrain, overlayPixelRect);
+            this.picking.renderPickIfNeeded(pendingPick.layer, this.camera, () => {
+                if (pickVisible) this.renderTerrainPickingPass(pendingPick, activeTerrain, overlayPixelRect);
+                else this.renderer.beginPickingRenderPass().end();
             }, activeTerrain, terrainView);
             pickReadbackSlot = this.picking.enqueuePickingReadback(pendingPick);
         }
@@ -351,6 +419,18 @@ export class TerrainMapRenderPath {
         this.picking.resolvePickingReadback(pendingPick, pickReadbackSlot);
         // The overlay of the next frame covers the bounds this readback finds, so new bounds need a frame.
         activeTerrain.resolveVisibleBoundsReadback(this.requestRender);
+    }
+
+    /** Ground distance covered by one horizontal CSS pixel at the center of the main view. */
+    private groundUnitsPerCssPixel(): number {
+        const { camera, renderer } = this;
+        const cssWidth = Math.max(renderer.cssWidth, 1);
+        const left = camera.getGroundPoint(0.5 - 0.5 / cssWidth, 0.5, camera.getFar());
+        const right = camera.getGroundPoint(0.5 + 0.5 / cssWidth, 0.5, camera.getFar());
+        const distance = Math.hypot(right[0] - left[0], right[1] - left[1]);
+        if (distance > 0 && Number.isFinite(distance)) return distance;
+        const viewDistance = camera.saveState().framingDistance;
+        return 2 * Math.max(viewDistance, 1) * Math.tan(camera.getFovyRadians() / 2) / Math.max(renderer.cssHeight, 1);
     }
 
     /**
@@ -487,7 +567,7 @@ export class TerrainMapRenderPath {
     /**
      * Positions the main camera so the terrain bounds fit the viewport.
      *
-     * @returns Nothing. The camera is reset and resized using renderer pixels.
+     * @returns Nothing. The camera is reset and resized using CSS pixels.
      * @throws Never throws.
      * @example
      * terrainPath['fitCameraToTerrainBounds']();
@@ -507,14 +587,15 @@ export class TerrainMapRenderPath {
         const height = Math.max(bounds[3] - bounds[1], 1);
         const centerX = (bounds[0] + bounds[2]) * 0.5;
         const centerY = (bounds[1] + bounds[3]) * 0.5;
-        const aspect = Math.max(this.renderer.pixelWidth / Math.max(this.renderer.pixelHeight, 1), 1e-6);
+        const { cssWidth, cssHeight } = this.renderer;
+        const aspect = Math.max(cssWidth / Math.max(cssHeight, 1), 1e-6);
         const halfFovTangent = Math.tan(this.camera.getFovyRadians() * 0.5);
         const distanceForHeight = height / (2 * halfFovTangent);
         const distanceForWidth = width / (2 * halfFovTangent * aspect);
         const distance = Math.max(distanceForHeight, distanceForWidth) * 1.08;
 
         this.camera.resetCamera([0, 1, 0], [centerX, centerY, 0], [centerX, centerY, distance]);
-        this.camera.resize(this.renderer.pixelWidth, this.renderer.pixelHeight);
+        this.camera.resize(cssWidth, cssHeight);
     }
 
     /**

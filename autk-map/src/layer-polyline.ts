@@ -31,7 +31,7 @@ export class PolylineLayer extends VectorLayer {
 
     override renderPickingPass(camera: Camera, passEncoder?: GPURenderPassEncoder): void {
         // Picking must use the new width even if it executes before the visible pass.
-        this._pipelinePicking.updateWidth(this);
+        this._pipelinePicking?.updateWidth(this);
         super.renderPickingPass(camera, passEncoder);
     }
 }

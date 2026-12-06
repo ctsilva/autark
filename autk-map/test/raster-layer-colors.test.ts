@@ -157,6 +157,28 @@ describe('raster layer colors', () => {
       .toEqual(['30', '10', '0']);
   });
 
+  it('recolors scalar cells with the explicit stops used by the legend', () => {
+    const values = new Float32Array([0, 5, 10, NaN]);
+    const layer = new RasterLayer({ id: 'raster', typeLayer: 'raster' }, {
+      opacity: 1,
+      colormap: { config: { interpolator: ColorMapInterpolator.CAT_SET1, domainSpec: { type: ColorMapDomainStrategy.MIN_MAX } } },
+    }, { geometry: [], components: [], rasterResX: 4, rasterResY: 1, raster: values });
+    const map = Object.assign(Object.create(AutkMap.prototype) as AutkMap, {
+      _layerManager: { searchByLayerId: () => layer },
+      _ui: { refreshLegend: vi.fn() },
+    });
+    const stops = [{ value: 0, color: '#ff0000' }, { value: 10, color: '#0000ff80' }] as const;
+    map.updateColorMap('raster', { colorMap: { explicitStops: { interpolation: 'linear', stops, fallback: '#00ff00' } } });
+    expect(layer.rasterValues).toBe(values);
+    expect(layer.layerRenderInfo.colormap.computedDomain).toEqual([0, 10]);
+    expect(layer.isCategoricalRaster).toBe(false);
+    expect(Array.from(layer.rasterData)).toEqual([255, 0, 0, 255, 127.5, 0, 127.5, 191.5, 0, 0, 255, 128, 0, 255, 0, 255]);
+    map.updateColorMap('raster', { colorMap: { explicitStops: { interpolation: 'step', stops } } });
+    expect(layer.isCategoricalRaster).toBe(true);
+    expect(Array.from(layer.rasterData.slice(4, 8))).toEqual([255, 0, 0, 255]);
+    expect(Array.from(layer.rasterData.slice(12))).toEqual([0, 0, 0, 0]);
+  });
+
   it('leaves a raster with no values transparent', () => {
     const layer = loadedLayer(new Float32Array(WIDTH * HEIGHT).fill(NaN), ColorMapInterpolator.SEQ_VIRIDIS, [0, 1]);
     expect(bytesOf(layer.rasterData)).toEqual(bytesOf(new Float32Array(WIDTH * HEIGHT * 4)));

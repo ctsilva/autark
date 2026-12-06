@@ -135,6 +135,9 @@ export abstract class Layer {
             nextInfo.isClick = false;
             nextInfo.pickedComps = undefined;
         }
+        if (['sizeUnits', 'featureStyle', 'pointMarker', 'pointStrokeWidth', 'strokeOpacity', 'fillOpacity', 'opacity', 'wireframe',
+            'showBorders', 'borderWidth', 'borderUnits', 'strokeColor']
+            .some(key => key in nextInfo)) this.invalidatePicking();
 
         this._layerRenderInfo = { ...this._layerRenderInfo, ...nextInfo };
         this.makeLayerRenderInfoDirty();

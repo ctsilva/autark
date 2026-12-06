@@ -49,6 +49,7 @@ export class Triangles2DLayer extends VectorLayer {
 
     /** Border rendering pipeline, created only when border geometry exists. */
     protected _pipelineBorder!: PipelineTriangleBorder;
+    private _borderRenderer?: Renderer;
 
     /**
      * Creates a 2D triangles layer.
@@ -231,6 +232,7 @@ export class Triangles2DLayer extends VectorLayer {
         super.createPipeline(renderer);
 
         if (this._borderPosition.length > 0) {
+            this._borderRenderer = renderer;
             this._pipelineBorder = new PipelineTriangleBorder(renderer);
             this._pipelineBorder.build(this);
         }
@@ -261,6 +263,18 @@ export class Triangles2DLayer extends VectorLayer {
         if (this._layerRenderInfo.showBorders !== false) {
             this._pipelineBorder.renderPass(camera, passEncoder);
         }
+    }
+
+    override renderPickingPass(camera: Camera, passEncoder?: GPURenderPassEncoder): void {
+        const info = this._layerRenderInfo;
+        const needsBorder = this._pipelineBorder && this._borderRenderer && info.showBorders !== false
+            && ((info.fillOpacity ?? 1) <= 0 || info.featureStyle?.color?.some(color => color?.alpha === 0));
+        if (!needsBorder) { super.renderPickingPass(camera, passEncoder); return; }
+        const ownsPass = !passEncoder;
+        passEncoder ??= this._borderRenderer!.beginPickingRenderPass();
+        super.renderPickingPass(camera, passEncoder);
+        this._pipelineBorder.renderPass(camera, passEncoder, true);
+        if (ownsPass) passEncoder.end();
     }
 
     /**

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from '@urban-toolkit/autk-core';
 import { Renderer } from '../src/renderer';
+import { MapStyle } from '../src/map-style';
 import { MapPickingController } from '../src/map-picking';
 import { AutkMapUi } from '../src/map-ui';
 import { MapEvent, type MapEventRecord } from '../src/types-events';
@@ -16,6 +17,19 @@ afterEach(() => {
 });
 
 describe('AutkMap GPU device recovery, teardown races, and UI isolation (R14)', () => {
+    it('keeps readiness false when the device is available but the canvas has no WebGPU context', async () => {
+        vi.stubGlobal('window', { devicePixelRatio: 1 });
+        vi.stubGlobal('navigator', { gpu: {
+            getPreferredCanvasFormat: () => 'bgra8unorm',
+            requestAdapter: async () => ({ requestDevice: async () => ({}) }),
+        } });
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const canvas = { getContext: () => null } as unknown as HTMLCanvasElement;
+        const renderer = new Renderer(canvas, new MapStyle());
+        await expect(renderer.init()).resolves.toBeUndefined();
+        expect(renderer.isInitialized).toBe(false);
+    });
+
     it('clears Renderer._sharedDevicePromise on rejection and on device.lost so future instances recover', async () => {
         let resolveLost!: (info: GPUDeviceLostInfo) => void;
         const firstDevice = {

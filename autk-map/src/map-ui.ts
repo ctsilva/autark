@@ -887,14 +887,27 @@ export class AutkMapUi {
 
         const { config, computedDomain, computedLabels } = this._activeLayer.layerRenderInfo.colormap;
         const scale = config.interpolator ?? config;
-        const labels = computedLabels ?? [];
-        const isCategorical = ColorMap.isCategorical(scale);
+        const explicit = config.explicitStops;
+        const numericLabels = explicit && ColorMap.computeLabels(explicit.stops.map(stop => stop.value));
+        const labels = explicit
+            ? explicit.stops.map((stop, index) => stop.label ?? numericLabels![index]) : computedLabels ?? [];
+        const isCategorical = !explicit && ColorMap.isCategorical(scale);
+        const isStep = explicit?.interpolation === 'step';
         const samplingDomain = ColorMap.getSamplingDomain(scale, computedDomain);
-        const colorMap = isCategorical
-            ? ColorMap.getColorArray(scale, labels.length, labels)
-            : ColorMap.getColorArray(scale, 100, samplingDomain);
+        const colorMap = (() => {
+            if (!explicit) {
+                return isCategorical
+                    ? ColorMap.getColorArray(scale, labels.length, labels)
+                    : ColorMap.getColorArray(scale, 100, samplingDomain);
+            }
+            if (isStep) return explicit.stops.map(stop => ColorMap.hexToRgba(stop.color));
+            const sample = ColorMap.getExplicitColorFunction(explicit);
+            const low = explicit.stops[0].value;
+            const high = explicit.stops[explicit.stops.length - 1].value;
+            return Array.from({ length: 100 }, (_, index) => sample(low + (high - low) * index / 99)!);
+        })();
 
-        if (isCategorical) {
+        if (isCategorical || isStep) {
             this._legend.style.height = 'auto';
             const list = document.createElement('div');
             list.className = 'autk-map-legend-categories';
@@ -908,10 +921,14 @@ export class AutkMapUi {
                 swatch.setAttribute('aria-hidden', 'true');
                 Object.assign(swatch.style, {
                     width: '12px', height: '12px', marginTop: '3px', borderRadius: '2px',
-                    backgroundColor: `rgb(${color.r},${color.g},${color.b})`,
+                    backgroundColor: `rgba(${color.r},${color.g},${color.b},${color.alpha})`,
                 });
                 const label = document.createElement('span');
-                label.textContent = labels[index];
+                if (!isStep || explicit?.stops[index].label !== undefined) label.textContent = labels[index];
+                else if (labels.length === 1) label.textContent = 'All values';
+                else if (index === 0) label.textContent = `< ${labels[1]}`;
+                else if (index === labels.length - 1) label.textContent = `≥ ${labels[index]}`;
+                else label.textContent = `${labels[index]} to < ${labels[index + 1]}`;
                 Object.assign(label.style, { fontSize: '12px', lineHeight: '18px', color: '#333', overflowWrap: 'anywhere' });
                 row.append(swatch, label);
                 list.appendChild(row);
@@ -930,12 +947,18 @@ export class AutkMapUi {
         g.selectAll<SVGRectElement, ColorRGB>('rect').data(colorMap).join('rect')
             .attr('x', (_d, i) => i * rectWidth).attr('y', 0)
             .attr('width', rectWidth).attr('height', rectH)
-            .style('fill',   (d) => `rgb(${d.r},${d.g},${d.b})`)
-            .style('stroke', (d) => `rgb(${d.r},${d.g},${d.b})`)
+            .style('fill',   (d) => `rgba(${d.r},${d.g},${d.b},${d.alpha})`)
+            .style('stroke', (d) => `rgba(${d.r},${d.g},${d.b},${d.alpha})`)
             .style('stroke-width', '1px');
 
         const textData = legendLabelPlacements(labels, innerWidth, rectWidth, isCategorical);
-        if (config.type === 'diverging' && samplingDomain?.length === 3 && textData.length === 3) {
+        if (explicit && explicit.stops.length > 1) {
+            const minimum = explicit.stops[0].value;
+            const maximum = explicit.stops[explicit.stops.length - 1].value;
+            for (const [index, label] of textData.entries()) {
+                label.pos = innerWidth * (explicit.stops[index].value - minimum) / (maximum - minimum);
+            }
+        } else if (config.type === 'diverging' && samplingDomain?.length === 3 && textData.length === 3) {
             textData[1].pos = Number(samplingDomain[1]) * innerWidth;
         }
 

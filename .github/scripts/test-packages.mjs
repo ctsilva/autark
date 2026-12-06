@@ -39,7 +39,7 @@ try {
     `);
     writeFileSync(resolve(consumer, 'types.ts'), `
         import { ColorMapDomainStrategy } from '@urban-toolkit/autk-core';
-        import type { ColorScale, SamplingDomain } from '@urban-toolkit/autk-core';
+        import type { ColorScale, EventEmitter, SamplingDomain } from '@urban-toolkit/autk-core';
         import type { ColorScale as UmbrellaColorScale, SamplingDomain as UmbrellaSamplingDomain } from '@urban-toolkit/autk/core';
         import { AutkDb, isVectorFeatureCollection } from '@urban-toolkit/autk-db';
         import type { AutkDbInitOptions, CategoricalRgbPalette } from '@urban-toolkit/autk-db';
@@ -47,7 +47,9 @@ try {
         import type { CategoricalRgbPalette as UmbrellaPalette } from '@urban-toolkit/autk/db';
         import type { RenderViewSampling, RenderAggregation, ViewOrigin, CameraSample, GpuPipeline } from '@urban-toolkit/autk-compute';
         import type { RenderViewSampling as UmbrellaSampling, RenderAggregation as UmbrellaAggregation } from '@urban-toolkit/autk/compute';
-        import type { TileStoreStats, TileLayer, TileLayerOptions, TileSelectionOptions, TerrainImageryDetail } from '@urban-toolkit/autk-map';
+        import { MapEvent, MapRuntimeEvent } from '@urban-toolkit/autk-map';
+        import type { AutkMap, MapEventData, MapEventRecord, NamedSelectionEventData } from '@urban-toolkit/autk-map';
+        import type { TileStoreStats, TileLayer, TileLayerOptions, TileSelectionOptions, TerrainImageryDetail, CustomTileSource } from '@urban-toolkit/autk-map';
         import type { TileStoreStats as UmbrellaTileStoreStats, TileLayerOptions as UmbrellaTileLayerOptions } from '@urban-toolkit/autk/map';
         import type { AxisTickOptions, Interval, OnAxis, ReduceBucketsOptions, ScaleChannel, ResolvePlotDomain } from '@urban-toolkit/autk-plot';
         import type { AxisTickOptions as UmbrellaAxisTickOptions, ResolvePlotDomain as UmbrellaResolvePlotDomain } from '@urban-toolkit/autk/plot';
@@ -62,6 +64,31 @@ try {
             TileStoreStats, UmbrellaTileStoreStats, TileLayer, TileLayerOptions, UmbrellaTileLayerOptions, TileSelectionOptions, TerrainImageryDetail,
             AxisTickOptions, UmbrellaAxisTickOptions, Interval, OnAxis<number>, ReduceBucketsOptions, ScaleChannel, ResolvePlotDomain, UmbrellaResolvePlotDomain,
         ];
+        export function existingMapEventConsumers(event: MapEvent): string {
+            switch (event) {
+                case MapEvent.CLICK:
+                case MapEvent.HOVER:
+                case MapEvent.NAMED_SELECTION:
+                    return event;
+            }
+            const unreachable: never = event;
+            return unreachable;
+        }
+        export function existingMapEventRecord(pick: MapEventData, selection: NamedSelectionEventData): MapEventRecord {
+            return { [MapEvent.CLICK]: pick, [MapEvent.HOVER]: pick, [MapEvent.NAMED_SELECTION]: selection };
+        }
+        export function existingMapEventBus(map: AutkMap): EventEmitter<MapEventRecord> {
+            return map.events;
+        }
+        export const runtimeEvent = MapRuntimeEvent.VIEW_SETTLED;
+        export function existingTileConsumers(layer: TileLayer, options: TileLayerOptions) {
+            const template: string = layer.source.urlTemplate;
+            const subdomains: readonly string[] = layer.source.subdomains;
+            return [template, ...subdomains, options.source.urlTemplate];
+        }
+        export function customTileConsumers(layer: TileLayer<CustomTileSource>) {
+            return layer.source.loadTile;
+        }
         export async function checkLayerGeometryNullability(instance: AutkDb) {
             const layer = await instance.getLayer('any_layer');
             // @ts-expect-error Compact rasters have null geometry and must be narrowed before reading .type.
@@ -153,9 +180,26 @@ try {
         },
     });
     for (const output of Array.isArray(bundle) ? bundle : [bundle]) {
-        for (const chunk of output.output) {
-            if (chunk.type === 'chunk' && Buffer.byteLength(chunk.code) > 500_000) {
-                throw new Error(`${chunk.fileName}: browser chunk exceeds Vite's default 500 kB limit`);
+        const chunks = new Map(output.output.filter(chunk => chunk.type === 'chunk')
+            .map(chunk => [chunk.fileName, chunk]));
+        const startup = new Set();
+        const remaining = [...chunks.values()].filter(chunk => chunk.isEntry);
+        while (remaining.length) {
+            const chunk = remaining.pop();
+            if (startup.has(chunk.fileName)) continue;
+            startup.add(chunk.fileName);
+            remaining.push(...chunk.imports.map(name => chunks.get(name)).filter(Boolean));
+        }
+        for (const chunk of chunks.values()) {
+            // These codecs embed WebAssembly in JavaScript and may load only with GeoZarr data.
+            const isGeoZarrCodec = chunk.moduleIds.some(id => /[/\\]numcodecs[/\\]dist[/\\](blosc|zstd)\.js$/.test(id));
+            const isTileReader = chunk.moduleIds.some(id => /[/\\]node_modules[/\\](pmtiles|zarrita|@mapbox[/\\]vector-tile)[/\\]/.test(id));
+            if ((isGeoZarrCodec || isTileReader) && startup.has(chunk.fileName)) {
+                throw new Error(`${chunk.fileName}: optional tile readers are loaded at browser startup`);
+            }
+            const limit = isGeoZarrCodec ? 800_000 : 500_000;
+            if (Buffer.byteLength(chunk.code) > limit) {
+                throw new Error(`${chunk.fileName}: browser chunk exceeds ${limit / 1000} kB`);
             }
         }
     }

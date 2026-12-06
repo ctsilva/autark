@@ -3,6 +3,13 @@ import { crsScaleAt } from '@urban-toolkit/autk-core';
 import { EARTH_RADIUS, WEB_MERCATOR_MAX_LAT, lonLatToCrs } from '@urban-toolkit/autk-core';
 import { MAX_TILE_ZOOM } from './tile-index';
 
+/** Width of the reference world in projected units at the given point. */
+export function tileWorldWidth(crs: string, point: readonly [number, number]): number {
+    if (crs === 'EPSG:4326') return 360;
+    const scale = crs === 'EPSG:3395' || crs === 'EPSG:3857' ? 1 : crsScaleAt(crs, point).x;
+    return 2 * Math.PI * EARTH_RADIUS * scale;
+}
+
 /** Convert a named geographic center and Web Mercator zoom into a projected perspective view. */
 export function initialTileView(
     center: SetViewParams['center'], zoom: number, crs: string,
@@ -17,8 +24,7 @@ export function initialTileView(
     }
     if (!(cssHeight > 0) || !Number.isFinite(cssHeight)) throw new Error('View requires a nonempty viewport.');
     const point = lonLatToCrs(crs, center.longitude, center.latitude);
-    const worldWidth = crs === 'EPSG:4326' ? 360 : 2 * Math.PI * EARTH_RADIUS
-        * (crs === 'EPSG:3395' || crs === 'EPSG:3857' ? 1 : crsScaleAt(crs, point).x);
+    const worldWidth = tileWorldWidth(crs, point);
     const unitsPerPixel = worldWidth / (tileSize * 2 ** zoom);
     const distance = unitsPerPixel * cssHeight / (2 * Math.tan(fovy / 2));
     return { point, distance, near: Math.min(1, distance / 1000), far: Math.max(500000, distance * 2) };

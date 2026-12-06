@@ -5,9 +5,6 @@ import type { Layer } from '../src/layer';
 
 /** Real browser layout: long categorical names must wrap rather than collide. No GPU is needed. */
 export async function runWebGpuCases() {
-    class TestUi extends AutkMapUi {
-        showLegend() { this.buildLegend(); }
-    }
     const labels = ['Bakerloo', 'Central', 'Circle', 'District', 'Hammersmith & City', 'Jubilee',
         'Metropolitan', 'Northern', 'Piccadilly', 'Victoria', 'Waterloo & City'];
     const layer = {
@@ -26,7 +23,7 @@ export async function runWebGpuCases() {
     Object.assign(canvas.style, { display: 'block', width: '960px', height: '400px' });
     host.appendChild(canvas);
     document.body.appendChild(host);
-    const ui = new TestUi({ canvas, layerManager: { searchByLayerId: () => layer } } as unknown as AutkMap);
+    const ui = new AutkMapUi({ canvas, selectionTool: 'none', layerManager: { searchByLayerId: () => layer } } as unknown as AutkMap);
     const assert = (value: boolean, message: string) => { if (!value) throw new Error(message); };
     const settle = async () => {
         for (let i = 0; i < 3; i++) await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
@@ -34,9 +31,9 @@ export async function runWebGpuCases() {
     const checks: string[] = [];
     try {
         ui.buildBranding();
-        ui.showLegend();
+        ui.applyConfig({ menu: false, legend: true, selection: false });
         ui.refreshLegend(layer);
-        const legend = host.querySelector<HTMLElement>('#autkMapLegend')!;
+        const legend = host.querySelector<HTMLElement>('[id^="autkMapLegend-"]')!;
         for (const [width, height] of [[960, 400], [320, 220], [200, 220]]) {
             canvas.style.width = `${width}px`;
             canvas.style.height = `${height}px`;

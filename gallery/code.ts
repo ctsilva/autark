@@ -1,3 +1,4 @@
+import { Hvolsvollur } from './src/autk-map/geozarr-data';
 import { ROAD_LENGTH_WGSL } from './src/autk-map/road-length';
 
 /** The exact API calls for each feature; the runnable program is under "Minimal runnable example". */
@@ -42,6 +43,27 @@ await db.loadCsv({ csvFileUrl: '/data/london-tube-entrances.csv',
   queryArea: ${variant === 'place' || variant === 'tags' ? "{ geocodeArea: 'Monaco', areas: ['Monaco'] }" : '{ bbox: [7.405, 43.720, 7.445, 43.7525] }'},${variant === 'tags' ? "\n  tagSets: [{ name: 'cafes', type: 'points', tags: [{ key: 'amenity', value: 'cafe' }] }]," : ''}
   autoLoadLayers: { layers: ${variant === 'tags' ? "['surface', 'parks', 'water', 'roads']" : "['surface', 'parks', 'water', 'roads', 'buildings']"} },
 });`;
+        case 'D07': return `map.loadVectorTiles({
+  id: 'sample-regions',
+  source: {
+    urlTemplate: '/data/vector-tiles/{z}/{x}/{y}.pbf',
+    attribution: 'Autark synthetic vector tiles',
+    bounds: [-60, 50, 80, 80],
+    maxZoom: 1,
+  },
+  sourceLayer: 'regions',
+  type: 'polygons',
+  property: 'value',
+  featureIdProperty: 'key',
+  colorMap: { explicitStops: {
+    interpolation: 'step',
+    stops: [{ value: 0, color: '#2d769e' }, { value: 50, color: '#db8841' }],
+  } },
+});
+map.events.on(MapRuntimeEvent.POINTER_CLICK, async ({ x, y }) => {
+  const [hit] = await map.queryVectorTileFeatures(x, y, { layer: 'sample-regions', tolerance: 2 });
+  map.setVectorTileSelection('sample-regions', hit?.id === undefined ? [] : [hit.id]);
+});`;
         case 'I01': return `map.updateRenderInfo('table_osm_buildings', { isClick: true });
 map.events.on(MapEvent.CLICK, ({ selection }) => {
   const picked = selection.map(id => buildings.features[id]);
@@ -81,6 +103,13 @@ map.updateRenderInfo('salzburg-districts', {
   opacity: ${state['district-opacity'] || '0.30'},
   showBorders: ${state['show-borders'] !== 'false'},
 });`;
+        case 'S05': return `map.loadCollection('buildings', {
+  collection, type: 'buildings', sourceCrs: 'EPSG:4326',
+  loadConfig: { buildingExtrusion: {
+    height: { property: 'stories', domain: [0, 12], range: [0, 52] },
+  } },
+});
+map.updateRenderInfo('buildings', { wireframe: ${state.wireframe === 'true'} });`;
         case 'B01': return `map.loadTiles('imagery', { source: TILE_SOURCES.${provider} });
 map.updateRenderInfo('imagery', { isSkip: ${state['show-tiles'] === 'false'} });`;
         case 'B02': return `map.loadTiles('imagery', { source: TILE_SOURCES.osmLight });
@@ -101,6 +130,37 @@ map.loadCollection('population', {
   collection: await db.getRaster('population'),
   type: 'raster',
   property: 'band_1',
+});`;
+        case 'B04': return `const red = ['band', 0] as const;
+const infrared = ['band', 1] as const;
+map.loadTiles('vegetation', {
+  source,
+  colorStyle: {
+    expression: ['/', ['-', infrared, red], ['+', infrared, red]],
+    sampling: 'linear',
+    colorMap: { interpolation: 'linear', stops: [
+      { value: -0.2, color: '#093763' },
+      { value: 0.08, color: '#3d8390' },
+      { value: 0.25, color: '#e0c186' },
+      { value: 0.5, color: '#7ca75a' },
+      { value: 0.8, color: '#164d3b' },
+    ] },
+  },
+});
+map.events.on(MapRuntimeEvent.POINTER_CLICK, ({ x, y }) => {
+  const sample = map.sampleRasterTile('vegetation', x, y);
+  console.log(sample?.values);
+});`;
+        case 'B05': return `const source = await createGeoZarrTileSource({
+  url: '${Hvolsvollur.url}',
+  bands: ['b04', 'b03', 'b02'],
+  attribution: 'Copernicus Sentinel-2 · EOPF Explorer',
+  ranges: [[0, 0.5], [0, 0.5], [0, 0.5]],
+});
+map.loadTiles('sentinel-reflectance', { source });
+map.events.on(MapRuntimeEvent.POINTER_CLICK, ({ x, y }) => {
+  const sample = map.sampleRasterTile('sentinel-reflectance', x, y);
+  if (sample) console.log(sample.values);
 });`;
         case 'T01': return `map.loadTerrain({ source: TERRAIN_TILE_SOURCES.awsTerrarium });`;
         case 'T02': return `map.setView({ center: { latitude: -22.9, longitude: -43.1 }, zoom: 13 });

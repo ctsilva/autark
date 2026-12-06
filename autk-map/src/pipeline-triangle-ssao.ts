@@ -26,6 +26,10 @@ import { Pipeline } from './pipeline';
 import { Triangles3DLayer } from './layer-triangles3D';
 import { HEIGHT_UNIFORM_BYTES, HEIGHT_UNIFORM_FLOATS, packHeightUniform } from './height-source';
 import type { HeightSource } from './height-source';
+import { buildingWireframeIndices } from './building-wireframe';
+
+/** Geometry targets are supersampled before compositing into the main view. */
+export const SSAO_GEOMETRY_SCALE = 2;
 
 type SharedSsaoState = {
     colorsSharedBuffer: GPURenderPassColorAttachment;
@@ -82,6 +86,10 @@ export class PipelineBuildingSSAO extends Pipeline {
     protected _fragModule01!: GPUShaderModule;
     /** Render pipeline used for the geometry pass. */
     protected _pipeline01!: GPURenderPipeline;
+    private _wireframePipeline?: GPURenderPipeline;
+    private _wireframeIndices?: GPUBuffer;
+    private _wireframeIndicesDirty = true;
+    private _wireframeMesh?: Triangles3DLayer;
 
     /** Reused CPU-side upload buffer for positions. */
     private _positionData: Float32Array<ArrayBuffer> | null = null;
@@ -137,6 +145,7 @@ export class PipelineBuildingSSAO extends Pipeline {
         this._highlightedBuffer?.destroy();
         this._skippedBuffer?.destroy();
         this._indicesBuffer?.destroy();
+        this._wireframeIndices?.destroy();
         this._terrainUniformBuffer?.destroy();
         this._dummyTerrainTexture?.destroy();
         super.destroy();
@@ -426,6 +435,8 @@ export class PipelineBuildingSSAO extends Pipeline {
         this._thematicValidityData = this._syncFloatData(this._thematicValidityData, mesh.thematicValidity);
         this._positionData = this._syncFloatData(this._positionData, mesh.position);
         this._indicesData = this._syncUintData(this._indicesData, mesh.indices);
+        this._wireframeIndicesDirty = true;
+        this._wireframeMesh = mesh;
 
         this._renderer.device.queue.writeBuffer(this._normalBuffer, 0, this._normalData);
         this._renderer.device.queue.writeBuffer(this._thematicBuffer, 0, this._thematicData);
@@ -458,6 +469,10 @@ export class PipelineBuildingSSAO extends Pipeline {
      * @returns Creates and stores the geometry render pipeline on the instance.
      */
     createPipeline01(): void {
+        this._pipeline01 = this.createGeometryPipeline('triangle-list');
+    }
+
+    private createGeometryPipeline(topology: 'triangle-list' | 'line-list'): GPURenderPipeline {
         const positionAttribDesc: GPUVertexAttribute = { shaderLocation: 0, offset: 0, format: 'float32x3' };
         const normalAttribDesc: GPUVertexAttribute = { shaderLocation: 1, offset: 0, format: 'float32x3' };
         const thematicAttribDesc: GPUVertexAttribute = { shaderLocation: 2, offset: 0, format: 'float32' };
@@ -485,7 +500,7 @@ export class PipelineBuildingSSAO extends Pipeline {
         const primitive: GPUPrimitiveState = {
             frontFace: 'cw',
             cullMode: 'none',
-            topology: 'triangle-list',
+            topology,
         };
         const depthStencil: GPUDepthStencilState = {
             depthWriteEnabled: true,
@@ -496,7 +511,7 @@ export class PipelineBuildingSSAO extends Pipeline {
             bindGroupLayouts: [this._renderInfoBindGroupLayout, this._cameraBindGroupLayout, this._terrainBindGroupLayout],
         });
 
-        this._pipeline01 = this._renderer.device.createRenderPipeline({
+        return this._renderer.device.createRenderPipeline({
             layout,
             vertex,
             fragment,
@@ -504,6 +519,23 @@ export class PipelineBuildingSSAO extends Pipeline {
             depthStencil,
             label: 'Pipeline triangle ssao 01',
         });
+    }
+
+    private getWireframeIndices(): GPUBuffer | undefined {
+        if (!this._wireframeMesh?.indices.length) return undefined;
+        if (!this._wireframeIndicesDirty) return this._wireframeIndices;
+        const lines = buildingWireframeIndices(this._wireframeMesh);
+        if (this._wireframeIndices?.size !== lines.byteLength) {
+            this._wireframeIndices?.destroy();
+            this._wireframeIndices = this._renderer.device.createBuffer({
+                label: 'Building wireframe indices',
+                size: lines.byteLength,
+                usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+            });
+        }
+        this._renderer.device.queue.writeBuffer(this._wireframeIndices, 0, lines);
+        this._wireframeIndicesDirty = false;
+        return this._wireframeIndices;
     }
 
     /**
@@ -517,8 +549,13 @@ export class PipelineBuildingSSAO extends Pipeline {
      * @param passEncoder Active render pass encoder for the geometry pass.
      * @returns Records indexed geometry draws into the provided render pass.
      */
-    renderGeometryPass(camera: Camera, passEncoder: GPURenderPassEncoder): void {
-        passEncoder.setPipeline(this._pipeline01);
+    renderGeometryPass(camera: Camera, passEncoder: GPURenderPassEncoder, wireframe = false): void {
+        const indices = wireframe ? this.getWireframeIndices() : this._indicesBuffer;
+        if (!indices?.size) return;
+        const pipeline = wireframe
+            ? this._wireframePipeline ??= this.createGeometryPipeline('line-list')
+            : this._pipeline01;
+        passEncoder.setPipeline(pipeline);
         this.updateCameraUniforms(camera);
         passEncoder.setVertexBuffer(0, this._positionBuffer);
         passEncoder.setVertexBuffer(1, this._normalBuffer);
@@ -526,15 +563,12 @@ export class PipelineBuildingSSAO extends Pipeline {
         passEncoder.setVertexBuffer(3, this._highlightedBuffer);
         passEncoder.setVertexBuffer(4, this._thematicValidityBuffer);
         passEncoder.setVertexBuffer(5, this._skippedBuffer);
-        passEncoder.setIndexBuffer(this._indicesBuffer, 'uint32');
+        passEncoder.setIndexBuffer(indices, 'uint32');
         passEncoder.setBindGroup(0, this._renderInfoBindGroup);
         passEncoder.setBindGroup(1, this._cameraBindGroup);
         passEncoder.setBindGroup(2, this._terrainBindGroup);
 
-        const indexCount = this._indicesBuffer.size / Uint32Array.BYTES_PER_ELEMENT;
-        if (indexCount > 0) {
-            passEncoder.drawIndexed(indexCount);
-        }
+        passEncoder.drawIndexed(indices.size / Uint32Array.BYTES_PER_ELEMENT);
     }
 
     /**
@@ -569,8 +603,8 @@ export class PipelineBuildingSSAO extends Pipeline {
      * @returns Shared SSAO attachments, bind groups, and composite pipeline.
      */
     private static _ensureSharedState(renderer: Renderer): SharedSsaoState {
-        const width = 2 * renderer.pixelWidth;
-        const height = 2 * renderer.pixelHeight;
+        const width = SSAO_GEOMETRY_SCALE * renderer.pixelWidth;
+        const height = SSAO_GEOMETRY_SCALE * renderer.pixelHeight;
         const existing = this._sharedState.get(renderer);
         if (existing && existing.width === width && existing.height === height) {
             return existing;

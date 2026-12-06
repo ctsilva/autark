@@ -1,6 +1,6 @@
 /**
  * @module ResizeEvents
- * Window resize controller for a map instance.
+ * Canvas layout and device pixel ratio controller.
  *
  * This module defines the `ResizeEvents` class, which keeps the map viewport in
  * sync with the canvas layout size. It updates the camera and renderer using the
@@ -11,12 +11,7 @@
 import { AutkMap } from './map';
 
 /**
- * Window resize controller for the map viewport.
- *
- * `ResizeEvents` binds a single window-level resize listener and forwards each
- * event to the module's resize function. The resize routine reads the canvas's
- * current layout size, updates the camera and renderer to match, and then asks
- * the map UI to recompute any size-dependent layout.
+ * Keeps a map sized to its own canvas, including when a parent tab is revealed.
  */
 export class ResizeEvents {
     /** Reference to the owning map instance. */
@@ -24,6 +19,8 @@ export class ResizeEvents {
 
     /** Bound resize handler stored for add/remove listener symmetry. */
     private _onResize: () => void;
+    private _observer?: ResizeObserver;
+    private _lastSize?: [number, number, number];
 
     /**
      * Creates a resize interaction controller for a map instance.
@@ -32,19 +29,18 @@ export class ResizeEvents {
      */
     constructor(map: AutkMap) {
         this._map = map;
-        this._onResize = this.resize.bind(this);
+        this._onResize = () => this.resize(true);
     }
 
     /**
-     * Attaches the resize listener to the window.
-     *
-     * Repeated calls register the same bound handler again because the method does
-     * not guard against duplicate bindings.
-     *
-     * @returns Nothing. Future window resize events are forwarded to {@link ResizeEvents.resize}.
+     * Observes canvas layout and listens for window changes that can change pixel ratio.
      */
     bindEvents(): void {
         window.addEventListener('resize', this._onResize);
+        if (!this._observer && typeof ResizeObserver !== 'undefined') {
+            this._observer = new ResizeObserver(() => this.resize());
+            this._observer.observe(this._map.canvas);
+        }
     }
 
     /**
@@ -57,26 +53,34 @@ export class ResizeEvents {
      */
     destroyEvents(): void {
         window.removeEventListener('resize', this._onResize);
+        this._observer?.disconnect();
+        this._observer = undefined;
+        this._lastSize = undefined;
     }
 
     /**
      * Synchronizes the map viewport with the canvas's current layout size.
      *
-     * The method reads the canvas element's `offsetWidth` and `offsetHeight`,
+     * The method reads the canvas element's `clientWidth` and `clientHeight`,
      * uses `window.devicePixelRatio` with a fallback of `1`, then propagates the
      * updated dimensions to the camera, renderer, and UI. It does not modify the
      * canvas size directly in this class; resizing is delegated to the renderer.
      *
      * @returns Nothing. The camera, renderer, and UI are updated for the current viewport size.
      */
-    resize(): void {
+    resize(force = false): void {
         const canvas = this._map.canvas;
-        const width = canvas.offsetWidth;
-        const height = canvas.offsetHeight;
+        const width = canvas.clientWidth;
+        const height = canvas.clientHeight;
         const devicePixelRatio = window.devicePixelRatio || 1;
-
-        this._map.camera.resize(width, height);
-        this._map.renderer.resize(width, height, devicePixelRatio);
-        this._map.ui.handleResize();
+        if (!(width > 0 && height > 0)) {
+            // A reveal at the previous size must still apply a view requested while hidden.
+            this._lastSize = undefined;
+            return;
+        }
+        const last = this._lastSize;
+        if (!force && last && last[0] === width && last[1] === height && last[2] === devicePixelRatio) return;
+        this._lastSize = [width, height, devicePixelRatio];
+        this._map.resizeViewport(width, height, devicePixelRatio);
     }
 }

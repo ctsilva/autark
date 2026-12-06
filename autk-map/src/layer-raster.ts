@@ -86,7 +86,7 @@ export class RasterLayer extends Layer {
 
     resolveColorDomain(values: Float32Array, config: ColorMapConfig): ResolvedDomain {
         const names = this._categoryNames;
-        if (!names || !ColorMap.isCategorical(config.interpolator ?? config)) {
+        if (config.explicitStops || !names || !ColorMap.isCategorical(config.interpolator ?? config)) {
             return ColorMap.resolveDomainFromData(values, config);
         }
         const observed = new Set<string>();
@@ -114,7 +114,8 @@ export class RasterLayer extends Layer {
     /** Categorical pixels must not be interpolated with neighboring class colors. */
     get isCategoricalRaster(): boolean {
         const { config } = this._layerRenderInfo.colormap;
-        return this._rasterMode === 'scalar' && ColorMap.isCategorical(config.interpolator ?? config);
+        return this._rasterMode === 'scalar' && (config.explicitStops
+            ? config.explicitStops.interpolation === 'step' : ColorMap.isCategorical(config.interpolator ?? config));
     }
 
     override get supportsColorMap(): boolean { return this._rasterMode !== 'rgb'; }
@@ -349,6 +350,20 @@ export class RasterLayer extends Layer {
         const rasterData = new Float32Array(this._rasterResX * this._rasterResY * 4);
 
         const { config, computedDomain } = this._layerRenderInfo.colormap;
+        if (config.explicitStops) {
+            const colorOf = ColorMap.getExplicitColorFunction(config.explicitStops);
+            for (let i = 0; i < rasterValues.length; i++) {
+                const color = colorOf(rasterValues[i]);
+                if (!color) continue;
+                const offset = i * 4;
+                rasterData[offset] = color.r;
+                rasterData[offset + 1] = color.g;
+                rasterData[offset + 2] = color.b;
+                rasterData[offset + 3] = color.alpha * 255;
+            }
+            this._rasterData = rasterData;
+            return;
+        }
         if (this.isCategoricalRaster) {
             const domain = (typeof computedDomain?.[0] === 'string'
                 ? computedDomain

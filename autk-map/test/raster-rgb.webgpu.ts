@@ -88,7 +88,7 @@ export async function runWebGpuCases() {
         map.updateRaster('image', { collection: source, property: 'scalar', transferFunction: { mode: 'linear' } });
         map.updateRenderInfo('image', { isColorMap: true });
         const scalar = await pixels();
-        const legend = document.querySelector<HTMLElement>('#autkMapLegend')!;
+        const legend = canvas.parentElement!.querySelector<HTMLElement>('[id^="autkMapLegend"]')!;
         assert(legend.style.visibility === 'visible', 'Scalar legend is missing');
         map.updateRaster('image', { collection: source, property: ['r', 'g', 'b'] });
         assert(legend.style.visibility === 'hidden' && !layer.supportsColorMap && layer.rasterValues.length === 0, 'RGB kept scalar UI/data');
@@ -111,6 +111,15 @@ export async function runWebGpuCases() {
         assert(rejections === 2 && layer.rasterMode === 'scalar' && legend.style.visibility === 'visible', 'Rejected update changed mode or legend');
         same(scalar, await pixels(), 'Rejected update changed displayed pixels');
         checks.push('wrong dimensions and invalid range preserve the displayed image');
+
+        map.updateColorMap('image', { colorMap: { explicitStops: { interpolation: 'step', stops: [
+            { value: 0, color: '#ff000080' }, { value: 8, color: '#0000ff' },
+        ] } } });
+        const explicit = await pixels();
+        near(rgba(explicit, 34, 94), [128, 0, 0, 128], 'Explicit lower raster stop');
+        near(rgba(explicit, 34, 34), [0, 0, 255, 255], 'Explicit upper raster stop');
+        map.updateColorMap('image', { colorMap: { explicitStops: null } });
+        checks.push('explicit scalar stops and alpha');
 
         source.features[0].properties!.classes = Array.from({ length: 16 }, (_, i) =>
             i < 8 ? (i % 4 < 2 ? 0 : 10) : (i % 4 < 2 ? 30 : 99));

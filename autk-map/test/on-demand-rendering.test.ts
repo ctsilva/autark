@@ -15,7 +15,7 @@ import { AutkMapUi } from '../src/map-ui';
 import { TERRAIN_TILE_SOURCES } from '../src/terrain-tile-source';
 import { isStreamingHeightSource, type StaticHeightSource } from '../src/height-source';
 import { TerrainRenderer } from '../src/renderer-terrain';
-import { MapEvent } from '../src/types-events';
+import { MapEvent, MapRuntimeEvent } from '../src/types-events';
 
 /** Stand-in for the terrain render path, which needs a GPU device; it records how the map drives it. */
 interface FakeTerrainPath {
@@ -166,6 +166,7 @@ beforeEach(() => {
 
     // Only the WebGPU boundary is replaced: scheduling, input handling, camera, layers and picking state are real.
     vi.spyOn(Renderer.prototype, 'init').mockResolvedValue(undefined);
+    vi.spyOn(Renderer.prototype, 'isInitialized', 'get').mockReturnValue(true);
     vi.spyOn(Renderer.prototype, 'readPickingResults').mockResolvedValue([0]);
     vi.spyOn(Triangles2DLayer.prototype, 'createPipeline').mockImplementation(() => undefined);
     vi.spyOn(RasterLayer.prototype, 'createPipeline').mockImplementation(() => undefined);
@@ -202,6 +203,39 @@ async function createMap(): Promise<{ map: AutkMap; canvas: FakeCanvas }> {
     return { map, canvas };
 }
 
+describe('embedded map readiness', () => {
+    it('reports setup success only while the initialized map is alive', async () => {
+        const map = new AutkMap(new FakeCanvas() as unknown as HTMLCanvasElement, { showUi: false });
+        expect(map.isInitialized).toBe(false);
+        await map.init();
+        expect(map.isInitialized).toBe(true);
+        map.destroy();
+        expect(map.isInitialized).toBe(false);
+    });
+
+    it('resolves without reporting success when WebGPU is unavailable', async () => {
+        vi.restoreAllMocks();
+        vi.stubGlobal('navigator', {});
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const map = new AutkMap(new FakeCanvas() as unknown as HTMLCanvasElement, { showUi: false });
+        expect(await AutkMap.isSupported()).toBe(false);
+        await expect(map.init()).resolves.toBeUndefined();
+        expect(map.isInitialized).toBe(false);
+        map.destroy();
+    });
+
+    it('probes for an adapter without allocating a device', async () => {
+        const requestDevice = vi.fn();
+        const requestAdapter = vi.fn().mockResolvedValueOnce({ requestDevice })
+            .mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('unavailable'));
+        vi.stubGlobal('navigator', { gpu: { requestAdapter } });
+        expect(await AutkMap.isSupported()).toBe(true);
+        expect(await AutkMap.isSupported()).toBe(false);
+        expect(await AutkMap.isSupported()).toBe(false);
+        expect(requestDevice).not.toHaveBeenCalled();
+    });
+});
+
 /** A map rendering on demand whose first frame has been drawn, so it is idle. */
 async function idleOnDemandMap(): Promise<{ map: AutkMap; canvas: FakeCanvas }> {
     const created = await createMap();
@@ -210,10 +244,10 @@ async function idleOnDemandMap(): Promise<{ map: AutkMap; canvas: FakeCanvas }> 
     return created;
 }
 
-/** Pointer events reach the map through its document capture listeners, with the pressed element as target. */
-function pointer(type: string, target: unknown, init: Record<string, unknown> = {}): void {
-    documentTarget.fire(type, {
-        target, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 0, clientX: 0, clientY: 0, ...init,
+/** Dispatches a canvas-local pointer event. */
+function pointer(type: string, canvas: FakeCanvas, init: Record<string, unknown> = {}): void {
+    canvas.fire(type, {
+        pointerType: 'mouse', pointerId: 1, button: 0, buttons: 0, clientX: 0, clientY: 0, ...init,
     });
 }
 
@@ -231,6 +265,117 @@ function pinch(canvas: FakeCanvas): void {
     pointer('pointerup', canvas, { ...touch, pointerId: 2, clientX: 260, clientY: 100 });
     pointer('pointerup', canvas, { ...touch, pointerId: 1, clientX: 100, clientY: 100 });
 }
+
+describe('geographic view state', () => {
+    it('defers hidden view requests and preserves scale when the canvas is resized', async () => {
+        const canvas = new FakeCanvas();
+        canvas.clientWidth = 0;
+        canvas.clientHeight = 0;
+        const observers: Array<() => void> = [];
+        vi.stubGlobal('ResizeObserver', class {
+            constructor(callback: () => void) { observers.push(callback); }
+            observe(): void {}
+            disconnect(): void {}
+        });
+        const map = new AutkMap(canvas as unknown as HTMLCanvasElement, { showUi: false });
+        const resize = vi.spyOn(map.renderer, 'resize');
+        map.setView({ center: { longitude: 2, latitude: 45 }, zoom: 5 });
+        await map.init();
+        map.setView({ center: { longitude: 3, latitude: 46 }, zoom: 7 });
+        expect(map.getView()).toBeNull();
+        map.draw();
+        const before = renders();
+        frames.run(2);
+        expect(renders()).toBe(before);
+
+        canvas.clientWidth = 400;
+        canvas.clientHeight = 300;
+        observers[0]();
+        frames.run(2);
+        expect(map.getView()?.center.longitude).toBeCloseTo(3, 5);
+        expect(map.getView()?.zoom).toBeCloseTo(7, 5);
+        expect(renders()).toBe(before + 1);
+
+        canvas.clientWidth = 520;
+        canvas.clientHeight = 440;
+        observers[0]();
+        expect(resize).toHaveBeenLastCalledWith(520, 440, 1);
+        expect(map.getView()?.zoom).toBeCloseTo(7, 5);
+        map.destroy();
+    });
+
+    it.each(['perspective', 'orthographic'] as const)('round-trips a tilted %s camera', async (projection) => {
+        const { map } = await createMap();
+        const center = { longitude: 2.35, latitude: 48.86 };
+        map.setView({ center, zoom: 7, bearing: 37, pitch: 25, projection });
+        const view = map.getView()!;
+        expect(view.center.longitude).toBeCloseTo(center.longitude, 6);
+        expect(view.center.latitude).toBeCloseTo(center.latitude, 6);
+        expect(view.zoom).toBeCloseTo(7, 6);
+        expect(view.bearing).toBeCloseTo(37, 5);
+        expect(view.pitch).toBeCloseTo(25, 5);
+        expect(map.getResolution()).toBeGreaterThan(0);
+        expect(map.getBounds()?.every(Number.isFinite)).toBe(true);
+        map.setView({ center, zoom: 7 });
+        expect(map.getView()?.bearing).toBe(0);
+        expect(map.getView()?.pitch).toBe(0);
+        map.destroy();
+    });
+
+    it('reports user settlement, disables input, and keeps programmatic movement available', async () => {
+        const { map, canvas } = await createMap();
+        const settled = vi.fn();
+        map.events.on(MapRuntimeEvent.VIEW_SETTLED, settled);
+        map.setView({ center: { longitude: 2, latitude: 45 }, zoom: 7 });
+        const before = map.getView();
+        expect(settled).toHaveBeenLastCalledWith({ source: 'api' });
+        map.setNavigationEnabled(false);
+        drag(canvas, false);
+        canvas.fire('wheel', { deltaY: 100, clientX: 100, clientY: 100 });
+        expect(map.getView()).toEqual(before);
+        map.setNavigationEnabled(true);
+        drag(canvas, false);
+        expect(map.getView()?.center).not.toEqual(before?.center);
+        expect(settled).toHaveBeenLastCalledWith({ source: 'user' });
+        map.destroy();
+    });
+
+    it('leaves a second canvas navigable after the first map is destroyed', async () => {
+        const first = await createMap();
+        const second = await createMap();
+        const view = { center: { longitude: 2, latitude: 45 }, zoom: 6 };
+        first.map.setView(view);
+        second.map.setView(view);
+        const original = second.map.getView();
+        drag(first.canvas, false);
+        expect(second.map.getView()).toEqual(original);
+        first.map.destroy();
+        drag(second.canvas, false);
+        expect(second.map.getView()?.center).not.toEqual(original?.center);
+        second.map.destroy();
+    });
+
+    it('animates to the destination and settles an interrupted flight promise', async () => {
+        const { map, canvas } = await createMap();
+        const center = { longitude: 2, latitude: 45 };
+        map.setView({ center, zoom: 6 });
+        const destination = { center: { longitude: 3, latitude: 46 }, zoom: 8 };
+        const flight = map.flyTo(destination, { duration: 40, easing: progress => progress });
+        frames.run(2);
+        expect(map.getView()?.center.longitude).toBeCloseTo(2.5, 6);
+        frames.run(2);
+        await flight;
+        expect(map.getView()?.zoom).toBeCloseTo(8, 6);
+        const interrupted = map.flyTo({ center, zoom: 6 }, { duration: 200 });
+        frames.run(2);
+        drag(canvas, false);
+        await interrupted;
+        const result = map.getView();
+        frames.run(12);
+        expect(map.getView()).toEqual(result);
+        map.destroy();
+    });
+});
 
 type Change = (context: { map: AutkMap; canvas: FakeCanvas }) => void;
 
@@ -685,7 +830,7 @@ describe('continuous rendering and teardown', () => {
         expect(frames.pending).toBe(0);
         map.destroy();
         expect(branding.remove).toHaveBeenCalledOnce();
-        expect(disconnect).toHaveBeenCalledOnce();
+        expect(disconnect).toHaveBeenCalledTimes(2);
     });
 
     it('uses continuous rendering when fps is provided as an option', async () => {

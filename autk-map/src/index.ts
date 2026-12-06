@@ -12,7 +12,8 @@
 export { AutkMap } from './map';
 
 /** Default point radius and generic polyline width in local planar units. */
-export { DEFAULT_POINT_SIZE, DEFAULT_LINE_WIDTH } from './types-layers';
+export { DEFAULT_POINT_SIZE, DEFAULT_LINE_WIDTH, DEFAULT_POINT_MARKER_SIZE } from './types-layers';
+export type { BuildingExtrusionOptions, BuildingHeightScale } from '@urban-toolkit/autk-core';
 
 /** WebGPU renderer used by the map controller. */
 export { Renderer } from './renderer';
@@ -31,6 +32,10 @@ export type {
     /** A rectangle `[minX, minY, maxX, maxY]` in the coordinates of the data given to the map. */
     MapBounds,
     MapOptions,
+    MapView,
+    FlyToOptions,
+    QueryFeaturesOptions,
+    UpdateCollectionOptions,
     MapUiConfig,
     SetViewParams,
     TooltipProvider,
@@ -44,6 +49,8 @@ export type {
     LoadMeshParams,
     /** Parameters for loading a tile basemap. */
     LoadTilesParams,
+    LoadImageParams,
+    SetLayerLabelsParams,
     /** Parameters for updating raster values and related raster color state. */
     UpdateRasterParams,
     /** Parameters for updating thematic values from a feature collection. */
@@ -55,6 +62,9 @@ export type {
     /** Options for continuous or on-demand rendering with `draw()`. */
     MapDrawOptions,
 } from './api';
+export type { LayerLabelStyle } from './label-overlay';
+export { resolveFeatureStyles } from './feature-style';
+export type { FeatureScalarScale, FeatureColorScale, LayerFeatureScales } from './feature-style';
 
 /** Ready-made tile sources for `AutkMap.loadTiles`. Each provider sets its own terms of use. */
 export { TILE_SOURCES } from './tile-source';
@@ -67,13 +77,36 @@ export type { TerrainMemory, TerrainTileStats, TerrainTiming } from './height-so
 export type { TimingSummary } from './terrain-timing';
 
 /** Tile source and coordinate-system types used by `AutkMap.loadTiles`. */
-export type { TileSource, ResolvedTileSource } from './tile-source';
+export type {
+    TileSource, CustomTileSource, RasterTileSource, ResolvedTileSource,
+    ResolvedRasterTileSource, ResolvedCustomTileSource, RawTileSamples, TileLoadResult, TileSourceBounds,
+} from './tile-source';
+export { ADVANCED_TILE_SOURCES } from './advanced-tile-sources';
 export type { TileTheme } from './tile-theme';
 export type { TileCredit, TileAttribution } from './attribution';
 
 /** Statistics types returned by `AutkMap.getTileStats` and `AutkMap.renderStats`. */
 export { TileLayer } from './layer-tiles';
 export type { TileLayerOptions, TileLayerStats } from './layer-tiles';
+export type { RasterTileSample } from './raster-tile-samples';
+export type { RasterBandExpression, RasterColorStyle } from './raster-color-style';
+export type { ImageOverlayCoordinates, ImageOverlaySource } from './layer-image-overlay';
+export { createWmsTileSource } from './wms-tile-source';
+export type { WmsTileSourceOptions } from './wms-tile-source';
+export { createPmtilesRasterSource } from './pmtiles-raster-source';
+export type { PmtilesRasterSourceOptions } from './pmtiles-raster-source';
+export { createHillshadeTileSource } from './hillshade-tile-source';
+export type { HillshadeOptions, HillshadeTileSourceOptions } from './hillshade-tile-source';
+export { createCogTileSource } from './cog-tile-source';
+export type { CogTileFileOptions, CogTileSourceOptions } from './cog-tile-source';
+export { createGeoZarrTileSource } from './geozarr-tile-source';
+export type { GeoZarrTileSourceOptions } from './geozarr-tile-source';
+export { VectorTileLayer } from './layer-vector-tiles';
+export type { VectorTileLayerOptions } from './layer-vector-tiles';
+export { listVectorTileSourceLayers } from './vector-tile-source';
+export type {
+    LoadVectorTilesParams, VectorTileSource, VectorTileFeatureHit, VectorTileFeatureId, VectorTileGeometry,
+} from './vector-tile-source';
 export type { TileSelectionOptions, TerrainImageryDetail } from './tile-selection';
 export type { TileStoreStats } from './tile-store';
 export type { FrameStatsSnapshot } from './frame-stats';
@@ -92,6 +125,8 @@ export type {
     LayerColormap,
     /** Layer rendering configuration. */
     LayerRenderInfo,
+    LayerFeatureStyle,
+    PointMarkerStyle,
     /** Layer geometry and derived data payload. */
     LayerData,
     /** Layer thematic values and domain metadata. */
@@ -111,9 +146,9 @@ export { MapStyle } from './map-style';
 export type { MapStylePresetId, MapStyleShape } from './map-style';
 
 /** Map event enums and interaction status values. */
-export { MapEvent, MouseStatus } from './types-events';
+export { MapEvent, MapRuntimeEvent, MouseStatus } from './types-events';
 
 /** Typed event payloads emitted by the map event bus. */
-export type { MapEventData, MapEventRecord, NamedSelectionEventData } from './types-events';
+export type { MapEventData, MapEventRecord, MapRuntimeEventRecord, MapViewEventData, NamedSelectionEventData, TileProgress } from './types-events';
 
 export type { ElevationValidationOptions, ElevationValidationStats } from '@urban-toolkit/autk-core';

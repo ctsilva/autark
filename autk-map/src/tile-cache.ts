@@ -41,6 +41,11 @@ export type TileEvictionReason = 'pressure' | 'removed';
 /** Callback run for an entry that leaves the cache while holding a value. */
 export type TileEvictionHandler<T> = (entry: TileEntry<T>, reason: TileEvictionReason) => void;
 
+interface TileCacheBudget<T> {
+    maxBytes?: number;
+    sizeOf?: (value: T) => number;
+}
+
 /**
  * LRU cache of tiles keyed by string.
  *
@@ -53,21 +58,32 @@ export class TileCache<T> {
     private frame = 0;
     private maxEntries: number;
     private readonly onEvict: TileEvictionHandler<T> | undefined;
+    private readonly maxBytes: number;
+    private readonly sizeOf: (value: T) => number;
+    private bytes = 0;
 
     /**
      * Creates a cache.
      *
      * @param maxEntries - Soft limit on the number of entries; at least 1.
      * @param onEvict - Called for each entry removed while it holds a value.
+     * @param budget - Optional soft byte limit and a size for each ready value.
      */
-    constructor(maxEntries: number, onEvict?: TileEvictionHandler<T>) {
+    constructor(maxEntries: number, onEvict?: TileEvictionHandler<T>, budget: TileCacheBudget<T> = {}) {
         this.maxEntries = Math.max(1, Math.floor(maxEntries));
         this.onEvict = onEvict;
+        this.maxBytes = Math.max(0, budget.maxBytes ?? Infinity);
+        this.sizeOf = budget.sizeOf ?? (() => 0);
     }
 
     /** Number of entries, in any state. */
     get size(): number {
         return this.entries.size;
+    }
+
+    /** Estimated bytes of owned ready values. */
+    get readyBytes(): number {
+        return this.bytes;
     }
 
     /** Current limit on the number of entries. */
@@ -172,6 +188,7 @@ export class TileCache<T> {
         entry.state = 'ready';
         entry.value = value;
         entry.error = undefined;
+        this.bytes += this.sizeOf(value);
         this.evictOverflow();
         return entry;
     }
@@ -216,6 +233,7 @@ export class TileCache<T> {
 
     private release(entry: TileEntry<T>, reason: TileEvictionReason): void {
         if (entry.state === 'ready') {
+            this.bytes -= this.sizeOf(entry.value!);
             this.onEvict?.(entry, reason);
             entry.value = undefined;
         }
@@ -223,10 +241,11 @@ export class TileCache<T> {
 
     /** Evicts the least recently used entries that are neither loading nor used in this frame. */
     private evictOverflow(): void {
-        if (this.entries.size <= this.maxEntries) return;
+        if (this.entries.size <= this.maxEntries && this.bytes <= this.maxBytes) return;
         for (const [key, entry] of this.entries) {
-            if (this.entries.size <= this.maxEntries) break;
+            if (this.entries.size <= this.maxEntries && this.bytes <= this.maxBytes) break;
             if (entry.state === 'loading' || entry.lastUsedFrame === this.frame) continue;
+            if (this.entries.size <= this.maxEntries && entry.state !== 'ready') continue;
             this.entries.delete(key);
             this.release(entry, 'pressure');
         }

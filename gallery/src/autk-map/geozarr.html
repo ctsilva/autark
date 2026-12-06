@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Autark — Stream a GeoZarr raster</title>
+    <link rel="stylesheet" href="../../example.css">
+</head>
+<body class="gallery-example">
+    <a class="skip-link" href="#main">Skip to example</a>
+    <header class="site-header">
+        <nav class="navigation" aria-label="Main navigation">
+            <a class="wordmark" href="../../index.html">Autark<span>Gallery</span></a>
+            <a class="guide-link" href="https://autarkjs.org/autk-map/">Map guide ↗</a>
+        </nav>
+    </header>
+    <main id="main" class="example-main">
+        <a class="back-link" href="../../index.html">← All examples</a>
+        <section class="introduction">
+            <p class="eyebrow">Imagery and terrain</p>
+            <h1>Stream a GeoZarr raster</h1>
+            <p class="description">Explore a Sentinel-2 scene streamed from the public EOPF Explorer.</p>
+        </section>
+        <section class="map-panel">
+            <div class="panel-header">
+                <h2>Hvolsvöllur, Iceland</h2>
+                <p class="map-status" role="status" data-example-status>Loading map…</p>
+            </div>
+            <div class="map-stage" aria-busy="true">
+                <canvas aria-label="Sentinel-2 view of Hvolsvöllur" aria-describedby="sample-status"></canvas>
+            </div>
+            <div class="panel-footer"><output id="sample-status" aria-live="polite">Click a pixel to read its red, green, and blue reflectance.</output></div>
+        </section>
+    </main>
+    <script type="module" src="./geozarr.ts"></script>
+</body>
+</html>

@@ -1,0 +1,343 @@
+import type { Camera } from '@urban-toolkit/autk-core';
+import type { FeatureCollection, Geometry, Position } from 'geojson';
+import { featureProperty } from './feature-style';
+
+/** Text drawn at a feature's point, polygon center, or line midpoint. */
+export interface LayerLabelStyle {
+    /** Property name from which to read each label's text. */
+    property: string;
+    /** A CSS font family. Defaults to sans-serif. */
+    fontFamily?: string;
+    /** CSS font shorthand when the document specifies a complete font. */
+    font?: string;
+    /** Font size in CSS pixels. Defaults to 13. */
+    fontSize?: number;
+    fillColor?: string;
+    haloColor?: string;
+    /** Thickness outside each glyph in CSS pixels. Defaults to 2 when a halo color is supplied. */
+    haloWidth?: number;
+    align?: CanvasTextAlign;
+    baseline?: CanvasTextBaseline;
+    /** By default line labels follow the line, and other labels are horizontal. */
+    placement?: 'point' | 'line';
+}
+
+export interface LabelRenderState {
+    visible: boolean;
+    opacity: number;
+    isFeatureHidden?: (index: number) => boolean;
+}
+
+type Point = readonly [x: number, y: number];
+type Box = readonly [left: number, top: number, right: number, bottom: number];
+interface Anchor { point: Point; path?: Position[]; weight: number }
+interface Label extends Anchor { sourceIndex: number; text: string }
+
+function lineAnchor(line: Position[]): Anchor | undefined {
+    const lengths = line.slice(1).map(([x, y], i) => Math.hypot(x - line[i][0], y - line[i][1]));
+    const total = lengths.reduce((sum, length) => sum + length, 0);
+    if (!(total > 0)) return undefined;
+    let remaining = total / 2;
+    for (const [index, length] of lengths.entries()) {
+        if (length > 0 && remaining <= length) {
+            const [x, y] = line[index];
+            const [nextX, nextY] = line[index + 1];
+            const dx = nextX - x, dy = nextY - y;
+            return { point: [x + dx * remaining / length, y + dy * remaining / length], path: line, weight: total };
+        }
+        remaining -= length;
+    }
+    return undefined;
+}
+
+function polygonAnchor(rings: Position[][]): Anchor | undefined {
+    const outer = rings[0];
+    if (!outer?.length) return undefined;
+    const [x0, y0] = outer[0];
+    let twiceArea = 0, sumX = 0, sumY = 0, minY = y0, maxY = y0;
+    for (let index = 0; index < outer.length; index++) {
+        const [a, b] = outer[index];
+        const [c, d] = outer[(index + 1) % outer.length];
+        const x = a - x0, y = b - y0;
+        const nextX = c - x0, nextY = d - y0;
+        const cross = x * nextY - nextX * y;
+        twiceArea += cross;
+        sumX += (x + nextX) * cross;
+        sumY += (y + nextY) * cross;
+        minY = Math.min(minY, b);
+        maxY = Math.max(maxY, b);
+    }
+    if (twiceArea === 0) return undefined;
+    const weight = Math.abs(twiceArea);
+    const centroid: Point = [x0 + sumX / (3 * twiceArea), y0 + sumY / (3 * twiceArea)];
+
+    // Horizontal sections through the polygon exclude holes by the even-odd rule.
+    // If a concave polygon's area centroid is outside, pick the widest section.
+    let best: { point: Point; width: number } | undefined;
+    for (const y of [centroid[1], minY + 0.25 * (maxY - minY), (minY + maxY) / 2, maxY - 0.25 * (maxY - minY)]) {
+        const intersections: number[] = [];
+        for (const ring of rings) {
+            for (let index = 0; index < ring.length; index++) {
+                const [x1, y1] = ring[index];
+                const [x2, y2] = ring[(index + 1) % ring.length];
+                if ((y1 > y) !== (y2 > y)) intersections.push(x1 + (y - y1) * (x2 - x1) / (y2 - y1));
+            }
+        }
+        intersections.sort((a, b) => a - b);
+        for (let index = 0; index + 1 < intersections.length; index += 2) {
+            const left = intersections[index], right = intersections[index + 1];
+            if (y === centroid[1] && centroid[0] > left && centroid[0] < right) return { point: centroid, weight };
+            const width = right - left;
+            if (width > (best?.width ?? 0)) best = { point: [(left + right) / 2, y], width };
+        }
+    }
+    return best && { point: best.point, weight };
+}
+
+function bestAnchor<T>(values: readonly T[], evaluate: (value: T) => Anchor | undefined): Anchor | undefined {
+    let best: Anchor | undefined;
+    for (const value of values) {
+        const candidate = evaluate(value);
+        if (candidate && (!best || candidate.weight > best.weight)) best = candidate;
+    }
+    return best;
+}
+
+function pointAnchor([x, y]: Position): Anchor | undefined {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined;
+    return { point: [x, y], weight: 1 };
+}
+
+function geometryAnchor(geometry: Geometry | null): Anchor | undefined {
+    switch (geometry?.type) {
+        case 'Point': return pointAnchor(geometry.coordinates);
+        case 'MultiPoint': return bestAnchor(geometry.coordinates, pointAnchor);
+        case 'LineString': return lineAnchor(geometry.coordinates);
+        case 'MultiLineString': return bestAnchor(geometry.coordinates, lineAnchor);
+        case 'Polygon': return polygonAnchor(geometry.coordinates);
+        case 'MultiPolygon': return bestAnchor(geometry.coordinates, polygonAnchor);
+        case 'GeometryCollection': return bestAnchor(geometry.geometries, geometryAnchor);
+    }
+}
+
+function labelBox(metrics: TextMetrics, x: number, y: number, angle: number, padding: number): Box {
+    const left = -metrics.actualBoundingBoxLeft - padding, right = metrics.actualBoundingBoxRight + padding;
+    const top = -metrics.actualBoundingBoxAscent - padding, bottom = metrics.actualBoundingBoxDescent + padding;
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    const corners: Point[] = [[left, top], [right, top], [right, bottom], [left, bottom]];
+    const xs = corners.map(([a, b]) => x + a * cos - b * sin);
+    const ys = corners.map(([a, b]) => y + a * sin + b * cos);
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
+function curvedLabel(context: CanvasRenderingContext2D, text: string, path: Position[], project: (point: Point) => Point | undefined,
+    halo: number, collisions: LabelCollisions): void {
+    const points: Point[] = [];
+    for (const [x, y] of path) {
+        const point = project([x, y]);
+        if (!point) return;
+        const previous = points[points.length - 1];
+        if (!previous || point[0] !== previous[0] || point[1] !== previous[1]) points.push(point);
+    }
+    if (points.length < 2) return;
+    if (points[0][0] > points[points.length - 1][0]) points.reverse();
+    const lengths = points.slice(1).map(([x, y], i) => Math.hypot(x - points[i][0], y - points[i][1]));
+    const total = lengths.reduce((sum, length) => sum + length, 0);
+    const glyphs = text.match(/\P{Mark}\p{Mark}*|\p{Mark}+/gu) ?? [];
+    context.save();
+    context.textAlign = 'center';
+    const metrics = glyphs.map(glyph => context.measureText(glyph));
+    const textWidth = metrics.reduce((sum, glyph) => sum + glyph.width, 0);
+    if (textWidth > total) { context.restore(); return; }
+
+    const placements: Array<{ text: string; x: number; y: number; angle: number }> = [];
+    let start = (total - textWidth) / 2;
+    let index = 0;
+    let traversed = 0;
+    let box: Box = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const [i, character] of glyphs.entries()) {
+        const distance = start + metrics[i].width / 2;
+        start += metrics[i].width;
+        while (index < lengths.length - 1 && distance > traversed + lengths[index]) traversed += lengths[index++];
+        const [x0, y0] = points[index], [x1, y1] = points[index + 1];
+        const fraction = (distance - traversed) / lengths[index];
+        const x = x0 + (x1 - x0) * fraction, y = y0 + (y1 - y0) * fraction;
+        const angle = Math.atan2(y1 - y0, x1 - x0);
+        const previous = placements[placements.length - 1];
+        if (previous && Math.abs(Math.atan2(Math.sin(angle - previous.angle), Math.cos(angle - previous.angle))) > Math.PI / 4) {
+            context.restore();
+            return;
+        }
+        const bounds = labelBox(metrics[i], x, y, angle, halo + 2);
+        box = [Math.min(box[0], bounds[0]), Math.min(box[1], bounds[1]), Math.max(box[2], bounds[2]), Math.max(box[3], bounds[3])];
+        placements.push({ text: character, x, y, angle });
+    }
+    if (placements.length && collisions.add(box)) {
+        for (const placement of placements) {
+            context.save();
+            context.translate(placement.x, placement.y);
+            context.rotate(placement.angle);
+            if (halo > 0) context.strokeText(placement.text, 0, 0);
+            context.fillText(placement.text, 0, 0);
+            context.restore();
+        }
+    }
+    context.restore();
+}
+
+/** Square buckets bound the collision search to labels near the new candidate. */
+class LabelCollisions {
+    private readonly buckets = new Map<number, Box[]>();
+    private readonly columns: number;
+
+    constructor(private readonly width: number, private readonly height: number) {
+        this.columns = Math.ceil(width / 64) + 1;
+    }
+
+    add(box: Box): boolean {
+        const [left, top, right, bottom] = box;
+        const startX = Math.floor(Math.max(0, left) / 64), endX = Math.floor(Math.min(this.width, right) / 64);
+        const startY = Math.floor(Math.max(0, top) / 64), endY = Math.floor(Math.min(this.height, bottom) / 64);
+        for (let row = startY; row <= endY; row++) {
+            for (let col = startX; col <= endX; col++) {
+                if (this.buckets.get(row * this.columns + col)?.some(other =>
+                    left < other[2] && right > other[0] && top < other[3] && bottom > other[1])) return false;
+            }
+        }
+        for (let row = startY; row <= endY; row++) {
+            for (let col = startX; col <= endX; col++) {
+                const key = row * this.columns + col;
+                const entries = this.buckets.get(key) ?? [];
+                entries.push(box);
+                this.buckets.set(key, entries);
+            }
+        }
+        return true;
+    }
+}
+
+/** Draws ready-to-place text above the map on a transparent, noninteractive canvas. */
+export class LabelOverlay {
+    private readonly labels = new Map<string, { style: LayerLabelStyle; features: Label[] }>();
+    private canvas?: HTMLCanvasElement;
+    private context?: CanvasRenderingContext2D;
+
+    constructor(private readonly mapCanvas: HTMLCanvasElement) {}
+
+    get hasLabels(): boolean { return [...this.labels.values()].some(layer => layer.features.length > 0); }
+
+    hasLayer(id: string): boolean { return this.labels.has(id); }
+
+    updateCollection(id: string, collection: FeatureCollection<Geometry | null>): void {
+        const layer = this.labels.get(id);
+        if (layer) this.set(id, collection, layer.style);
+    }
+
+    set(id: string, collection: FeatureCollection<Geometry | null>, style: LayerLabelStyle): void {
+        const features: Label[] = [];
+        for (const [sourceIndex, feature] of collection.features.entries()) {
+            const value = featureProperty(feature, style.property);
+            if ((typeof value !== 'string' && typeof value !== 'number') || String(value).trim().length === 0) continue;
+            const anchor = geometryAnchor(feature.geometry);
+            if (anchor) features.push({ ...anchor, text: String(value), sourceIndex });
+        }
+        this.labels.set(id, { style, features });
+        if (!this.hasLabels) this.releaseCanvas();
+    }
+
+    remove(id: string): void {
+        this.labels.delete(id);
+        if (!this.hasLabels) this.releaseCanvas();
+    }
+
+    destroy(): void {
+        this.labels.clear();
+        this.releaseCanvas();
+    }
+
+    private releaseCanvas(): void {
+        this.canvas?.remove();
+        this.canvas = undefined;
+        this.context = undefined;
+    }
+
+    render(
+        camera: Camera, origin: readonly number[], width: number, height: number, pixelRatio: number,
+        orderedLayers: readonly string[], resolveState: (id: string) => LabelRenderState | undefined,
+        heightAt?: (x: number, y: number) => number,
+    ): void {
+        const host = this.mapCanvas.parentElement;
+        if (!this.hasLabels || !host || !(width > 0 && height > 0)) return;
+        if (!this.canvas) {
+            const canvas = this.mapCanvas.ownerDocument.createElement('canvas');
+            const context = canvas.getContext('2d');
+            if (!context) return;
+            canvas.dataset.autkLabels = '';
+            canvas.setAttribute('aria-hidden', 'true');
+            canvas.style.cssText = 'position:absolute;pointer-events:none;z-index:1';
+            this.canvas = canvas;
+            this.context = context;
+        }
+        const canvas = this.canvas;
+        const context = this.context!;
+        if (canvas.parentElement !== host) host.appendChild(canvas);
+        const canvasWidth = Math.max(1, Math.round(width * pixelRatio));
+        const canvasHeight = Math.max(1, Math.round(height * pixelRatio));
+        if (canvas.width !== canvasWidth) canvas.width = canvasWidth;
+        if (canvas.height !== canvasHeight) canvas.height = canvasHeight;
+        Object.assign(canvas.style, { width: `${width}px`, height: `${height}px`,
+            left: `${this.mapCanvas.offsetLeft}px`, top: `${this.mapCanvas.offsetTop}px` });
+        context.setTransform(canvasWidth / width, 0, 0, canvasHeight / height, 0, 0);
+        context.clearRect(0, 0, width, height);
+        const matrix = camera.getViewProjectionMatrix();
+        const project = (point: Point): Point | undefined => {
+            const x = point[0] - (origin[0] ?? 0), y = point[1] - (origin[1] ?? 0);
+            const z = heightAt?.(x, y) ?? 0;
+            const w = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15];
+            const depth = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14];
+            if (!(w > 0 && depth >= 0 && depth <= w)) return undefined;
+            return [width * (0.5 + 0.5 * (matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) / w),
+                height * (0.5 - 0.5 * (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) / w)];
+        };
+
+        const collisions = new LabelCollisions(width, height);
+        for (let index = orderedLayers.length - 1; index >= 0; index--) {
+            const id = orderedLayers[index];
+            const layer = this.labels.get(id);
+            const state = layer && resolveState(id);
+            if (!layer || !state?.visible || state.opacity <= 0) continue;
+            const { style } = layer;
+            const size = style.fontSize ?? 13;
+            if (!(size > 0) || !Number.isFinite(size)) continue;
+            const halo = style.haloColor ? Math.max(style.haloWidth ?? 2, 0) : 0;
+            context.globalAlpha = Math.max(0, Math.min(state.opacity, 1));
+            context.font = `${size}px ${style.fontFamily ?? 'sans-serif'}`;
+            if (style.font && style.fontFamily === undefined && style.fontSize === undefined) context.font = style.font;
+            context.fillStyle = style.fillColor ?? '#222';
+            context.textAlign = style.align ?? 'center';
+            context.textBaseline = style.baseline ?? 'middle';
+            if (halo > 0) {
+                context.strokeStyle = style.haloColor!;
+                context.lineWidth = halo * 2;
+                context.lineJoin = 'round';
+            }
+            for (const label of layer.features) {
+                if (state.isFeatureHidden?.(label.sourceIndex)) continue;
+                const center = project(label.point);
+                if (!center || center[0] < 0 || center[1] < 0 || center[0] > width || center[1] > height) continue;
+                const [x, y] = center;
+                if (label.path && style.placement !== 'point') {
+                    curvedLabel(context, label.text, label.path, project, halo, collisions);
+                    continue;
+                }
+                const box = labelBox(context.measureText(label.text), x, y, 0, halo + 2);
+                if (!collisions.add(box)) continue;
+                context.save();
+                context.translate(x, y);
+                if (halo > 0) context.strokeText(label.text, 0, 0);
+                context.fillText(label.text, 0, 0);
+                context.restore();
+            }
+        }
+    }
+}

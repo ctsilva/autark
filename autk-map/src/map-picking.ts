@@ -76,8 +76,7 @@ export class MapPickingController {
     invalidatePickCache(): void { this.cachedPick = undefined; }
 
     /** Reuses the single picking target while its layer, projection, and visibility are unchanged. */
-    renderPickIfNeeded(pick: PendingPick, camera: Camera, draw: () => void, terrain?: object, terrainView: readonly number[] = []): void {
-        const { layer } = pick;
+    renderPickIfNeeded(layer: Layer, camera: Camera, draw: () => void, terrain?: object, terrainView: readonly number[] = []): void {
         const texture = this.renderer.pickingTexture;
         const geometryRevision = layer.pickingRevision;
         const { pointSize, polylinesWidth, polylinesWidthByComponent: defaultWidths } = layer.layerRenderInfo;

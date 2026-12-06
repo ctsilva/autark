@@ -439,7 +439,7 @@ export class SelectionOverlay {
         return false;
     }
 
-    /** Handles a document `pointermove` from `MouseEvents`. Returns `true` while dragging a region. */
+    /** Handles a canvas `pointermove` from `MouseEvents`. Returns `true` while dragging a region. */
     handlePointerMove(event: PointerEvent): boolean {
         if (this._isDestroyed) return false;
         if (this._drag && this._drag.pointerId === event.pointerId) {

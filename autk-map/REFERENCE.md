@@ -39,6 +39,23 @@ with named latitude/longitude fields, and zoom uses a 256-pixel Web Mercator ref
 On an empty map it establishes the projected origin. Subsequent calls preserve that origin.
 Pass `projection: 'orthographic'` or `projection: 'perspective'` to select a mode.
 Omitting `projection` preserves the current navigable mode (initially perspective).
+The optional `bearing` is clockwise from grid north. The optional `pitch` tilts
+the camera away from straight down. Both angles use degrees and default to zero.
+`getView()` reads the current geographic pose. `getBounds()` returns the visible
+reference-plane extent in the workspace CRS, or `null` when a corner misses the plane.
+`getResolution()` reports projected units per CSS pixel at the center.
+When a canvas has zero layout size, `setView()` remembers the requested view
+and applies it when the canvas becomes visible. Resizing the canvas keeps the
+center and geographic zoom of a view established with `setView()`.
+
+`await map.flyTo(view, { duration: 300 })` animates the view and resolves when it
+lands or is interrupted. Listen for `MapRuntimeEvent.VIEW_CHANGE` during movement and
+`MapRuntimeEvent.VIEW_SETTLED` when it ends. Both events carry a `source` of `'user'`
+or `'api'`. Embedded hosts can call `setNavigationEnabled(false)` to stop
+dragging, scrolling, and keyboard resets while still moving the map with the API.
+The canvas captures active drags, and pointer-down and context-menu events reach
+the host through normal DOM propagation.
+
 Wheel and pinch zoom-in stop downward camera movement one workspace unit above
 the highest loaded terrain elevation, or above `z = 0` on a flat map. A distant
 peak can therefore limit close-ups in lower areas. The perspective near plane
@@ -131,7 +148,7 @@ map.updateRenderInfo('lines', {
 });
 ```
 
-Point and line sizes are coordinate-space values, **not screen pixels**. Only camera transforms determine their apparent size; points no longer receive an additional zoom multiplier. Values must be finite positive float32 numbers. Invalid values log a warning and preserve the previous setting; other valid fields in the same patch are still applied.
+Point radii and full line widths use local planar units by default. Set `sizeUnits: 'pixels'` to keep the same size in CSS pixels across zoom levels. Values must be finite positive float32 numbers. Invalid values log a warning and preserve the previous setting. To style individual features, set `featureStyle` with arrays indexed by the original collection order. The arrays can supply point radii, line widths, opacity, colors, and stroke colors. Missing entries inherit the layer style.
 
 Polyline/road layers loaded from collections use width-independent centerlines expanded by the vertex shader, with butt caps and miter joins limited to four half-widths (bevel fallback at acute turns). Updating width does not buffer polygons, retriangulate, or reupload geometry. Visual and picking passes share the same expansion. Theme values, feature IDs, highlight and skip state are preserved. Terrain mode uses the same layers in its overlay pass. Prebuilt triangle meshes loaded via `loadMesh()` retain their geometry and cannot be resized by `polylinesWidth`.
 
@@ -146,6 +163,16 @@ map.updateRenderInfo('table_osm_playgrounds_polygons', { showBorders: true });
 ```
 
 The nested form `{ renderInfo: { showBorders: false } }` also works. Border geometry remains synchronized while hidden; the setting does not generate borders for layers that have none. The gallery's typed OSM tag-set polygons start with `showBorders: false`.
+
+Use `borderWidth` for a CSS-pixel polygon outline. `fillOpacity` and `strokeOpacity` multiply the layer's overall opacity. Inclusive `minZoom` and `maxZoom` apply to rendering and picking. `map.setFeatureSkipped(id, indices)` hides every drawn part of each specified source feature.
+
+For point icons, set `pointMarker` with a decoded `ImageBitmap`, an optional width and height in CSS pixels, and an anchor in image-relative coordinates. Use `[0.5, 1]` to place a pin's lower center at its geographic point.
+
+`await map.setLayerLabels(id, { collection, sourceCrs, style })` draws text from a feature property. Labels use point positions, polygon interior points, and line midpoints. A transparent canvas follows the map camera and places higher layers first when labels compete for screen space. Pass `null` to clear a layer's labels.
+
+For an explicit color scale, call `map.updateColorMap(id, { colorMap: { explicitStops } })` with an `ExplicitColorMap`. It accepts ordered numeric stops with hex colors, including alpha, `step` or `linear` interpolation, and a fallback color for missing values. Optional labels name stops in the legend. Set the thematic property with `map.updateThematic()` and enable `isColorMap` to use that scale.
+
+For extruded polygons, load the collection as `buildings` and set `loadConfig.buildingExtrusion`. The `height` option accepts a property path or a clamped linear scale defined by `property`, `domain`, `range`, and an optional `fallback`. `baseHeight` accepts a number or a property path. These elevations use the same linear units as the mesh. Ordinary buildings still read their OSM height tags. Use `map.updateRenderInfo(id, { wireframe: true })` to draw triangle edges.
 
 ### Map style presets and attribution
 
@@ -179,6 +206,26 @@ map.loadTiles('imagery', { source: TILE_SOURCES.esriWorldImagery });
 * **Statistics.** `map.getTileStats(id)` returns a read-only snapshot: the zoom (and the zoom the view wanted, when the tile cap lowered it), how many selected tiles are drawn with their own image, with an ancestor's or not at all, the request queue, cached textures with an estimated size in bytes, and cumulative counts of requests (retries included, not network transfers), cache reuses and pressure evictions. `map.renderStats` gives the number of frames rendered, the CPU time of the last frame and the average, and the frame rate while rendering. Time is CPU time around preparing and submitting a frame, not GPU time, and the rate is 0 while the map is idle. Reading either does not trigger rendering, so a page can poll them on a timer; a frame count that stops increasing means the map is idle.
 * **Limits.** Camera fitting retains automatic far-plane expansion; planet-scale views remain outside the tile feature's scope. Tiles beyond 20 camera heights from the ground point under the camera are not requested, so a nearly level camera shows imagery only up to that distance.
 
+### Custom raster sources
+
+URL sources can supply `headers`, `query`, and geographic `bounds`. A `CustomTileSource` provides `loadTile(z, x, y, signal)` and returns an image, an image with numeric bands, or `null` for an empty tile. The map owns returned bitmaps. `map.sampleRasterTile(id, x, y)` samples a loaded display tile and includes its address, sample pixel, and band values. `await map.identifyRasterTile(id, x, y, signal)` uses native-resolution data when the source provides an Identify reader. Both use `null` for no-data bands. Custom rasters retain up to 64 MiB by default, with tiles needed for the current view protected from eviction. Set `maxCachedBytes` to choose a different limit.
+
+`createWmsTileSource` issues WMS 1.1.1 or 1.3.0 `GetMap` requests. `createPmtilesRasterSource` reads a raster archive with byte-range requests. `createHillshadeTileSource` shades a raster DEM using the chosen sun azimuth, elevation, and shadow color. `createCogTileSource` reads windows from the appropriate GeoTIFF overview and can combine bands from multiple files. `createGeoZarrTileSource` reads named arrays from a multiscale GeoZarr store. Remote archive and chunk requests require a server that permits browser access.
+
+Geographic EPSG:4326 COG and GeoZarr grids can use 0–360° longitude. Tile coverage and map queries use the standard −180 to 180° range while source reads use the file's longitude coordinates.
+
+COG, GeoZarr, PMTiles, and MVT readers load on demand in ESM and CommonJS. The UMD build omits these readers and the vector tile worker. Use `ADVANCED_TILE_SOURCES` to check the build's capability. A single-file ESM bundle that does not need these readers can use the Vite define `'globalThis.__AUTK_DISABLE_ADVANCED_TILE_SOURCES__': 'true'` to exclude them at build time.
+
+To shade numeric bands on the GPU, pass `colorStyle` to `loadTiles`. The style takes a band expression, explicit color stops, optional gamma, and nearest or linear sampling. Band indices start at zero. The expression `['-', ['band', 1], ['band', 0]]` subtracts the first band from the second. Sampling returns original values even while the map displays derived colors.
+
+Use `await map.loadImage(id, { url, coordinates })` to place one image at four WGS 84 corners. Supply the corners clockwise, starting at the upper left. Set the view first on an empty map.
+
+### Vector tiles
+
+`map.loadVectorTiles({ id, source, sourceLayer, type })` streams one geometry family from a Web Mercator MVT template or PMTiles archive. `listVectorTileSourceLayers(source, sample?)` reads the archive metadata or inspects one XYZ tile. Give a numeric `property` together with explicit stops or a fixed numeric user domain to style the data consistently across the visible tiles.
+
+`map.queryVectorTileFeatures(x, y, { layer, tolerance })` queries visible tile features in a flat map using canvas CSS pixels. `map.setVectorTileSelection(id, ids)` highlights every visible part with a matching ID. Set `featureIdProperty` when the same feature spans tiles or zoom levels and the tile generator provides a stable property to identify it.
+
 ### Render sizing verification
 
 - Interactive example: `gallery/src/autk-map/render-sizing.html` (point/line sliders and picking).
@@ -190,20 +237,27 @@ The new line path removes CPU polygon buffering/triangulation, but carries addit
 ### API summary
 
 * `new AutkMap(canvas)`: Creates a map controller bound to an HTML canvas.
-* `init()`: Initializes WebGPU resources, event handlers, the camera, and UI controls.
+* `AutkMap.isSupported()` checks asynchronously whether the browser can supply a WebGPU adapter.
+* `init()` initializes WebGPU resources, event handlers, the camera, and UI controls. Await it and check `map.isInitialized` before loading layers. When WebGPU is unavailable, initialization resolves with the flag set to false and leaves input with the host.
 * `camera`, `renderer`, `layerManager`, `canvas`, `ui`: Expose core map subsystems.
 * `events`: Typed event bus for interactions such as clicking and hovering.
 * `activeClickLayer`: Returns the layer currently configured for clicking.
 * `loadCollection(id, params)`: Loads a GeoJSON or raster-derived collection as a map layer.
+  An empty vector collection is accepted when `type` is supplied explicitly.
+* `updateCollection(id, collection, options?)`: Replaces a loaded vector collection while retaining its layer ID, order, render settings, and color map. Selection and hidden feature indices are cleared. The original source CRS and thematic property are reused unless overridden.
 * `loadMesh(id, params)`: Loads prebuilt mesh geometry directly.
 * `loadTiles(id, params)`: Loads a tile basemap from a URL template or a preset (`TILE_SOURCES`).
 * `getTileStats(id)`, `renderStats`: Read-only statistics of a tile layer and of rendered frames; neither triggers rendering.
+* `MapRuntimeEvent.TILE_PROGRESS` reports current visible imagery coverage by layer. `MapRuntimeEvent.LAYER_ERROR` reports tile fetch or upload failures, including the layer ID and failure message. `MapRuntimeEvent.RENDER` fires after a scene frame is submitted.
+* `MapRuntimeEvent.DEVICE_LOST` reports the WebGPU device loss reason and message. Embedded hosts can use it to switch renderers for the affected view.
 * `updateThematic(id, params)`: Updates layer values from a GeoJSON property path.
 * `updateRaster(id, params)`: Updates raster values and optional opacity transfer functions, or the three bands of an RGB image.
 * `updateColorMap(id, params)`: Patches the layer colormap configuration.
 * `updateRenderInfo(id, params)`: Updates render state such as point radius, polyline width, visibility, opacity, clicking, hovering, and colormap activation.
 * `removeLayer(id)`: Removes a layer from the map.
 * `setSelection(id, selection)`: Replaces highlighted vector components; `[]` clears them. Programmatic highlights remain visible even when the layer does not receive pointer clicks (`isClick: false`), without changing the active picking layer.
+* `await map.queryFeatures(x, y, { layer, tolerance: 5 })`: Returns distinct source feature indices visible within a five-CSS-pixel radius around the canvas position. Queries target one vector layer in a flat view and leave hover, click selection, and the active picking layer alone.
+* `setFeatureSelection(id, featureIndices)`: Highlights vector features by their indices in the loaded collection. Use this with the indices returned by `queryFeatures()`.
 * `setHover(id, selection)`: Highlights every listed component as hovered and emits `MapEvent.HOVER`, without changing `setSelection`. Pass `[]` to clear.
 * `setLayerOrder(ids)`, `getLayerOrder()`: Set the 2D stacking order and read the visible 2D layer IDs, bottom first.
 * `setSkipped(id, selection)`: Replaces the hidden components of a vector layer, including point layers. Hidden components cannot be picked. Pass the full set of IDs to hide, not just the IDs that changed. Pass `[]` to show all components. Repeating a call does not toggle visibility.
@@ -212,7 +266,6 @@ The new line path removes CPU polygon buffering/triangulation, but carries addit
 * `requestRender()`: Requests one on-demand frame after an unobserved change; does not mark CPU buffers or cached uniforms dirty.
 * `screenToLonLat(px, py)`, `lonLatToScreen(lon, lat)`: Convert between canvas pixels and longitude and latitude on the ground plane (elevation 0). `screenToLonLat` returns `null` above the horizon of a tilted view.
 * `new RegionDrawer(map, host, options?)`: An overlay that draws polygons, rectangles, and arrows and emits them in longitude and latitude (`region`, `arrow` events). Vertices stay on the ground while the map zooms, and clicks above the horizon are ignored. `setTool('none')` gives the pointer back to the map; `destroy()` removes the overlay.
-* `destroy()`: Releases event handlers and GPU resources.
 
 Categorical legends display one color swatch and wrapping label per row. They stay
 within the canvas and scroll when the category list is tall. Continuous legends

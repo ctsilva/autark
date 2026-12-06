@@ -14,7 +14,10 @@ export async function testBrowserPackages(root, consumer, manifest) {
   const entry = resolve(consumer, 'browser-check.js');
   const imports = manifest.packages.map(pkg => `import * as ${browserGlobals[pkg.name]} from '${pkg.name}';`).join('\n');
   writeFileSync(entry, `${imports}\nimport { checkPackages } from ${JSON.stringify(resolve(root, '.github/scripts/package-browser-check.js'))};
-    window.runPackageChecks = () => checkPackages({ core: autkCore, map: autkMap, db: autkDb, plot: autkPlot, compute: autkCompute, umbrella: autk });`);
+    window.runPackageChecks = () => {
+      if (!autkMap.ADVANCED_TILE_SOURCES) throw new Error('ESM map must include the advanced tile sources.');
+      return checkPackages({ core: autkCore, map: autkMap, db: autkDb, plot: autkPlot, compute: autkCompute, umbrella: autk });
+    };`);
   await build({ root: consumer, configFile: false, logLevel: 'error', build: { outDir: resolve(consumer, 'esm'),
     rolldownOptions: { input: entry, output: { entryFileNames: 'check.js', strictExecutionOrder: true,
       codeSplitting: { groups: [{ name: 'vendor', test: /[\\/]node_modules[\\/]/, maxSize: 350_000 }] } } } } });
@@ -106,7 +109,12 @@ export async function testBrowserPackages(root, consumer, manifest) {
       const objects = selected.map(([name, global]) => `${JSON.stringify(name === '@urban-toolkit/autk' ? 'umbrella' : name.split('-').at(-1))}: window.${global}`).join(', ');
       const guards = selected.map(([, global]) => `if (!window.${global}) throw new Error('Missing UMD global ${global}');`).join('\n');
       const result = await send('Runtime.evaluate', { expression: only === 'es' ? 'window.runPackageChecks()'
-        : `(() => { ${guards} return import('/checks.js').then(module => module.checkPackages({${objects}})); })()`, awaitPromise: true, returnByValue: true }, sessionId);
+        : `(() => { ${guards}
+          if (window.autkMap && window.autkMap.ADVANCED_TILE_SOURCES !== false) {
+            throw new Error('UMD map must omit the advanced tile sources.');
+          }
+          return import('/checks.js').then(module => module.checkPackages({${objects}}));
+        })()`, awaitPromise: true, returnByValue: true }, sessionId);
       await send('Target.closeTarget', { targetId });
       if (result.exceptionDetails) throw new Error(`${only ?? 'all UMD'}: ${result.exceptionDetails.exception?.description ?? JSON.stringify(result.exceptionDetails)}\n${browserErrors.join('\n')}`);
       console.log(`Browser ${only ?? 'all UMD'}: ${result.result.value.join(', ')}`);

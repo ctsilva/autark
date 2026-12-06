@@ -18,6 +18,7 @@ import { TileLoadError, fetchTileImage } from './tile-loader';
  * @param signal - Aborts the request.
  * @param encoding - How heights are packed.
  * @param tileSize - Expected pixels per edge; a tile of another size is rejected.
+ * @param headers - Optional request headers for the elevation tiles.
  * @returns The decoded tile.
  * @throws {TileLoadError} For a failed request, an undecodable image, or an image of the wrong size (permanent).
  * @example
@@ -28,9 +29,11 @@ export async function fetchDemTile(
     signal: AbortSignal,
     encoding: DemEncoding,
     tileSize: number,
+    headers?: HeadersInit,
 ): Promise<DemTile> {
-    const bitmap = await fetchTileImage(url, signal, DEM_BITMAP_OPTIONS);
+    const bitmap = await fetchTileImage(url, signal, DEM_BITMAP_OPTIONS, headers);
     try {
+        signal.throwIfAborted();
         if (bitmap.width !== tileSize || bitmap.height !== tileSize) {
             throw new TileLoadError(
                 `Elevation tile is ${bitmap.width} x ${bitmap.height}, expected ${tileSize} x ${tileSize}: ${url}`,

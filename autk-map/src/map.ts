@@ -55,17 +55,19 @@ import {
 } from '@urban-toolkit/autk-core';
 
 import type { ColorRGB, ElevationValidationStats, LonLat } from '@urban-toolkit/autk-core';
-import { MapEvent, type MapEventRecord } from './types-events';
+import { MapEvent, MapRuntimeEvent, type MapEventRecord, type MapRuntimeEventRecord, type MapViewEventData, type TileProgress } from './types-events';
 
 import {
     LayerData,
     LayerInfo,
     LayerRenderInfo,
     LayerThematic,
+    isLayerVisible,
 } from './types-layers';
 
 import {
     LoadCollectionParams,
+    LoadCollectionConfig,
     SetViewParams,
     LoadMeshParams,
     MapBounds,
@@ -75,8 +77,14 @@ import {
     UpdateRasterParams,
     UpdateThematicParams,
     LoadTilesParams,
+    LoadImageParams,
+    SetLayerLabelsParams,
     LoadTerrainParams,
     MapOptions,
+    MapView,
+    FlyToOptions,
+    QueryFeaturesOptions,
+    UpdateCollectionOptions,
     MapUiConfig,
 } from './api';
 
@@ -88,12 +96,19 @@ import { Renderer } from './renderer';
 
 import { Layer } from './layer';
 import { LayerManager } from './layer-manager';
-import { initialTileView } from './tile-view';
-import { crsToLonLat, isSupportedCrs, lonLatToCrs } from '@urban-toolkit/autk-core';
+import { initialTileView, tileWorldWidth } from './tile-view';
+import { MAX_TILE_ZOOM } from './tile-index';
+import { crsToLonLat, isSupportedCrs, lonLatToCrs, WEB_MERCATOR_MAX_LAT } from '@urban-toolkit/autk-core';
 import { FrameStats } from './frame-stats';
 import type { FrameStatsSnapshot } from './frame-stats';
 import { TileLayer } from './layer-tiles';
+import type { LabelOverlay, LabelRenderState } from './label-overlay';
 import type { TileLayerStats } from './layer-tiles';
+import type { RasterTileSource } from './tile-source';
+import type { RasterTileSample } from './raster-tile-samples';
+import { VectorTileLayer } from './layer-vector-tiles';
+import { ADVANCED_TILE_SOURCES } from './advanced-tile-sources';
+import type { LoadVectorTilesParams, VectorTileFeatureHit, VectorTileFeatureId } from './vector-tile-source';
 import { VectorLayer } from './layer-vector';
 import { RasterLayer } from './layer-raster';
 import { Triangles2DLayer } from './layer-triangles2D';
@@ -122,6 +137,7 @@ import type { TerrainDebugOptions } from './renderer-terrain';
 
 /** Elevation tile failures written to the console before further ones are muted. */
 const MAX_REPORTED_TERRAIN_ERRORS = 5;
+const TILE_ERROR_INTERVAL_MS = 1000;
 
 /**
  * Main map controller for rendering, interaction, and layer lifecycle.
@@ -139,6 +155,22 @@ const MAX_REPORTED_TERRAIN_ERRORS = 5;
  * map.loadCollection('my_data', { collection: geojsonData });
  */
 export class AutkMap {
+    /** Pointer input uses local CSS coordinates when the canvas has positive CSS scale. */
+    static readonly supportsCssScaledCanvas = true;
+    /** Whether the browser can supply a WebGPU adapter. Canvas and device setup happen in init(). */
+    static async isSupported(): Promise<boolean> {
+        try {
+            return !!(await globalThis.navigator?.gpu?.requestAdapter());
+        } catch {
+            return false;
+        }
+    }
+
+    /** Whether initialization completed and this map's renderer is ready. */
+    get isInitialized(): boolean {
+        return this._isInitialized && this._renderer.isInitialized;
+    }
+
     /** View and projection camera. */
     protected _camera!: Camera;
     /** WebGPU renderer. */
@@ -155,7 +187,7 @@ export class AutkMap {
     /** Canvas resize handler. */
     protected _resizeEvents!: ResizeEvents;
     /** Public event bus for map events. */
-    protected _mapEvents!: EventEmitter<MapEventRecord>;
+    protected _mapEvents!: EventEmitter<MapEventRecord & MapRuntimeEventRecord>;
     private hoverVersion = 0;
     private hovered: { layer: PickableLayer; ids: number[] } | null = null;
     private tooltip: { layerId: string; provider: TooltipProvider } | null = null;
@@ -175,6 +207,13 @@ export class AutkMap {
     protected _onDemand: boolean = false;
     private _sceneRenderPending = false;
     private _isInitialized = false;
+    private _deviceLost = false;
+    private _removeDeviceLossListener?: () => void;
+    private _inputSetupStarted = false;
+    private _navigationEnabled = true;
+    private _pendingView?: SetViewParams;
+    private _hasGeographicView = false;
+    private _flight?: { frame: number; resolve: () => void };
     /** Indicates whether this map instance has been destroyed. */
     protected _isDestroyed: boolean = false;
     private _namedSelections: NamedSelection[] = [];
@@ -190,6 +229,7 @@ export class AutkMap {
     protected _renderErrorLogged: boolean = false;
     /** CPU time and rate of the frames rendered so far. */
     protected _frameStats: FrameStats = new FrameStats();
+    private _tileProgress: TileProgress[] = [];
     /** Flat render path used when terrain mode is disabled. */
     private _flatRenderPath!: FlatMapRenderPath;
     /** Active terrain render path, or `null` while using flat rendering. */
@@ -205,8 +245,13 @@ export class AutkMap {
     private _workspaceCrs: string = DEFAULT_WORKSPACE_CRS;
     /** Shared picking coordinator used by both render paths. */
     private _picking!: MapPickingController;
+    private _labels?: LabelOverlay;
+    private readonly _labelRequests = new Map<string, object>();
+    private readonly _labelMasks = new WeakMap<Layer, { revision: number; visible?: Set<number> }>();
+    private readonly _tileErrorTimes = new WeakMap<Layer, { time: number; permanent: boolean }>();
     /** Thematic source used to re-encode vector values when a colormap's domain or kind changes. */
     private _thematicSources?: WeakMap<VectorLayer | SpriteLayer, UpdateThematicParams>;
+    private _collectionOptions?: Map<string, UpdateCollectionOptions>;
 
     /**
      * Creates an AutkMap instance bound to a canvas element.
@@ -242,7 +287,7 @@ export class AutkMap {
         this._keyEvents = new KeyEvents(this);
         this._mouseEvents = new MouseEvents(this);
         this._resizeEvents = new ResizeEvents(this);
-        this._mapEvents = new EventEmitter<MapEventRecord>();
+        this._mapEvents = new EventEmitter<MapEventRecord & MapRuntimeEventRecord>();
         this._picking = new MapPickingController(this._renderer, this._layerManager, this._mapEvents, () => this.requestPickingFrame());
         this._flatRenderPath = new FlatMapRenderPath(
             this._renderer,
@@ -250,6 +295,7 @@ export class AutkMap {
             this._layerManager,
             this._picking,
             (outlineWidth) => this.getSelectionOverlayLayers(outlineWidth),
+            () => this.visibilityZoom(),
         );
 
         this._ui = new AutkMapUi(this);
@@ -258,27 +304,237 @@ export class AutkMap {
     /** Coordinate system shared by normalized data, imagery, and terrain. */
     get workspaceCrs(): string { return this._workspaceCrs; }
 
+    /** Whether the canvas accepts camera drags, wheel zoom, and the reset shortcut. */
+    get navigationEnabled(): boolean { return this._navigationEnabled; }
+
+    /** Enables or disables user navigation, leaving view APIs and picking available. */
+    setNavigationEnabled(enabled: boolean): void {
+        if (this._navigationEnabled === enabled) return;
+        this._navigationEnabled = enabled;
+        if (!enabled) this._mouseEvents.cancelNavigation();
+        if (this._inputSetupStarted) this._mouseEvents.updateTouchAction();
+    }
+
     /**
      * Sets a geographic center and zoom without loading data or changing an existing origin.
      * On an empty map the projected center establishes the shared origin.
      * Omitting the projection keeps the camera's persistent projection.
-     * @throws If the center, zoom, projection, or viewport is invalid.
+     * A hidden canvas applies the latest requested view once its layout is available.
+     * @throws If the center, zoom, bearing, pitch, or projection is invalid.
      */
-    setView({ center, zoom = 12, projection }: SetViewParams): void {
+    setView(params: SetViewParams): void {
+        if (this._isDestroyed) return;
+        const visible = this.canvas.clientWidth > 0 && this.canvas.clientHeight > 0;
+        const prepared = this.prepareView(params, visible ? this.canvas.clientHeight : 1);
+        this.stopFlight();
+        this._mouseEvents.cancelNavigation();
+        this.ensureViewOrigin(prepared.view.point);
+        this._pendingView = visible ? undefined : { ...params, center: { ...params.center } };
+        if (!visible) return;
+        this.applyView(prepared);
+        this.notifyViewChange('api');
+        this.notifyViewSettled('api');
+    }
+
+    private prepareView({ center, zoom = 12, bearing = 0, pitch = 0, projection }: SetViewParams, height = this.canvas.clientHeight) {
         if (projection !== undefined && projection !== 'perspective' && projection !== 'orthographic') {
             throw new Error('Unsupported camera projection.');
         }
-        const view = initialTileView(center, zoom, this._workspaceCrs,
-            this.canvas.clientHeight, this._camera.getFovyRadians(), 256);
+        if (!Number.isFinite(bearing) || !Number.isFinite(pitch) || Math.abs(pitch) >= 90) {
+            throw new Error('View bearing must be finite and pitch must be between -90 and 90 degrees.');
+        }
+        const view = initialTileView(center, zoom, this._workspaceCrs, height, this._camera.getFovyRadians(), 256);
+        return { view, bearing, pitch, projection };
+    }
+
+    private ensureViewOrigin([x, y]: readonly [number, number]): void {
         if (!this._layerManager.hasOrigin) {
-            const [x, y] = view.point;
             this._layerManager.initializeOrigin({ type: 'FeatureCollection', features: [], bbox: [x, y, x, y] });
         }
+    }
+
+    private applyView({ view, bearing, pitch, projection }: ReturnType<AutkMap['prepareView']>): void {
+        this._hasGeographicView = true;
         const origin = this._layerManager.origin;
         const target = [view.point[0] - origin[0], view.point[1] - origin[1], 0];
-        this._camera.resetCamera([0, 1, 0], target, [target[0], target[1], view.distance], view.far, view.near);
+        const angle = bearing * Math.PI / 180;
+        const tilt = pitch * Math.PI / 180;
+        const northX = Math.sin(angle), northY = Math.cos(angle);
+        const horizontal = view.distance * Math.sin(tilt);
+        const vertical = Math.cos(tilt);
+        const eye = [target[0] - northX * horizontal, target[1] - northY * horizontal, view.distance * vertical];
+        const up = [northX * vertical, northY * vertical, Math.sin(tilt)];
+        this._camera.resetCamera(up, target, eye, view.far, view.near);
         if (projection !== undefined) this._camera.setProjection(projection);
+        this._camera.update();
+    }
+
+    /** @internal Updates render targets and applies a view deferred while the canvas was hidden. */
+    resizeViewport(width: number, height: number, devicePixelRatio: number): void {
+        if (this._isDestroyed || this._deviceLost) return;
+        const previousHeight = this._camera.getViewportHeight();
+        const preserveScale = this._hasGeographicView && !this._flight
+            && previousHeight > 0 && previousHeight !== height;
+        const view = preserveScale && !this._pendingView ? this.getView() : null;
+        this._camera.resize(width, height);
+        this._renderer.resize(width, height, devicePixelRatio);
+        this._ui.handleResize();
+        if (this._pendingView) {
+            this.setView(this._pendingView);
+        } else {
+            if (view && view.zoom >= 0 && view.zoom <= MAX_TILE_ZOOM
+                && Math.abs(view.center.longitude) <= 180 && Math.abs(view.center.latitude) <= WEB_MERCATOR_MAX_LAT) {
+                this.applyView(this.prepareView(view));
+            }
+            this.notifyViewChange('api');
+        }
+    }
+
+    /**
+     * Animates to a geographic view. The promise resolves at the destination
+     * or when navigation, another view call, or destruction interrupts it.
+     */
+    async flyTo(params: SetViewParams, {
+        duration = 300,
+        easing = progress => progress * progress * (3 - 2 * progress),
+    }: FlyToOptions = {}): Promise<void> {
+        if (this._isDestroyed) return;
+        if (!(duration >= 0) || !Number.isFinite(duration)) throw new Error('Flight duration must be finite and nonnegative.');
+        const start = this.getView();
+        if (!start || duration === 0) {
+            this.setView(params);
+            return;
+        }
+        this.prepareView(params);
+        const { center, zoom = 12, bearing = 0, pitch = 0, projection } = params;
+        const bearingDelta = (((bearing - start.bearing + 180) % 360) + 360) % 360 - 180;
+        const interpolate = (from: number, to: number, weight: number) => from + (to - from) * weight;
+        this.stopFlight();
+        this._mouseEvents.cancelNavigation();
+        await new Promise<void>((resolve, reject) => {
+            let startTime: number | undefined;
+            const flight = { frame: 0, resolve };
+            const step = (time: number) => {
+                if (this._flight !== flight) return;
+                startTime ??= time;
+                const progress = (time - startTime) / duration;
+                try {
+                    if (!this.canvas.clientWidth || !this.canvas.clientHeight) {
+                        this.setView(params);
+                        return;
+                    }
+                    if (progress >= 1) {
+                        // Re-evaluate the target if the viewport changed during flight.
+                        this.applyView(this.prepareView(params));
+                        this.notifyViewChange('api');
+                        if (this._flight !== flight) return;
+                        this._flight = undefined;
+                        this.notifyViewSettled('api');
+                        resolve();
+                        return;
+                    }
+                    const weight = Math.max(0, Math.min(1, easing(progress)));
+                    this.applyView(this.prepareView({
+                        center: {
+                            latitude: interpolate(start.center.latitude, center.latitude, weight),
+                            longitude: interpolate(start.center.longitude, center.longitude, weight),
+                        },
+                        zoom: interpolate(Math.max(0, Math.min(MAX_TILE_ZOOM, start.zoom)), zoom, weight),
+                        bearing: start.bearing + bearingDelta * weight,
+                        pitch: interpolate(start.pitch, pitch, weight),
+                        projection,
+                    }));
+                    this.notifyViewChange('api');
+                    if (this._flight === flight) flight.frame = requestAnimationFrame(step);
+                } catch (error) {
+                    if (this._flight === flight) this._flight = undefined;
+                    reject(error);
+                }
+            };
+            this._flight = flight;
+            flight.frame = requestAnimationFrame(step);
+        });
+    }
+
+    private stopFlight(): void {
+        const flight = this._flight;
+        if (!flight) return;
+        this._flight = undefined;
+        cancelAnimationFrame(flight.frame);
+        flight.resolve();
+    }
+
+    /** Returns the current geographic camera pose, or null when the center ray misses the reference plane. */
+    getView(): MapView | null {
+        const point = this.viewGroundPoint(0.5, 0.5);
+        const resolution = this.getResolution();
+        if (!point || resolution === null) return null;
+        try {
+            const [longitude, latitude] = crsToLonLat(this._workspaceCrs, ...point);
+            const zoom = Math.log2(tileWorldWidth(this._workspaceCrs, point) / (256 * resolution));
+            if (![longitude, latitude, zoom].every(Number.isFinite)) return null;
+            const { up, direction } = this._camera.saveState();
+            return {
+                center: { longitude, latitude },
+                zoom,
+                bearing: Math.atan2(up[0], up[1]) * 180 / Math.PI,
+                pitch: Math.atan2(up[2], -direction[2]) * 180 / Math.PI,
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    /** Returns projected units per CSS pixel across the center of the view. */
+    getResolution(): number | null {
+        const { direction, eye, projection, framingDistance, orthographicBounds } = this._camera.saveState();
+        const height = this._camera.getViewportHeight() || this._canvas.clientHeight;
+        if (!this._layerManager.hasOrigin || this._pendingView || !this._canvas.clientWidth
+            || !this._canvas.clientHeight || !(height > 0) || direction[2] >= -1e-6 || eye[2] <= 0) return null;
+        if (orthographicBounds) return (orthographicBounds.right - orthographicBounds.left) / this._canvas.clientWidth;
+        const distance = projection === 'orthographic' ? framingDistance : -eye[2] / direction[2];
+        return 2 * distance * Math.tan(this._camera.getFovyRadians() / 2) / height;
+    }
+
+    private visibilityZoom(): number | null {
+        const hasZoomRange = this._layerManager.layers.some(({ layerRenderInfo }) =>
+            layerRenderInfo.minZoom !== undefined || layerRenderInfo.maxZoom !== undefined);
+        return hasZoomRange ? this.getView()?.zoom ?? null : null;
+    }
+
+    /** Returns the bounds of the reference plane in the workspace CRS, or null if a corner misses it. */
+    getBounds(): MapBounds | null {
+        const corners = [this.viewGroundPoint(0, 0), this.viewGroundPoint(0, 1),
+            this.viewGroundPoint(1, 0), this.viewGroundPoint(1, 1)];
+        if (!corners.every(point => point !== null)) return null;
+        const x = corners.map(point => point[0]), y = corners.map(point => point[1]);
+        return [Math.min(...x), Math.min(...y), Math.max(...x), Math.max(...y)];
+    }
+
+    private viewGroundPoint(x: number, y: number): [number, number] | null {
+        if (!this._layerManager.hasOrigin || this._pendingView || !this._canvas.clientHeight || !this._canvas.clientWidth) return null;
+        if (this._camera.getWorldRayDirection(x, y)[2] >= -1e-6 || this._camera.getEye()[2] <= 0) return null;
+        const [gx, gy] = this._camera.getGroundPoint(x, y, Number.MAX_VALUE);
+        const [ox, oy] = this._layerManager.origin;
+        return Number.isFinite(gx + gy) ? [gx + ox, gy + oy] : null;
+    }
+
+    /** @internal Publishes a view change from the input controller and schedules its redraw. */
+    notifyViewChange(source: MapViewEventData['source']): void {
+        if (this._isDestroyed) return;
+        if (source === 'user') this.stopFlight();
         this.requestRender();
+        this._mapEvents.emit(MapRuntimeEvent.VIEW_CHANGE, { source });
+    }
+
+    /** @internal Publishes the end of a view change. */
+    notifyViewSettled(source: MapViewEventData['source']): void {
+        if (!this._isDestroyed) this._mapEvents.emit(MapRuntimeEvent.VIEW_SETTLED, { source });
+    }
+
+    /** @internal Publishes a primary click that did not end a drag. */
+    notifyPointerClick(x: number, y: number): void {
+        if (!this._isDestroyed) this._mapEvents.emit(MapRuntimeEvent.POINTER_CLICK, { x, y });
     }
 
     /** View and projection camera. */
@@ -699,17 +955,17 @@ export class AutkMap {
         return this._selectionOverlay?.handlePointerDown(event) ?? false;
     }
 
-    /** @internal Forwards document pointermove from `MouseEvents` to the selection editor. */
+    /** @internal Forwards canvas pointermove from `MouseEvents` to the selection editor. */
     handleSelectionPointerMove(event: PointerEvent): boolean {
         return this._selectionOverlay?.handlePointerMove(event) ?? false;
     }
 
-    /** @internal Forwards document pointerup from `MouseEvents` to the selection editor. */
+    /** @internal Forwards canvas pointerup from `MouseEvents` to the selection editor. */
     handleSelectionPointerUp(event: PointerEvent): boolean {
         return this._selectionOverlay?.handlePointerUp(event) ?? false;
     }
 
-    /** @internal Forwards document pointercancel from `MouseEvents` to the selection editor. */
+    /** @internal Forwards canvas cancellation from `MouseEvents` to the selection editor. */
     handleSelectionPointerCancel(event: PointerEvent): boolean {
         return this._selectionOverlay?.handlePointerCancel(event) ?? false;
     }
@@ -744,7 +1000,7 @@ export class AutkMap {
     }
 
     /** Public typed map-event bus (e.g., picking). */
-    get events(): EventEmitter<MapEventRecord> {
+    get events(): EventEmitter<MapEventRecord & MapRuntimeEventRecord> {
         return this._mapEvents;
     }
 
@@ -757,7 +1013,7 @@ export class AutkMap {
      * Initializes renderer resources, event bindings, and UI.
      *
      * @returns Promise that resolves when renderer initialization completes.
-     * @throws If WebGPU is not available or device acquisition fails.
+     * When WebGPU is unavailable the promise resolves with isInitialized false.
      * @example
      * await map.init();
      */
@@ -771,7 +1027,24 @@ export class AutkMap {
             this._renderer.destroy();
             return;
         }
+        if (!this._renderer.isInitialized) {
+            return;
+        }
+        this._removeDeviceLossListener?.();
+        this._deviceLost = false;
+        this._removeDeviceLossListener = this._renderer.onDeviceLost((info) => {
+            if (this._isDestroyed || this._deviceLost) return;
+            this._deviceLost = true;
+            this.stopFlight();
+            this._mouseEvents.cancelNavigation();
+            if (this._animationFrameId !== null) {
+                cancelAnimationFrame(this._animationFrameId);
+                this._animationFrameId = null;
+            }
+            this._mapEvents.emit(MapRuntimeEvent.DEVICE_LOST, { reason: info.reason, message: info.message });
+        });
 
+        this._inputSetupStarted = true;
         this._keyEvents.bindEvents();
         this._mouseEvents.bindEvents();
 
@@ -848,14 +1121,23 @@ export class AutkMap {
             }
             collection = reprojectFeatureCollection(collection, sourceCrs, this._workspaceCrs);
         }
-        const initializedOrigin = !this.layerManager.hasOrigin;
+        const empty = collection.features.length === 0 && sType !== 'raster';
+        const initializedOrigin = !empty && !this.layerManager.hasOrigin;
         if (initializedOrigin) {
             this.layerManager.initializeOrigin(collection);
             if (sourceCrs === undefined) this.warnIfLonLat(id);
         }
 
         try {
-            switch (sType) {
+            if (empty) {
+                const line = sType === 'roads' || sType === 'polylines';
+                this.createLayer(
+                    { id, typeLayer: sType },
+                    { opacity: 1, colormap: { config: this.defaultColorMap() }, isColorMap: false },
+                    { geometry: [], components: [], polylineAttributes: line ? new Float32Array(0) : undefined },
+                    false,
+                );
+            } else switch (sType) {
                 case 'surface':
                 case 'water':
                 case 'parks':
@@ -882,7 +1164,7 @@ export class AutkMap {
                         id,
                         collection as FeatureCollection,
                         typeof property === 'string' ? property : undefined,
-                        loadConfig?.buildingsZeroHeight,
+                        loadConfig,
                     );
                     break;
 
@@ -891,13 +1173,66 @@ export class AutkMap {
                     break;
             }
         } catch (error) {
-            if (initializedOrigin && this.layerManager.layers.length === 0) {
-                this.layerManager.resetOrigin();
-            }
+            if (initializedOrigin) this.layerManager.resetOrigin();
             throw error;
         }
 
+        if (sType !== 'raster') {
+            (this._collectionOptions ??= new Map()).set(id, {
+                sourceCrs, loadConfig, property: typeof property === 'string' ? property : undefined,
+            });
+        }
         this._ui.refreshLayerList();
+    }
+
+    /** Replaces a vector collection while retaining its id, order, layer style and colormap configuration. */
+    updateCollection(id: string, collection: FeatureCollection<Geometry | null>, options: UpdateCollectionOptions = {}): void {
+        const current = this._layerManager.searchByLayerId(id);
+        const collections = this._collectionOptions;
+        const previousOptions = collections?.get(id);
+        if (!current || !collections || !previousOptions) throw new Error(`Layer "${id}" is not a vector collection.`);
+        const previousThematic = current instanceof VectorLayer || current instanceof SpriteLayer
+            ? this._thematicSources?.get(current) : undefined;
+        const { sourceCrs, loadConfig, property, featureStyle } = {
+            ...previousOptions, property: previousThematic?.property ?? previousOptions.property, ...options,
+        };
+        const hadOrigin = this._layerManager.hasOrigin;
+        const labelOverlay = this._labels?.hasLayer(id) ? this._labels : undefined;
+        const useThematic = Boolean(property && collection.features.length > 0);
+        let projected: FeatureCollection<Geometry | null> | undefined;
+        try {
+            if (labelOverlay || useThematic) {
+                projected = sourceCrs === undefined
+                    ? collection : reprojectFeatureCollection(collection, sourceCrs, this._workspaceCrs);
+            }
+            this._layerManager.replaceLayer(current, () => {
+                this.loadCollection(id, { collection, sourceCrs, loadConfig, type: current.layerInfo.typeLayer });
+                const replacement = this._layerManager.searchByLayerId(id)!;
+                const renderInfo = { ...current.layerRenderInfo, colormap: { config: current.layerRenderInfo.colormap.config } };
+                delete renderInfo.pickedComps;
+                delete renderInfo.polylinesWidthByComponent;
+                renderInfo.featureStyle = featureStyle;
+                replacement.updateLayerRenderInfo(renderInfo);
+                if (property && useThematic && projected) {
+                    this.updateThematic(id, { collection: projected, property });
+                    if (replacement.layerRenderInfo.isColorMap !== renderInfo.isColorMap) {
+                        replacement.updateLayerRenderInfo({ isColorMap: renderInfo.isColorMap });
+                    }
+                }
+                collections.set(id, { sourceCrs, loadConfig, property });
+            });
+        } catch (error) {
+            collections.set(id, previousOptions);
+            if (!hadOrigin) this._layerManager.resetOrigin();
+            this._ui.refreshLayerList();
+            throw error;
+        }
+        if (projected) labelOverlay?.updateCollection(id, projected);
+        if (this.hovered?.layer === current) this.resetHover();
+        this._picking.invalidatePickCache();
+        this._ui.refreshLegend(this._layerManager.searchByLayerId(id)!);
+        this._ui.refreshLayerList();
+        this.requestRender();
     }
 
     /**
@@ -960,7 +1295,7 @@ export class AutkMap {
      * map.setView({ center: { latitude: 40.7831, longitude: -73.9712 }, zoom: 12 });
      * map.loadTiles('imagery', { source: TILE_SOURCES.esriWorldImagery });
      */
-    loadTiles(id: string, { source, opacity = 1, maxCachedTiles, zoomBias, maxTiles }: LoadTilesParams): void {
+    loadTiles(id: string, { source, opacity = 1, maxCachedTiles, maxCachedBytes, zoomBias, maxTiles, colorStyle }: LoadTilesParams): void {
         const layerInfo: LayerInfo = {
             id,
             typeLayer: 'tiles',
@@ -973,18 +1308,22 @@ export class AutkMap {
             isSkip: false,
         };
 
-        let layer: TileLayer | null = null;
+        let layer: TileLayer<RasterTileSource> | null = null;
         try {
             const crs = this._workspaceCrs;
             if (!this._layerManager.hasOrigin) {
                 throw new Error(`Layer "${id}": set the view before loading tiles on an empty map.`);
             }
-            layer = this._layerManager.addTileLayer(layerInfo, layerRenderInfo, { source, crs, maxCachedTiles, zoomBias, maxTiles });
+            layer = this._layerManager.addTileLayer(layerInfo, layerRenderInfo, {
+                source, crs, maxCachedTiles, maxCachedBytes, zoomBias, maxTiles, colorStyle,
+            });
             if (!layer) {
                 throw new Error(`Layer "${id}" already exists.`);
             }
             layer.createPipeline(this._renderer);
             layer.setChangeListener(() => this.requestRender());
+            const tileLayer = layer;
+            layer.setErrorListener((message, permanent) => this.emitTileError(tileLayer, message, permanent));
         } catch (error) {
             if (layer) this._layerManager.removeLayerById(id);
             throw error;
@@ -1012,6 +1351,108 @@ export class AutkMap {
     getTileStats(id: string): TileLayerStats | null {
         const layer = this._layerManager.searchByLayerId(id);
         return layer instanceof TileLayer ? layer.stats : null;
+    }
+
+    /** Reads the original raster bands beneath a point in canvas CSS pixels, if available. */
+    sampleRasterTile(id: string, x: number, y: number): RasterTileSample | null {
+        const target = this.rasterSamplingTarget(id, x, y);
+        return target ? target.layer.sampleAt(...target.position) : null;
+    }
+
+    /** Identifies raster bands, using native-resolution data when the source provides it. */
+    async identifyRasterTile(
+        id: string, x: number, y: number, signal?: AbortSignal,
+    ): Promise<readonly (number | null)[] | null> {
+        signal?.throwIfAborted();
+        const target = this.rasterSamplingTarget(id, x, y);
+        if (!target) return null;
+        const { layer, position } = target;
+        try {
+            const values = await layer.identifyAt(...position, signal);
+            signal?.throwIfAborted();
+            return this._layerManager.searchByLayerId(id) === layer &&
+                isLayerVisible(layer.layerRenderInfo, this.visibilityZoom()) ? values : null;
+        } catch (error) {
+            signal?.throwIfAborted();
+            if (this._isDestroyed || this._layerManager.searchByLayerId(id) !== layer) return null;
+            throw error;
+        }
+    }
+
+    private rasterSamplingTarget(id: string, x: number, y: number) {
+        const layer = this._layerManager.searchByLayerId(id);
+        if (!(layer instanceof TileLayer) || !this.isInitialized
+            || !isLayerVisible(layer.layerRenderInfo, this.visibilityZoom())
+            || !Number.isFinite(x) || !Number.isFinite(y)
+            || x < 0 || y < 0 || x >= this._renderer.cssWidth || y >= this._renderer.cssHeight) return null;
+        const position = this.screenToLonLat(x, y);
+        return position ? { layer, position } : null;
+    }
+
+    /** Places an image at four WGS 84 corners. Set the view before loading on an empty map. */
+    async loadImage(id: string, { opacity = 1, ...source }: LoadImageParams): Promise<void> {
+        if (!this._layerManager.hasOrigin) {
+            throw new Error(`Layer "${id}": set the view before loading an image on an empty map.`);
+        }
+        const layer = this._layerManager.addImageLayer(
+            { id, typeLayer: 'tiles' },
+            { opacity, colormap: { config: this.defaultColorMap() }, isColorMap: false },
+            source, this._workspaceCrs,
+        );
+        if (!layer) throw new Error(`Layer "${id}" already exists.`);
+        try {
+            layer.createPipeline(this._renderer);
+            layer.setChangeListener(() => this.requestRender());
+            await layer.load();
+        } catch (error) {
+            if (this._layerManager.searchByLayerId(id) === layer) this.removeLayer(id);
+            throw error;
+        }
+        if (this._layerManager.searchByLayerId(id) !== layer) return;
+        this._ui.refreshLayerList();
+        this.requestRender();
+    }
+
+    /**
+     * Streams one source layer and geometry family from a Web Mercator MVT endpoint or PMTiles archive.
+     * Set the view before calling this on an empty map.
+     */
+    loadVectorTiles({ id, opacity = 1, colorMap, ...options }: LoadVectorTilesParams): void {
+        if (!ADVANCED_TILE_SOURCES) throw new Error('Vector tiles require the ESM or CJS build of Autark.');
+        if (!this._layerManager.hasOrigin) {
+            throw new Error(`Layer "${id}": set the view before loading vector tiles on an empty map.`);
+        }
+        const layerInfo: LayerInfo = { id, typeLayer: options.type };
+        const renderInfo: LayerRenderInfo = {
+            opacity,
+            colormap: { config: this.defaultColorMap() },
+            isColorMap: false,
+        };
+        const layer = this._layerManager.addVectorTileLayer(layerInfo, renderInfo, { ...options, crs: this._workspaceCrs });
+        if (!layer) throw new Error(`Layer "${id}" already exists.`);
+        try {
+            if (colorMap) this.updateColorMap(id, { colorMap });
+            if (options.property !== undefined) layer.updateLayerRenderInfo({ isColorMap: true });
+            layer.createPipeline(this._renderer);
+            layer.setChangeListener(() => this.requestRender());
+            layer.setErrorListener((message, permanent) => this.emitTileError(layer, message, permanent));
+        } catch (error) {
+            this._layerManager.removeLayerById(id);
+            throw error;
+        }
+        this._ui.refreshLayerList();
+        this.refreshAttribution();
+        this.requestRender();
+    }
+
+    private emitTileError(layer: Layer, message: string, permanent: boolean): void {
+        const layerId = layer.layerInfo.id;
+        if (this._isDestroyed || this._deviceLost || this._layerManager.searchByLayerId(layerId) !== layer) return;
+        const time = performance.now();
+        const previous = this._tileErrorTimes.get(layer);
+        if (previous && time - previous.time < TILE_ERROR_INTERVAL_MS && (previous.permanent || !permanent)) return;
+        this._tileErrorTimes.set(layer, { time, permanent });
+        this._mapEvents.emit(MapRuntimeEvent.LAYER_ERROR, { layerId, message, permanent });
     }
 
     /**
@@ -1064,20 +1505,21 @@ export class AutkMap {
         const components = layer.components;
         if (components.length === 0) { return; }
 
+        const colorMap = layer.layerRenderInfo.colormap.config;
         const propertyResolver = (item: unknown) => valueAtPath(item, property);
-        const sample = features
+        const sample = colorMap.explicitStops ? undefined : features
             .map(f => propertyResolver(f))
             .find(v => v !== undefined && v !== null);
 
-        if (sample === undefined || sample === null) {
+        if (!colorMap.explicitStops && (sample === undefined || sample === null)) {
             console.warn(`Thematic property not found on layer '${id}': ${property}`);
             this.updateRenderInfo(id, { renderInfo: { isColorMap: false } });
             return;
         }
 
-        const config = layer.layerRenderInfo.colormap.config;
-        const dataType = config.type === 'categorical' && typeof sample === 'string'
-            ? 'string' : isNumericLike(sample) ? 'number' : typeof sample;
+        const isCategoricalText = colorMap.type === 'categorical' && typeof sample === 'string';
+        const dataType = colorMap.explicitStops || (!isCategoricalText && isNumericLike(sample))
+            ? 'number' : typeof sample;
         if (dataType !== 'number' && dataType !== 'string') {
             console.warn(`Unsupported thematic property type on layer '${id}': ${dataType}`);
             this.updateRenderInfo(id, { renderInfo: { isColorMap: false } });
@@ -1086,7 +1528,6 @@ export class AutkMap {
 
         let resolvedDomain: ResolvedDomain = [];
 
-        const colorMap = layer.layerRenderInfo.colormap.config;
         const thematicByFeatureIndex: LayerThematic[] = [];
         const canMatchById = components.every((component) => component.featureId !== undefined)
             && features.every((feature) => feature.id !== undefined);
@@ -1111,13 +1552,14 @@ export class AutkMap {
         if (dataType === 'number') {
             const rawValues = features.map((feature) => {
                 const resolved = propertyResolver(feature);
+                if (colorMap.explicitStops && !isNumericLike(resolved)) return undefined;
                 if (colorMap.type && (resolved === undefined || resolved === null)) return undefined;
                 const numeric = Number(resolved);
                 return Number.isFinite(numeric) ? numeric : undefined;
             });
             const validValues = rawValues.filter((value): value is number => value !== undefined);
 
-            if (validValues.length === 0) {
+            if (validValues.length === 0 && !colorMap.explicitStops) {
                 console.warn(`No valid numeric thematic values found on layer '${id}': ${property}`);
                 this.updateRenderInfo(id, { renderInfo: { isColorMap: false } });
                 return;
@@ -1214,7 +1656,7 @@ export class AutkMap {
      * @param config Color-map configuration of the layer.
      */
     private warnIfPaletteShort(id: string, domain: ResolvedDomain, config: ColorMapConfig): void {
-        if (typeof domain[0] !== 'string') { return; }
+        if (config.explicitStops || typeof domain[0] !== 'string') { return; }
         const size = ColorMap.getCategoricalSchemeSize(config.interpolator ?? config);
         if (size === null || domain.length <= size) { return; }
         const source = config.interpolator ? `the ${config.interpolator} scheme` : 'the custom palette';
@@ -1353,6 +1795,10 @@ export class AutkMap {
         const currentConfig = layer.layerRenderInfo.colormap.config;
 
         const domainSpec = colorMap.domainSpec ?? currentConfig.domainSpec;
+        const replacesPalette = colorMap.type !== undefined || colorMap.interpolator !== undefined;
+        const explicitStops = colorMap.explicitStops === undefined
+            ? replacesPalette ? undefined : currentConfig.explicitStops
+            : colorMap.explicitStops ?? undefined;
         if (colorMap.type !== undefined || colorMap.colors !== undefined) {
             if (colorMap.interpolator !== undefined || colorMap.type === undefined) {
                 throw new Error('Custom colors require an explicit type and cannot be combined with an interpolator.');
@@ -1364,7 +1810,16 @@ export class AutkMap {
             : colorMap.interpolator !== undefined
                 ? { interpolator: colorMap.interpolator, domainSpec }
                 : { ...currentConfig, domainSpec };
-        if (mergedColorMap.type && domainSpec.type === ColorMapDomainStrategy.USER) {
+        if (explicitStops) {
+            ColorMap.validateExplicitStops(explicitStops);
+            mergedColorMap.explicitStops = {
+                ...explicitStops,
+                stops: explicitStops.stops.map(stop => ({ ...stop })),
+            };
+        } else {
+            delete mergedColorMap.explicitStops;
+        }
+        if (!explicitStops && mergedColorMap.type && domainSpec.type === ColorMapDomainStrategy.USER) {
             ColorMap.resolveDomainFromData([], mergedColorMap);
         }
 
@@ -1394,14 +1849,16 @@ export class AutkMap {
                 if (decoded) this._ui.refreshLayerList();
                 return;
             }
-        } else {
+        } else if (!(layer instanceof VectorTileLayer)) {
             const vectorLayer = layer as VectorLayer | SpriteLayer;
             const source = this._thematicSources?.get(vectorLayer);
-            const changedKind = ColorMap.isCategorical(currentConfig.interpolator ?? currentConfig)
-                !== ColorMap.isCategorical(mergedColorMap.interpolator ?? mergedColorMap);
-            if (source && (currentConfig.type || mergedColorMap.type)) {
+            const wasCategorical = !currentConfig.explicitStops && ColorMap.isCategorical(currentConfig.interpolator ?? currentConfig);
+            const isCategorical = !explicitStops && ColorMap.isCategorical(mergedColorMap.interpolator ?? mergedColorMap);
+            const explicitChanged = Boolean(currentConfig.explicitStops) !== Boolean(explicitStops);
+            if (source && (currentConfig.type || mergedColorMap.type || explicitChanged)) {
                 layer.updateLayerRenderInfo({ colormap: nextColormap });
-                if (changedKind || currentConfig.type !== mergedColorMap.type || colorMap.domainSpec !== undefined) {
+                if (wasCategorical !== isCategorical || explicitChanged
+                    || currentConfig.type !== mergedColorMap.type || colorMap.domainSpec !== undefined || explicitStops) {
                     this.updateThematic(id, source);
                 } else {
                     this._ui.refreshLegend(layer);
@@ -1409,9 +1866,9 @@ export class AutkMap {
                 return;
             }
             const thematicValues = vectorLayer.thematic;
-            if (thematicValues.length > 0) {
+            if (explicitStops || thematicValues.length > 0) {
                 const existingDomain = layer.layerRenderInfo.colormap.computedDomain;
-                const domain = Array.isArray(existingDomain)
+                const domain = !explicitStops && Array.isArray(existingDomain)
                     && existingDomain.length > 0
                     && existingDomain.every(v => typeof v === 'string')
                     ? existingDomain
@@ -1626,6 +2083,9 @@ export class AutkMap {
      * @throws Never throws. Unknown ids are silently ignored.
      */
     removeLayer(id: string): void {
+        this._labelRequests?.delete(id);
+        this._labels?.remove(id);
+        this._collectionOptions?.delete(id);
         const removed = this._layerManager.searchByLayerId(id) !== null;
         if (removed) this.resetHover();
         if (this.tooltip?.layerId === id) this.tooltip = null;
@@ -1637,6 +2097,37 @@ export class AutkMap {
 
         if (removed) {
             this.requestRender();
+        }
+    }
+
+    /** Creates or clears a text label overlay for a loaded vector layer. */
+    async setLayerLabels(id: string, params: SetLayerLabelsParams | null): Promise<void> {
+        this._labelRequests.delete(id);
+        if (params === null) {
+            this._labels?.remove(id);
+            this.requestRender();
+            return;
+        }
+        if (this._isDestroyed) return;
+        const layer = this._layerManager.searchByLayerId(id);
+        if (!(layer instanceof VectorLayer) && !(layer instanceof SpriteLayer)) {
+            throw new Error(`Layer "${id}" must be a vector layer to draw labels.`);
+        }
+        const request = {};
+        this._labelRequests.set(id, request);
+        try {
+            if (!this._labels) {
+                const { LabelOverlay } = await import('./label-overlay');
+                if (this._labelRequests.get(id) !== request) return;
+                this._labels ??= new LabelOverlay(this.canvas);
+            }
+            const { collection, sourceCrs, style } = params;
+            this._labels.set(id,
+                sourceCrs ? reprojectFeatureCollection(collection, sourceCrs, this._workspaceCrs) : collection,
+                style);
+            this.requestRender();
+        } finally {
+            if (this._labelRequests.get(id) === request) this._labelRequests.delete(id);
         }
     }
 
@@ -1682,8 +2173,9 @@ export class AutkMap {
 
     /** Returns the visible 2D layer IDs in draw order, bottom first. */
     getLayerOrder(): string[] {
+        const zoom = this.visibilityZoom();
         return this._layerManager.layers
-            .filter(layer => !layer.layerRenderInfo.isSkip && !(layer instanceof Triangles3DLayer))
+            .filter(layer => isLayerVisible(layer.layerRenderInfo, zoom) && !(layer instanceof Triangles3DLayer))
             .map(layer => layer.layerInfo.id);
     }
 
@@ -1702,6 +2194,87 @@ export class AutkMap {
         }
 
         layer.setSelection(selection);
+    }
+
+    /**
+     * Queries the visible fragments of one vector layer in a flat map. Returns
+     * source feature indices and leaves the map's selection and hover unchanged.
+     */
+    async queryFeatures(x: number, y: number, { layer: id, tolerance = 0 }: QueryFeaturesOptions): Promise<number[]> {
+        if (!this.canQueryFeatures(x, y, tolerance)) return [];
+        const layer = this._layerManager.searchByLayerId(id);
+        if (!(layer instanceof VectorLayer) && !(layer instanceof SpriteLayer)) return [];
+        this._camera.update();
+        const features = await this.readFeatureIndices(layer, x, y, tolerance);
+        return this._layerManager.searchByLayerId(id) === layer ? features : [];
+    }
+
+    /** Queries visible features in a streamed vector tile layer using canvas CSS pixels. */
+    async queryVectorTileFeatures(
+        x: number, y: number, { layer: id, tolerance = 0 }: QueryFeaturesOptions,
+    ): Promise<VectorTileFeatureHit[]> {
+        if (!this.canQueryFeatures(x, y, tolerance)) return [];
+        const layer = this._layerManager.searchByLayerId(id);
+        if (!(layer instanceof VectorTileLayer) || !isLayerVisible(layer.layerRenderInfo, this.visibilityZoom())) return [];
+        this._camera.update();
+        const hits = await layer.queryFeatures(x, y, tolerance, this._camera, (child) =>
+            child instanceof VectorLayer || child instanceof SpriteLayer
+                ? this.readFeatureIndices(child, x, y, tolerance, true)
+                : Promise.resolve([]));
+        return !this._isDestroyed && this._layerManager.searchByLayerId(id) === layer
+            && isLayerVisible(layer.layerRenderInfo, this.visibilityZoom()) ? hits : [];
+    }
+
+    /** Highlights features with matching IDs or configured feature identity property values. */
+    setVectorTileSelection(id: string, features: readonly VectorTileFeatureId[]): void {
+        const layer = this._layerManager.searchByLayerId(id);
+        if (layer instanceof VectorTileLayer) layer.setFeatureSelection(features);
+    }
+
+    private canQueryFeatures(x: number, y: number, tolerance: number): boolean {
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(tolerance) || tolerance < 0) {
+            throw new Error('Picking coordinates must be finite and tolerance must be nonnegative.');
+        }
+        if (this._terrainRenderPath) throw new Error('Feature queries currently require a flat map.');
+        return this.isInitialized && x + tolerance >= 0 && y + tolerance >= 0
+            && x - tolerance < this._renderer.cssWidth && y - tolerance < this._renderer.cssHeight;
+    }
+
+    private async readFeatureIndices(
+        layer: VectorLayer | SpriteLayer, x: number, y: number, tolerance: number, snapshot = false,
+    ): Promise<number[]> {
+        const visibilityAtZoom = () => isLayerVisible(layer.layerRenderInfo, this.visibilityZoom());
+        if (!visibilityAtZoom() || layer.components.length === 0) return [];
+        const sourceComponents = layer.components;
+        const revision = layer.pickingRevision;
+        this._flatRenderPath.renderPickingLayer(layer);
+        const components = await this._renderer.readPickingWindow(x, y, tolerance);
+        if (this._isDestroyed || (!snapshot && (!visibilityAtZoom() || layer.pickingRevision !== revision))) return [];
+        return [...new Set(components.map(index => sourceComponents[index]?.featureIndex ?? index))].sort((a, b) => a - b);
+    }
+
+    /** Highlights source feature indices in a collection loaded into a vector layer. */
+    setFeatureSelection(id: string, features: number[]): void {
+        const layer = this._layerManager.searchByLayerId(id);
+        if (!(layer instanceof VectorLayer) && !(layer instanceof SpriteLayer)) return;
+        this.setSelection(id, this.featureComponentIndices(layer, features));
+    }
+
+    /** Hides all components of the supplied collection feature indices. */
+    setFeatureSkipped(id: string, features: readonly number[]): void {
+        const layer = this._layerManager.searchByLayerId(id);
+        if (!(layer instanceof VectorLayer) && !(layer instanceof SpriteLayer)) return;
+        this.setSkipped(id, this.featureComponentIndices(layer, features));
+    }
+
+    private featureComponentIndices(layer: VectorLayer | SpriteLayer, features: readonly number[]): number[] {
+        if (features.length === 0) return [];
+        const selected = new Set(features);
+        const indices: number[] = [];
+        for (const [index, component] of layer.components.entries()) {
+            if (selected.has(component.featureIndex ?? index)) indices.push(index);
+        }
+        return indices;
     }
 
     /**
@@ -1803,7 +2376,7 @@ export class AutkMap {
             path = new TerrainMapRenderPath(this._renderer, this._camera, this._layerManager, this._picking,
                 this._style, heights instanceof TileHeightSource ? heights : new StaticHeightSource(heights),
                 () => this.requestRender(), size, !hadOrigin,
-                (outlineWidth) => this.getSelectionOverlayLayers(outlineWidth));
+                (outlineWidth) => this.getSelectionOverlayLayers(outlineWidth), () => this.visibilityZoom());
         } catch (error) {
             if (heights instanceof TileHeightSource) heights.destroy();
             throw error;
@@ -1903,8 +2476,8 @@ export class AutkMap {
      * A flat map starts at the middle of its first layer from a fixed height, which can show nothing of a spread-out
      * collection. Call this after loading the layers to frame them: without an argument it frames the collection that
      * set the map origin (the first one loaded), otherwise the rectangle given, in workspace CRS coordinates. In
-     * terrain mode, which frames its heightfield itself, or before any layer is loaded, it does nothing. Nothing
-     * calls it for you, so existing maps keep their view.
+     * terrain mode, pass an explicit rectangle to frame it with the current pitch and bearing.
+     * Without an origin there is no view to fit.
      *
      * @param bounds Optional rectangle `[minX, minY, maxX, maxY]` in the workspace CRS (not the `sourceCrs` of a
      * reprojected collection; convert longitude/latitude with `reprojectBounds()` from autk-core).
@@ -1916,12 +2489,22 @@ export class AutkMap {
      * map.fitBounds();
      */
     fitBounds(bounds?: MapBounds): void {
-        if (this._terrainRenderPath || !this._layerManager.hasOrigin) { return; }
+        if (!this._layerManager.hasOrigin || (this._terrainRenderPath && !bounds)) return;
         const world = bounds ?? this._layerManager.bounds;
         if (!world) { return; }
         const [originX, originY] = this._layerManager.origin;
-        this._flatRenderPath.fitBounds([world[0] - originX, world[1] - originY, world[2] - originX, world[3] - originY]);
-        this.requestRender();
+        const local: MapBounds = [world[0] - originX, world[1] - originY, world[2] - originX, world[3] - originY];
+        if (this._terrainRenderPath) {
+            this.stopFlight();
+            this._mouseEvents.cancelNavigation();
+            if (this._terrainRenderPath.fitBounds(local)) {
+                this.notifyViewChange('api');
+                this.notifyViewSettled('api');
+            }
+        } else {
+            this._flatRenderPath.fitBounds(local);
+            this.requestRender();
+        }
     }
 
     /**
@@ -2027,14 +2610,14 @@ export class AutkMap {
      * map.requestRender();
      */
     requestRender(): void {
-        if (this._isDestroyed || !this._onDemand) return;
+        if (this._isDestroyed || this._deviceLost || !this._onDemand) return;
         this._sceneRenderPending = true;
         this.requestPickingFrame();
     }
 
     /** @internal Schedules input readback; a pending scene redraw always takes priority. */
     requestPickingFrame(): void {
-        if (this._isDestroyed || !this._onDemand || this._animationFrameId !== null) return;
+        if (this._isDestroyed || this._deviceLost || !this._onDemand || this._animationFrameId !== null) return;
         this._animationFrameId = requestAnimationFrame(() => {
             this._animationFrameId = null;
             const pickOnly = !this._sceneRenderPending && !this._terrainRenderPath;
@@ -2070,6 +2653,10 @@ export class AutkMap {
             return;
         }
         this._isDestroyed = true;
+        this._removeDeviceLossListener?.();
+        this._removeDeviceLossListener = undefined;
+        this._pendingView = undefined;
+        this.stopFlight();
 
         if (this._destroyListeners) {
             for (const listener of [...this._destroyListeners]) {
@@ -2083,11 +2670,13 @@ export class AutkMap {
             this._animationFrameId = null;
         }
 
-        this._keyEvents.destroyEvents();
-        this._mouseEvents.destroyEvents();
+        if (this._inputSetupStarted) {
+            this._keyEvents.destroyEvents();
+            this._mouseEvents.destroyEvents();
+            this._resizeEvents.destroyEvents();
+        }
         this.resetHover();
         this._picking.destroy();
-        this._resizeEvents.destroyEvents();
         this._terrainRenderPath?.destroy();
         this._terrainRenderPath = null;
 
@@ -2101,6 +2690,9 @@ export class AutkMap {
             layer.destroy();
         });
         this._layerManager.clear();
+        this._labelRequests.clear();
+        this._labels?.destroy();
+        this._labels = undefined;
 
         this._selectionOverlay?.destroy();
         this._selectionOverlay = null;
@@ -2173,17 +2765,86 @@ export class AutkMap {
      * @returns Nothing. Rendering commands are recorded and submitted to the GPU.
      */
     private render(pickOnly = false) {
+        if (this._deviceLost || !this.canvas.clientWidth || !this.canvas.clientHeight) return;
         try {
             const start = performance.now();
             this._renderFrame(pickOnly);
+            if (!pickOnly && this._labels?.hasLabels && this._layerManager.hasOrigin) this.renderLabels();
             const end = performance.now();
-            if (!pickOnly) this._frameStats.record(end - start, end);
+            if (!pickOnly) {
+                this._frameStats.record(end - start, end);
+                this.publishTileProgress();
+                if (!this._isDestroyed) this._mapEvents.emit(MapRuntimeEvent.RENDER, { frameCount: this.renderStats.frameCount });
+            }
         } catch (error) {
             if (!this._renderErrorLogged) {
                 console.warn('AutkMap render skipped:', error);
                 this._renderErrorLogged = true;
             }
         }
+    }
+
+    private renderLabels(): void {
+        const zoom = this.visibilityZoom();
+        const layers = this._layerManager.layers;
+        const indices = new Map(layers.map(layer => [layer.layerInfo.id, layer]));
+        const terrain = this._terrainRenderPath;
+        this._labels?.render(
+            this._camera, this._layerManager.origin,
+            this._renderer.cssWidth, this._renderer.cssHeight, this._renderer.devicePixelRatio,
+            layers.map(layer => layer.layerInfo.id),
+            id => {
+                const layer = indices.get(id);
+                return layer ? this.labelRenderState(layer, zoom) : undefined;
+            },
+            terrain ? (x, y) => terrain.sampleHeight(x, y) : undefined,
+        );
+    }
+
+    private labelRenderState(layer: Layer, zoom: number | null): LabelRenderState {
+        const { layerRenderInfo } = layer;
+        const state: LabelRenderState = {
+            visible: isLayerVisible(layerRenderInfo, zoom), opacity: layerRenderInfo.opacity,
+        };
+        if (!state.visible || (!(layer instanceof VectorLayer) && !(layer instanceof SpriteLayer))) return state;
+        let mask = this._labelMasks.get(layer);
+        if (!mask || mask.revision !== layer.pickingRevision) {
+            const skipped = new Set(layer.skippedIds);
+            const visible = skipped.size > 0 ? new Set<number>() : undefined;
+            if (visible) {
+                for (const [index, component] of layer.components.entries()) {
+                    if (!skipped.has(index)) visible.add(component.featureIndex ?? index);
+                }
+            }
+            mask = { revision: layer.pickingRevision, visible };
+            this._labelMasks.set(layer, mask);
+        }
+        const { visible } = mask;
+        if (visible) state.isFeatureHidden = (index) => !visible.has(index);
+        return state;
+    }
+
+    private publishTileProgress(): void {
+        if (this._isDestroyed) return;
+        const progress: TileProgress[] = [];
+        for (const layer of this._layerManager.layers) {
+            if (!(layer instanceof TileLayer) || layer.layerRenderInfo.isSkip) continue;
+            const { selectedTiles, readyTiles, fallbackTiles, idle } = layer.stats;
+            progress.push({
+                layerId: layer.layerInfo.id,
+                total: selectedTiles,
+                ready: readyTiles,
+                fallback: fallbackTiles,
+                idle,
+            });
+        }
+        if (progress.length === this._tileProgress.length && progress.every((layer, index) => {
+            const previous = this._tileProgress[index];
+            return layer.layerId === previous.layerId && layer.total === previous.total
+                && layer.ready === previous.ready && layer.fallback === previous.fallback && layer.idle === previous.idle;
+        })) return;
+        this._tileProgress = progress;
+        this._mapEvents.emit(MapRuntimeEvent.TILE_PROGRESS, progress);
     }
 
     /**
@@ -2414,7 +3075,7 @@ export class AutkMap {
      * @param property Optional value extractor used to initialize thematic data.
      * @returns Nothing. The layer is created when triangulation succeeds.
      */
-    private createBuildingsLayer(layerName: string, geojson: FeatureCollection, property?: string, buildingsZeroHeight?: boolean) {
+    private createBuildingsLayer(layerName: string, geojson: FeatureCollection, property?: string, config?: LoadCollectionConfig) {
         const layerInfo: LayerInfo = {
             id: `${layerName}`,
             typeLayer: 'buildings',
@@ -2428,7 +3089,9 @@ export class AutkMap {
             isSkip: false,
         };
 
-        const layerMesh = TriangulatorBuildings.buildMesh(geojson, this.layerManager.origin, buildingsZeroHeight);
+        const layerMesh = TriangulatorBuildings.buildMesh(
+            geojson, this.layerManager.origin, config?.buildingsZeroHeight, config?.buildingExtrusion,
+        );
         if (layerMesh[0].length === 0 || layerMesh[1].length === 0) {
             throw new Error(`Layer "${layerName}" was not created: its ${geojson.features.length} feature(s) gave an empty buildings mesh.`);
         }
@@ -2519,13 +3182,13 @@ export class AutkMap {
      * @returns Nothing. The layer pipeline is created when layer registration succeeds.
      * @throws If the layer id already exists or GPU pipeline creation fails.
      */
-    private createLayer(layerInfo: LayerInfo, layerRenderInfo: LayerRenderInfo, layerData: LayerData) {
+    private createLayer(layerInfo: LayerInfo, layerRenderInfo: LayerRenderInfo, layerData: LayerData, createPipeline = true) {
         const layer = this._layerManager.addLayer(layerInfo, layerRenderInfo, layerData);
         if (!layer) {
             throw new Error(`Layer "${layerInfo.id}" already exists.`);
         }
         try {
-            layer.createPipeline(this._renderer);
+            if (createPipeline) layer.createPipeline(this._renderer);
         } catch (error) {
             this._layerManager.removeLayerById(layerInfo.id);
             layer.destroy();

@@ -488,7 +488,7 @@ Budget for document semantics, not only file parsing. The MapLibre capability ta
 - [x] **F.1 File-backed vector conversions [Adapter]**: shapefile, vector GeoPackage, and GeoParquet through the host loaders. GeoPackage uses the selected table and a geographic output projection. GeoParquet uses the document source's declared projection. Marker sources already work through B.6.
 - [x] **F.1 Flat polygon records [Adapter]**: load inline or file-backed records, resolve the geometry accessor, retain attributes and holes, and honor fill and outline flags.
 - [x] **F.1 STAC raster assets [Adapter]**: render one supported display image or GeoTIFF per item using the existing image and COG loaders. Relative asset URLs resolve through the item's self link.
-- [x] **F.1 OpenEO [Adapter]**. Render image and numeric TIFF tiles through the JupyterGIS OpenEO service loader and apply raster symbology. Identify reads the original TIFF bands from the loaded tile. Chrome verifies rendering, style changes, and Identify with a saved service URL fixture.
+- [x] **F.1 OpenEO [Adapter]**. Render image and numeric TIFF tiles through the JupyterGIS OpenEO service loader and apply raster symbology. Supported single-band ramps use GPU coloring. Identify reads the original bands from the loaded tile. Chrome verifies rendering, style changes, and Identify with a saved service URL fixture.
 - [x] **F.1 Raster GeoPackage [Adapter]**. Load document-relative files and remote archives through the host reader. Use the selected tile table or composite the archive's tables when no table is selected. Honor the source's interpolation setting when overzooming. Chrome verifies renderer switching and changing the selected table.
 - [x] **F.1 GeoJSON (Deck.gl) [Adapter]**. Use JupyterGIS's existing style compiler to translate point, line, and polygon colors and sizes. Apply authored elevations to native extrusions, with solid surfaces, wireframes, and Identify in flat map mode. Chrome verifies the chooser, saved styling, and switching from MapLibre to Autark.
 - [x] **F.1 Feature stores [Adapter]**. Render the versioned vector-tile baseline with the shared editable overlay. Initialize empty overlays when opening an existing store. A Chrome test adds and moves a feature, marks and restores a pending delete, switches between Autark and OpenLayers, and identifies the edited feature after the baseline version changes.
@@ -635,6 +635,8 @@ The remaining performance, interoperability, and implementation questions are tr
 ### Latest local renderer checks
 
 Autark `make verify` passed 1,955 tests with three skips and validated the installed packages. JupyterGIS passed 289 Jest tests and three focused linked Chrome cases for OpenEO, raster GeoPackage, and Deck.gl GeoJSON. The GeoPackage case verified that every Autark chooser row was green. All four published rc.3 smoke cases passed. OpenEO used a fixture for a saved service URL, and raster GeoPackage used a document-relative file.
+
+After the critique fixes, Autark `make verify` passed 1,959 tests with three skips and validated all packages. All 20 Autark WebGPU suites passed. JupyterGIS passed 289 base Jest tests, 23 schema Jest tests, 13 linked Chrome regression cases, and four published rc.3 smoke cases. A local Python test checked fold failure and retry. Live PostGIS and TiPG verification remains open.
 
 ### Documentation and gallery coverage
 

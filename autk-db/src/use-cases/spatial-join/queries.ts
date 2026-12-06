@@ -116,6 +116,7 @@ export const SPATIAL_JOIN_QUERY = (params: Params) => {
     FROM autk_root_features AS ${effectiveRootTable.name}
     ${joinString}
     ${groupByString}
+    ORDER BY ${effectiveRootTable.name}.${quoteIdentifier(rootKey)}
   `;
 
   const normalizedColumns = params.groupBy?.filter((col) => col.normalize) ?? [];

@@ -236,7 +236,7 @@ export class TileLayer<Source extends RasterTileSource = TileSource> extends Lay
     override get supportsColorMap(): boolean { return false; }
 
     createPipeline(renderer: Renderer): void {
-        const pipeline = new PipelineTiles(renderer, this._colorProgram);
+        const pipeline = new PipelineTiles(renderer, this._colorProgram, this._source.sampling);
         this._renderer = renderer;
         this._pipeline = pipeline;
         pipeline.build(this);
@@ -422,7 +422,7 @@ export class TileLayer<Source extends RasterTileSource = TileSource> extends Lay
     renderTerrainUnderlay(camera: Camera, passEncoder: GPURenderPassEncoder): void {
         if (!this._renderer || !this._underlayFrame.draws.length) return;
         if (!this._underlayPipeline) {
-            const pipeline = new PipelineTiles(this._renderer, this._colorProgram);
+            const pipeline = new PipelineTiles(this._renderer, this._colorProgram, this._source.sampling);
             try { pipeline.build(this); }
             catch (error) { pipeline.destroy(); throw error; }
             this._underlayPipeline = pipeline;

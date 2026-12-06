@@ -172,7 +172,7 @@ For point icons, set `pointMarker` with a decoded `ImageBitmap`, an optional wid
 
 For an explicit color scale, call `map.updateColorMap(id, { colorMap: { explicitStops } })` with an `ExplicitColorMap`. It accepts ordered numeric stops with hex colors, including alpha, `step` or `linear` interpolation, and a fallback color for missing values. Optional labels name stops in the legend. Set the thematic property with `map.updateThematic()` and enable `isColorMap` to use that scale.
 
-For extruded polygons, load the collection as `buildings` and set `loadConfig.buildingExtrusion`. The `height` option accepts a property path or a clamped linear scale defined by `property`, `domain`, `range`, and an optional `fallback`. `baseHeight` accepts a number or a property path. These elevations use the same linear units as the mesh. Ordinary buildings still read their OSM height tags. Use `map.updateRenderInfo(id, { wireframe: true })` to draw triangle edges.
+For extruded polygons, load the collection as `buildings` and set `loadConfig.buildingExtrusion`. The `height` option accepts a property path or a clamped linear scale defined by `property`, `domain`, `range`, and an optional `fallback`. `baseHeight` accepts a number or a property path. These elevations use the same linear units as the mesh. Ordinary buildings still read their OSM height tags. Use `map.updateRenderInfo(id, { wireframe: true })` to draw edges. Building layers accept `featureStyle.color` and `featureStyle.opacity` arrays indexed by source feature.
 
 ### Map style presets and attribution
 
@@ -218,6 +218,8 @@ Call `map.setGeometryHighlight(geometry, { sourceCrs: 'EPSG:4326' })` after init
 
 URL sources can supply `headers`, `query`, and geographic `bounds`. A `CustomTileSource` provides `loadTile(z, x, y, signal)` and returns an image, an image with numeric bands, or `null` for an empty tile. The map owns returned bitmaps. `map.sampleRasterTile(id, x, y)` samples a loaded display tile and includes its address, sample pixel, and band values. `await map.identifyRasterTile(id, x, y, signal)` uses native-resolution data when the source provides an Identify reader. Both use `null` for no-data bands. Custom rasters retain up to 64 MiB by default, with tiles needed for the current view protected from eviction. Set `maxCachedBytes` to choose a different limit.
 
+Set the tile source's `sampling` option to `nearest` to preserve sharp cell boundaries when scaling tile images. The default is `linear`. This setting affects the displayed image. Identify samples the stored numeric bands.
+
 `createWmsTileSource` issues WMS 1.1.1 or 1.3.0 `GetMap` requests. `createPmtilesRasterSource` reads a raster archive with byte-range requests. `createHillshadeTileSource` shades a raster DEM using the chosen sun azimuth, elevation, and shadow color. `createCogTileSource` reads windows from the appropriate GeoTIFF overview and can combine bands from multiple files. `createGeoZarrTileSource` reads named arrays from a multiscale GeoZarr store. Remote archive and chunk requests require a server that permits browser access.
 
 Geographic EPSG:4326 COG and GeoZarr grids can use 0–360° longitude. Tile coverage and map queries use the standard −180 to 180° range while source reads use the file's longitude coordinates.
@@ -233,6 +235,8 @@ Use `await map.loadImage(id, { url, coordinates })` to place one image at four W
 `map.loadVectorTiles({ id, source, sourceLayer, type })` streams one geometry family from a Web Mercator MVT template or PMTiles archive. `listVectorTileSourceLayers(source, sample?)` reads the archive metadata or inspects one XYZ tile. Give a numeric `property` together with explicit stops or a fixed numeric user domain to style the data consistently across the visible tiles.
 
 `map.queryVectorTileFeatures(x, y, { layer, tolerance })` queries visible tile features in a flat map using canvas CSS pixels. `map.setVectorTileSelection(id, ids)` highlights every visible part with a matching ID. Set `featureIdProperty` when the same feature spans tiles or zoom levels and the tile generator provides a stable property to identify it.
+
+`map.setVectorTileFeatureOverrides(id, { hidden, colors })` applies visibility and color by feature ID across loaded and future tiles. Use `hidden` for features covered by an editable overlay and `colors` for persistent marks such as pending deletes. Pass an empty override object to restore the layer style and visibility. XYZ requests omit credentials by default. Set `credentials: 'same-origin'` on a trusted tile source to use the current server session.
 
 ### Render sizing verification
 
@@ -295,10 +299,6 @@ A point commits on click. Use Enter or double-click to finish a line or polygon,
 const clusters = new PointClusterLayer(map, 'stations', stations, { radius: 40 });
 const hits = await map.queryFeatures(x, y, { layer: 'stations' });
 const selected = hits.flatMap(index => clusters.getMembers(index));
-```
-
-Radius and blur are in CSS pixels. Weights are clamped to zero through one and default to one when the property is missing or nonnumeric. Gradient colors use evenly spaced normalized RGBA values. Use `updateRenderInfo` to change layer opacity or visibility and `removeLayer` to release its resources. Keep the source as a separate point layer when you need to pick individual features.
-
 clusters.setSelection(hits.flatMap(index => clusters.getMemberIndices(index)));
 ```
 
@@ -316,6 +316,10 @@ map.loadHeatmap('station-density', {
     weightProperty: 'intensity',
     gradient: [[0, 0.2, 0.8, 1], [1, 0.25, 0, 1]],
 });
+```
+
+Radius and blur are in CSS pixels. Weights are clamped to zero through one and default to one when the property is missing or nonnumeric. Gradient colors use evenly spaced normalized RGBA values. Use `updateRenderInfo` to change layer opacity or visibility and `removeLayer` to release its resources. Keep the source as a separate point layer when you need to pick individual features.
+
 Categorical legends display one color swatch and wrapping label per row. They stay
 within the canvas and scroll when the category list is tall. Continuous legends
 retain their horizontal color ramp. Layer-menu legend buttons select one thematic

@@ -222,6 +222,19 @@ export async function runWebGpuCases() {
         identical(filled, await pixels([], undefined, [building]), 'Disabling wireframe did not restore the filled triangles');
         checks.push('3D building wireframe switches between edges and filled triangles');
 
+        map.updateRenderInfo('buildings', { featureStyle: {
+            color: [{ r: 255, g: 0, b: 0, alpha: 1 }, { r: 0, g: 0, b: 255, alpha: 1 }],
+        } });
+        const frontColor = rgba(await pixels([], undefined, [building]), 64, 64);
+        assert(frontColor[0] > 80 && frontColor[1] < 5, 'The front roof did not receive its feature color');
+        map.setFeatureSkipped('buildings', [0]);
+        const rearColor = rgba(await pixels([], undefined, [building]), 64, 64);
+        assert(rearColor[2] > 80 && rearColor[1] < 5, 'The rear roof did not retain its distinct feature color');
+        map.setFeatureSkipped('buildings', []);
+        map.updateRenderInfo('buildings', { featureStyle: undefined });
+        identical(filled, await pixels([], undefined, [building]), 'Clearing 3D feature styles must restore the layer color');
+        checks.push('3D feature colors and fallback');
+
         map.style.setHighlightColor('#0000ff');
         map.style.setHoverColor('#ff0000');
         map.updateRenderInfo('buildings', { isClick: true });

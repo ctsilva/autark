@@ -1,4 +1,4 @@
-import type { ColorMapOptions } from '@urban-toolkit/autk-core';
+import type { ColorMapOptions, ColorRGB } from '@urban-toolkit/autk-core';
 
 import { ADVANCED_TILE_SOURCES } from './advanced-tile-sources';
 import type { TileAttribution, TileCredit } from './attribution';
@@ -18,6 +18,8 @@ interface VectorTileSourceOptions {
     tileSize?: number;
     bounds?: TileSourceBounds;
     headers?: HeadersInit;
+    /** Credentials for XYZ requests. Defaults to omitting credentials. */
+    credentials?: RequestCredentials;
 }
 
 /** A Web Mercator MVT endpoint or a single PMTiles archive. */
@@ -28,6 +30,12 @@ export type VectorTileSource = VectorTileSourceOptions & (
 
 export type VectorTileGeometry = 'points' | 'polylines' | 'polygons';
 export type VectorTileFeatureId = string | number;
+
+/** Per-source-feature changes that carry across tile and zoom boundaries. */
+export interface VectorTileFeatureOverrides {
+    hidden?: readonly VectorTileFeatureId[];
+    colors?: ReadonlyMap<VectorTileFeatureId, ColorRGB>;
+}
 
 /** Feature metadata from the visible portions of the selected vector tiles. */
 export interface VectorTileFeatureHit {
@@ -114,7 +122,9 @@ export function resolveVectorTileSource(source: VectorTileSource): ResolvedVecto
         grid,
         attribution: grid.attribution,
         readTile: async (tile, signal, finishNetworkRead) => {
-            const response = await fetch(expandTileUrl(grid, tile), { signal, headers, mode: 'cors', credentials: 'omit' });
+            const response = await fetch(expandTileUrl(grid, tile), {
+                signal, headers, mode: 'cors', credentials: options.credentials ?? 'omit',
+            });
             if (response.status === 204 || response.status === 404 || response.status === 410) return null;
             if (!response.ok) {
                 throw new TileLoadError(`Vector tile request failed with status ${response.status}.`, {

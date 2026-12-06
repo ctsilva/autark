@@ -27,6 +27,7 @@ import { Triangles3DLayer } from './layer-triangles3D';
 import { HEIGHT_UNIFORM_BYTES, HEIGHT_UNIFORM_FLOATS, packHeightUniform } from './height-source';
 import type { HeightSource } from './height-source';
 import { buildingWireframeIndices } from './building-wireframe';
+import { VertexFeatureStyle } from './vertex-feature-style';
 
 /** Geometry targets are supersampled before compositing into the main view. */
 export const SSAO_GEOMETRY_SCALE = 2;
@@ -87,6 +88,9 @@ export class PipelineBuildingSSAO extends Pipeline {
     /** Render pipeline used for the geometry pass. */
     protected _pipeline01!: GPURenderPipeline;
     private _wireframePipeline?: GPURenderPipeline;
+    private _styledPipeline?: GPURenderPipeline;
+    private _styledWireframePipeline?: GPURenderPipeline;
+    private _featureStyle?: VertexFeatureStyle;
     private _wireframeIndices?: GPUBuffer;
     private _wireframeIndicesDirty = true;
     private _wireframeMesh?: Triangles3DLayer;
@@ -146,6 +150,7 @@ export class PipelineBuildingSSAO extends Pipeline {
         this._skippedBuffer?.destroy();
         this._indicesBuffer?.destroy();
         this._wireframeIndices?.destroy();
+        this._featureStyle?.destroy();
         this._terrainUniformBuffer?.destroy();
         this._dummyTerrainTexture?.destroy();
         super.destroy();
@@ -261,6 +266,7 @@ export class PipelineBuildingSSAO extends Pipeline {
     build(mesh: Triangles3DLayer): void {
         this.createShaders();
         this.createVertexBuffers(mesh);
+        this._featureStyle = new VertexFeatureStyle(this._renderer.device, mesh.position.length / 3);
         this.createColorUniformBindGroup();
         this.createCameraUniformBindGroup();
         this.createTerrainHeightBindGroup();
@@ -472,7 +478,7 @@ export class PipelineBuildingSSAO extends Pipeline {
         this._pipeline01 = this.createGeometryPipeline('triangle-list');
     }
 
-    private createGeometryPipeline(topology: 'triangle-list' | 'line-list'): GPURenderPipeline {
+    private createGeometryPipeline(topology: 'triangle-list' | 'line-list', styled = false): GPURenderPipeline {
         const positionAttribDesc: GPUVertexAttribute = { shaderLocation: 0, offset: 0, format: 'float32x3' };
         const normalAttribDesc: GPUVertexAttribute = { shaderLocation: 1, offset: 0, format: 'float32x3' };
         const thematicAttribDesc: GPUVertexAttribute = { shaderLocation: 2, offset: 0, format: 'float32' };
@@ -490,6 +496,7 @@ export class PipelineBuildingSSAO extends Pipeline {
                 { attributes: [highlightedAttribDesc], arrayStride: 4, stepMode: 'vertex' },
                 { attributes: [thematicValidityAttribDesc], arrayStride: 4, stepMode: 'vertex' },
                 { attributes: [skippedAttribDesc], arrayStride: 4, stepMode: 'vertex' },
+                VertexFeatureStyle.layout(styled, 6, 7),
             ],
         };
         const fragment: GPUFragmentState = {
@@ -551,10 +558,16 @@ export class PipelineBuildingSSAO extends Pipeline {
      */
     renderGeometryPass(camera: Camera, passEncoder: GPURenderPassEncoder, wireframe = false): void {
         const indices = wireframe ? this.getWireframeIndices() : this._indicesBuffer;
-        if (!indices?.size) return;
-        const pipeline = wireframe
+        const mesh = this._wireframeMesh;
+        const featureStyle = this._featureStyle;
+        if (!indices?.size || !mesh || !featureStyle) return;
+        const styled = featureStyle.update(mesh);
+        const plainPipeline = wireframe
             ? this._wireframePipeline ??= this.createGeometryPipeline('line-list')
             : this._pipeline01;
+        const pipeline = !styled ? plainPipeline : wireframe
+            ? this._styledWireframePipeline ??= this.createGeometryPipeline('line-list', true)
+            : this._styledPipeline ??= this.createGeometryPipeline('triangle-list', true);
         passEncoder.setPipeline(pipeline);
         this.updateCameraUniforms(camera);
         passEncoder.setVertexBuffer(0, this._positionBuffer);
@@ -563,6 +576,7 @@ export class PipelineBuildingSSAO extends Pipeline {
         passEncoder.setVertexBuffer(3, this._highlightedBuffer);
         passEncoder.setVertexBuffer(4, this._thematicValidityBuffer);
         passEncoder.setVertexBuffer(5, this._skippedBuffer);
+        passEncoder.setVertexBuffer(6, featureStyle.buffer);
         passEncoder.setIndexBuffer(indices, 'uint32');
         passEncoder.setBindGroup(0, this._renderInfoBindGroup);
         passEncoder.setBindGroup(1, this._cameraBindGroup);

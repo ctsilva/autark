@@ -15,7 +15,7 @@ struct BufferOut {
 }
 
 @fragment
-fn main(@builtin(position) fragPos: vec4f, @location(0) inNormal: vec3f, @location(1) inThematic: f32, @location(2) inHighlighted: f32, @location(3) inThematicValid: f32, @location(4) inSkipped: f32) -> BufferOut {
+fn main(@builtin(position) fragPos: vec4f, @location(0) inNormal: vec3f, @location(1) inThematic: f32, @location(2) inHighlighted: f32, @location(3) inThematicValid: f32, @location(4) inSkipped: f32, @location(5) featureOpacity: f32, @location(6) featureColor: vec4f) -> BufferOut {
 
     if (inSkipped > 0.0) {
         discard;
@@ -36,11 +36,14 @@ fn main(@builtin(position) fragPos: vec4f, @location(0) inNormal: vec3f, @locati
     let sampledColor = sampleLayerColorMap(inThematic);
 
     // A highlighted feature is drawn opaque: at the layer's opacity it would fade with the layer, and could vanish.
-    var drawOpacity = opacity;
+    var drawOpacity = opacity * featureOpacity;
     if(inHighlighted > 1.5 || (showHighlight > 0 && inHighlighted > 0)) {
         let interaction = interactionColors[select(0, 1, inHighlighted > 1.5)];
         color = vec4f(interaction.rgb / 255.0, interaction.a);
         drawOpacity = 1.0;
+    }
+    else if (featureColor.a >= 0.0) {
+        color = featureColor;
     }
     else if (showThematic > 0 && inThematicValid < 0.5) {
         color = vec4f(invalidValueColor.r / 255, invalidValueColor.g / 255, invalidValueColor.b / 255, invalidValueColor.a);

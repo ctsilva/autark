@@ -1,5 +1,5 @@
 import { ColorMap, ColorMapDomainStrategy } from '@urban-toolkit/autk-core';
-import type { Camera } from '@urban-toolkit/autk-core';
+import type { Camera, ColorRGB } from '@urban-toolkit/autk-core';
 
 import { ADVANCED_TILE_SOURCES } from './advanced-tile-sources';
 import type { TileCredit } from './attribution';
@@ -22,7 +22,7 @@ import { vectorTileBuffers } from './vector-tile-buffers';
 import type { VectorTileDecoder } from './vector-tile-decoder';
 import type { VectorTileMesh } from './vector-tile-mesh';
 import { resolveVectorTileSource } from './vector-tile-source';
-import type { LoadVectorTilesParams, ResolvedVectorTileSource, VectorTileFeatureHit, VectorTileFeatureId } from './vector-tile-source';
+import type { LoadVectorTilesParams, ResolvedVectorTileSource, VectorTileFeatureHit, VectorTileFeatureId, VectorTileFeatureOverrides } from './vector-tile-source';
 
 export interface VectorTileLayerOptions extends Omit<LoadVectorTilesParams, 'id' | 'opacity' | 'colorMap'> {
     crs?: string;
@@ -35,9 +35,10 @@ interface LoadedVectorTile {
     bytes: number;
     styleRevision: number;
     selectionRevision: number;
+    overrideRevision: number;
 }
 
-const EMPTY_TILE: LoadedVectorTile = { bytes: 0, styleRevision: -1, selectionRevision: -1 };
+const EMPTY_TILE: LoadedVectorTile = { bytes: 0, styleRevision: -1, selectionRevision: -1, overrideRevision: 0 };
 const MAX_REPORTED_ERRORS = 8;
 
 /** Vector tiles with independently cached meshes, one shared style, and selection keyed by source identity. */
@@ -52,8 +53,11 @@ export class VectorTileLayer extends Layer {
     private archiveHeaderPending = false;
     private visibleTiles: LoadedVectorTile[] = [];
     private selection = new Set<string>();
+    private hiddenFeatures = new Set<string>();
+    private featureColors = new Map<string, ColorRGB>();
     private styleRevision = 0;
     private selectionRevision = 0;
+    private overrideRevision = 0;
     private destroyed = false;
     private reportedErrors = 0;
     private lastError = [-Infinity, -Infinity];
@@ -144,7 +148,7 @@ export class VectorTileLayer extends Layer {
 
                 const LayerConstructor = type === 'polygons' ? Triangles2DLayer : type === 'polylines' ? PolylineLayer : SpriteLayer;
                 const categories = this.categories;
-                const child = new LayerConstructor(this._layerInfo, this.childRenderInfo(), {
+                const child = new LayerConstructor(this._layerInfo, this.childRenderInfo(mesh), {
                     ...mesh.data, thematic: this.theme(mesh, categories),
                 });
                 try {
@@ -155,7 +159,7 @@ export class VectorTileLayer extends Layer {
                 }
                 this.drawableTiles.set(tileKey('', tile), tile);
                 return {
-                    mesh, layer: child, categories, styleRevision: this.styleRevision, selectionRevision: -1,
+                    mesh, layer: child, categories, styleRevision: this.styleRevision, selectionRevision: -1, overrideRevision: 0,
                     bytes: vectorTileBuffers(mesh.data).reduce((sum, buffer) => sum + buffer.byteLength, 0),
                 };
             },
@@ -235,8 +239,23 @@ export class VectorTileLayer extends Layer {
         });
     }
 
-    private childRenderInfo(): LayerRenderInfo {
-        return { ...this._layerRenderInfo, isClick: false, isHover: false, pickedComps: undefined };
+    private childRenderInfo(mesh: VectorTileMesh): LayerRenderInfo {
+        const info = {
+            ...this._layerRenderInfo,
+            featureStyle: this._layerRenderInfo.featureStyle,
+            isClick: false, isHover: false, pickedComps: undefined,
+        };
+        if (!this.featureColors.size) return info;
+        const colors = mesh.features.map(({ id, selectionId }) =>
+            (selectionId === undefined ? undefined : this.featureColors.get(selectionId)) ??
+            (id === undefined ? undefined : this.featureColors.get(String(id))));
+        if (!colors.some(Boolean)) return info;
+        info.featureStyle = {
+            ...info.featureStyle,
+            color: colors.map((color, index) => color ?? info.featureStyle?.color?.[index]),
+            strokeColor: colors.map((color, index) => color ?? info.featureStyle?.strokeColor?.[index]),
+        };
+        return info;
     }
 
     override prepareRender(camera: Camera, viewport?: readonly [number, number]): void {
@@ -299,7 +318,7 @@ export class VectorTileLayer extends Layer {
         const { layer, mesh } = tile;
         if (!layer || !mesh) return;
         if (tile.styleRevision !== this.styleRevision) {
-            layer.updateLayerRenderInfo(this.childRenderInfo());
+            layer.updateLayerRenderInfo(this.childRenderInfo(mesh));
             tile.styleRevision = this.styleRevision;
             const categories = this.categories;
             if (categories?.length !== tile.categories?.length || categories?.some((category, index) => category !== tile.categories?.[index])) {
@@ -307,6 +326,11 @@ export class VectorTileLayer extends Layer {
                 if (thematic && layer.loadThematic(thematic)) layer.makeLayerDataDirty();
                 tile.categories = categories;
             }
+        }
+        if (tile.overrideRevision !== this.overrideRevision) {
+            const hidden = mesh.features.map(feature => this.isHidden(feature));
+            layer.setSkipped(mesh.data.components.flatMap(({ featureIndex }, index) => hidden[featureIndex] ? [index] : []));
+            tile.overrideRevision = this.overrideRevision;
         }
         if (tile.selectionRevision !== this.selectionRevision) {
             const selectedComponents = mesh.data.components.flatMap(({ featureIndex }, i) => {
@@ -330,6 +354,21 @@ export class VectorTileLayer extends Layer {
         this.notifyChange();
     }
 
+    /** Sets feature visibility and colors on existing and future tiles. */
+    setFeatureOverrides({ hidden = [], colors }: VectorTileFeatureOverrides): void {
+        this.hiddenFeatures = new Set(hidden.map(String));
+        this.featureColors = new Map();
+        for (const [id, color] of colors ?? []) this.featureColors.set(String(id), { ...color });
+        this.overrideRevision++;
+        this.styleRevision++;
+        this.notifyChange();
+    }
+
+    private isHidden({ id, selectionId }: VectorTileFeatureHit): boolean {
+        return (id !== undefined && this.hiddenFeatures.has(String(id))) ||
+            (selectionId !== undefined && this.hiddenFeatures.has(selectionId));
+    }
+
     /** Resolves visible GPU picking hits to stable IDs and original feature metadata. */
     async queryFeatures(
         x: number,
@@ -342,12 +381,14 @@ export class VectorTileLayer extends Layer {
         const window = this.options.type === 'polygons' ? this.pickGroundBounds(x, y, tolerance, camera) : undefined;
         const seen = new Set<string>();
         const hits: VectorTileFeatureHit[] = [];
-        const requests = this.visibleTiles.flatMap(({ layer, mesh }) => {
+        const requests = this.visibleTiles.flatMap(tile => {
+            const { layer, mesh } = tile;
             if (!layer || !mesh) return [];
             const bounds = mesh.bounds;
             if (window && bounds &&
                 (window[0] > bounds[2] || window[1] > bounds[3] || window[2] < bounds[0] || window[3] < bounds[1])) return [];
 
+            this.syncTile(tile);
             // Submit reads before the next animation frame can retire or restyle these meshes.
             return [queryChild(layer).then(indices => ({ mesh, indices }))];
         });
@@ -356,7 +397,7 @@ export class VectorTileLayer extends Layer {
         for (const { mesh, indices } of results) {
             for (const index of indices) {
                 const hit = mesh.features[index];
-                if (!hit) continue;
+                if (!hit || this.isHidden(hit)) continue;
                 if (hit.id !== undefined) {
                     const key = hit.selectionId ?? String(hit.id);
                     if (seen.has(key)) continue;

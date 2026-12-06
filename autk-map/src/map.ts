@@ -111,7 +111,7 @@ import type { RasterTileSource } from './tile-source';
 import type { RasterTileSample } from './raster-tile-samples';
 import { VectorTileLayer } from './layer-vector-tiles';
 import { ADVANCED_TILE_SOURCES } from './advanced-tile-sources';
-import type { LoadVectorTilesParams, VectorTileFeatureHit, VectorTileFeatureId } from './vector-tile-source';
+import type { LoadVectorTilesParams, VectorTileFeatureHit, VectorTileFeatureId, VectorTileFeatureOverrides } from './vector-tile-source';
 import { VectorLayer } from './layer-vector';
 import { RasterLayer } from './layer-raster';
 import { Triangles2DLayer } from './layer-triangles2D';
@@ -162,6 +162,10 @@ const FULL_LAYER_CLIP: LayerClipBounds = [0, 0, 1, 1];
 export class AutkMap {
     /** Pointer input uses local CSS coordinates when the canvas has positive CSS scale. */
     static readonly supportsCssScaledCanvas = true;
+    /** Whether extruded polygon layers accept per-feature colors and opacity. */
+    static readonly supportsBuildingFeatureStyle = true;
+    /** Whether raster sources can select nearest or linear texture filtering. */
+    static readonly supportsRasterTileSampling = true;
     /** Whether the browser can supply a WebGPU adapter. Canvas and device setup happen in init(). */
     static async isSupported(): Promise<boolean> {
         try {
@@ -1435,10 +1439,6 @@ export class AutkMap {
         this.requestRender();
     }
 
-    /**
-     * Streams one source layer and geometry family from a Web Mercator MVT endpoint or PMTiles archive.
-     * Set the view before calling this on an empty map.
-     */
     /** Adds a GPU-accumulated point density layer. The point kernels use CSS pixel sizes. */
     loadHeatmap(id: string, options: LoadHeatmapParams): void {
         if (!this.isInitialized) throw new Error('Initialize the map before loading a heatmap.');
@@ -1463,6 +1463,10 @@ export class AutkMap {
         this.requestRender();
     }
 
+    /**
+     * Streams one source layer and geometry family from a Web Mercator MVT endpoint or PMTiles archive.
+     * Set the view before calling this on an empty map.
+     */
     loadVectorTiles({ id, opacity = 1, colorMap, ...options }: LoadVectorTilesParams): void {
         if (!ADVANCED_TILE_SOURCES) throw new Error('Vector tiles require the ESM or CJS build of Autark.');
         if (!this._layerManager.hasOrigin) {
@@ -2312,6 +2316,12 @@ export class AutkMap {
     setVectorTileSelection(id: string, features: readonly VectorTileFeatureId[]): void {
         const layer = this._layerManager.searchByLayerId(id);
         if (layer instanceof VectorTileLayer) layer.setFeatureSelection(features);
+    }
+
+    /** Sets hidden features and per-feature colors on a streamed vector tile layer. */
+    setVectorTileFeatureOverrides(id: string, overrides: VectorTileFeatureOverrides): void {
+        const layer = this._layerManager.searchByLayerId(id);
+        if (layer instanceof VectorTileLayer) layer.setFeatureOverrides(overrides);
     }
 
     private canQueryFeatures(x: number, y: number, tolerance: number): boolean {

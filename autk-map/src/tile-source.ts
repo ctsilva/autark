@@ -32,6 +32,8 @@ interface RasterTileSourceCommon {
     maxZoom?: number;
     /** Tile edge in pixels. Defaults to 256. */
     tileSize?: number;
+    /** Texture filtering for displayed tiles. Defaults to linear. */
+    sampling?: 'nearest' | 'linear';
     /** Optional geographic clipping extent. A west edge greater than east crosses the antimeridian. */
     bounds?: TileSourceBounds;
 }
@@ -81,6 +83,7 @@ interface ResolvedRasterTileSourceCommon {
     readonly minZoom: number;
     readonly maxZoom: number;
     readonly tileSize: number;
+    readonly sampling?: 'nearest' | 'linear';
     readonly bounds?: TileSourceBounds;
 }
 
@@ -192,6 +195,10 @@ function resolveRasterTileSourceCommon(source: RasterTileSourceCommon): Resolved
     if (minZoom > maxZoom) throw new Error('Tile source minZoom cannot be greater than maxZoom.');
     const tileSize = source.tileSize ?? DEFAULT_TILE_SIZE;
     if (!Number.isInteger(tileSize) || tileSize <= 0) throw new Error('Tile source tileSize must be a positive integer.');
+    const { sampling } = source;
+    if (sampling !== undefined && sampling !== 'nearest' && sampling !== 'linear') {
+        throw new Error('Tile source sampling must be nearest or linear.');
+    }
     const { bounds } = source;
     let resolvedBounds: TileSourceBounds | undefined;
     if (bounds !== undefined) {
@@ -207,6 +214,7 @@ function resolveRasterTileSourceCommon(source: RasterTileSourceCommon): Resolved
     }
     return {
         attribution, minZoom, maxZoom, tileSize,
+        ...(sampling !== undefined ? { sampling } : {}),
         ...(theme !== undefined ? { theme } : {}),
         ...(resolvedBounds !== undefined ? { bounds: resolvedBounds } : {}),
     };

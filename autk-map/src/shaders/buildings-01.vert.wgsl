@@ -12,11 +12,13 @@ struct VSOut {
     @location(1) outThematic: f32,
     @location(2) outHighlighted: f32,
     @location(3) outThematicValid: f32,
-    @location(4) outSkipped: f32
+    @location(4) outSkipped: f32,
+    @location(5) outFeatureOpacity: f32,
+    @location(6) outFeatureColor: vec4f,
  };
 
 @vertex
-fn main(@location(0) inPosition: vec3f, @location(1) inNormal: vec3f, @location(2) inThematic: f32, @location(3) inHighlighted: f32, @location(4) inThematicValid: f32, @location(5) inSkipped: f32) -> VSOut {
+fn main(@location(0) inPosition: vec3f, @location(1) inNormal: vec3f, @location(2) inThematic: f32, @location(3) inHighlighted: f32, @location(4) inThematicValid: f32, @location(5) inSkipped: f32, @location(6) featureSizeOpacity: vec2f, @location(7) featureColor: vec4f) -> VSOut {
     var vsOut: VSOut;
 
     let terrainZ = terrainHeight(inPosition.xy);
@@ -26,6 +28,8 @@ fn main(@location(0) inPosition: vec3f, @location(1) inNormal: vec3f, @location(
     vsOut.outHighlighted = inHighlighted;
     vsOut.outThematicValid = inThematicValid;
     vsOut.outSkipped = inSkipped;
+    vsOut.outFeatureOpacity = featureSizeOpacity.y;
+    vsOut.outFeatureColor = featureColor;
 
     return vsOut;
 }

@@ -107,7 +107,7 @@ export { VectorTileLayer } from './layer-vector-tiles';
 export type { VectorTileLayerOptions } from './layer-vector-tiles';
 export { listVectorTileSourceLayers } from './vector-tile-source';
 export type {
-    LoadVectorTilesParams, VectorTileSource, VectorTileFeatureHit, VectorTileFeatureId, VectorTileGeometry,
+    LoadVectorTilesParams, VectorTileSource, VectorTileFeatureHit, VectorTileFeatureId, VectorTileFeatureOverrides, VectorTileGeometry,
 } from './vector-tile-source';
 export type { TileSelectionOptions, TerrainImageryDetail } from './tile-selection';
 export type { TileStoreStats } from './tile-store';

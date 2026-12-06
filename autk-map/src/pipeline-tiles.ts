@@ -68,7 +68,11 @@ export class PipelineTiles extends Pipeline {
      *
      * @param renderer - Renderer providing the device and canvas format.
      */
-    constructor(renderer: Renderer, private readonly colorProgram?: RasterColorProgram) {
+    constructor(
+        renderer: Renderer,
+        private readonly colorProgram?: RasterColorProgram,
+        private readonly sampling: 'nearest' | 'linear' = 'linear',
+    ) {
         super(renderer);
     }
 
@@ -256,8 +260,8 @@ export class PipelineTiles extends Pipeline {
         const device = this._renderer.device;
         this._sampler = device.createSampler({
             label: 'Tile sampler',
-            magFilter: 'linear',
-            minFilter: 'linear',
+            magFilter: this.sampling,
+            minFilter: this.sampling,
             addressModeU: 'clamp-to-edge',
             addressModeV: 'clamp-to-edge',
         });

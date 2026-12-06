@@ -138,6 +138,18 @@ export async function runWebGpuCases(runtime = { AutkMap, VectorTileLayer }) {
         const after = await readColors();
         assert(JSON.stringify(after[0]) === JSON.stringify(after[1]) && after[0][1] > before[0][1],
             'Selection did not highlight both visible parts of the feature.');
+        map.setVectorTileSelection('regions', []);
+        map.setVectorTileFeatureOverrides('regions', {
+            colors: new Map([['same-region', { r: 0, g: 0, b: 255, alpha: 1 }]]),
+        });
+        const marked = await readColors();
+        assert(marked.every(pixel => pixel[0] > 240 && pixel[1] < 15 && pixel[2] < 15),
+            'A per-feature color must override the thematic color in both tiles.');
+        map.setVectorTileFeatureOverrides('regions', { hidden: ['same-region'] });
+        assert(!(await pick(0, 3)).length, 'Hidden source features must stop picking before the next render.');
+        map.setVectorTileFeatureOverrides('regions', {});
+        assert((await pick(0, 3)).length === 1 && JSON.stringify(await readColors()) === JSON.stringify(before),
+            'Clearing overrides must restore the source feature and its thematic color.');
         const archive = await runPmtilesCase(runtime);
         assert(workers === 1 && workerMeshes >= 5, 'The vector layers did not share a worker.');
         const fallback = await runFallbackCase(runtime);

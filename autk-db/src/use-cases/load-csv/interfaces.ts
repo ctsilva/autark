@@ -1,63 +1,25 @@
-import type { LayerType } from '@urban-toolkit/autk-core';
+import type {
+  DefaultLatLngGeometryColumns,
+  LatLngGeometryColumns,
+  TabularGeometryColumns,
+  TabularGeometryLayerType,
+  WktGeometryColumns,
+} from '../load-tabular';
 
-/**
- * Enables point geometry creation from the default `Latitude` and `Longitude` CSV columns.
- *
- * This shorthand covers the common case where input files already follow the expected column naming convention.
- *
- * @example
- * const geometryColumns: CsvDefaultLatLngGeometryColumns = true;
- */
-export type CsvDefaultLatLngGeometryColumns = true;
+/** Builds point geometry from the default `Latitude` and `Longitude` CSV columns. */
+export type CsvDefaultLatLngGeometryColumns = DefaultLatLngGeometryColumns;
 
-/**
- * Describes how to build point geometry from explicit latitude and longitude columns.
- *
- * Use this shape when coordinate values exist in custom columns or arrive in a CRS that must be transformed.
- *
- * @example
- * const geometryColumns: CsvLatLngGeometryColumns = {
- *   latColumnName: 'lat',
- *   longColumnName: 'lng',
- * };
- */
-export interface CsvLatLngGeometryColumns {
-  /** Name of the column that stores latitude values used to create point geometries. */
-  latColumnName: string;
-  /** Name of the column that stores longitude values used to create point geometries. */
-  longColumnName: string;
-}
+/** Builds point geometry from named latitude and longitude CSV columns. */
+export type CsvLatLngGeometryColumns = LatLngGeometryColumns;
 
-/**
- * Describes how to build geometry from a single WKT column.
- *
- * The resulting layer family is inferred after the WKT text is parsed into DuckDB spatial geometries.
- *
- * @example
- * const geometryColumns: CsvWktGeometryColumns = {
- *   wktColumnName: 'geometry_wkt',
- * };
- */
-export interface CsvWktGeometryColumns {
-  /** Name of the column that stores WKT geometry text such as `POINT(...)` or `POLYGON(...)`. */
-  wktColumnName: string;
-}
+/** Builds geometry from one CSV column of WKT text. */
+export type CsvWktGeometryColumns = WktGeometryColumns;
 
-/**
- * Lists the supported ways to derive geometry while loading a CSV file.
- *
- * Use `true` for the default `Latitude` and `Longitude` columns, or pass an object to use custom coordinate or WKT columns.
- *
- * @example
- * const geometryColumns: CsvGeometryColumns = {
- *   latColumnName: 'y',
- *   longColumnName: 'x',
- * };
- */
-export type CsvGeometryColumns =
-  | CsvDefaultLatLngGeometryColumns
-  | CsvLatLngGeometryColumns
-  | CsvWktGeometryColumns;
+/** Ways to derive geometry while loading CSV. See `TabularGeometryColumns`. */
+export type CsvGeometryColumns = TabularGeometryColumns;
+
+/** Layer types that CSV rows can produce. */
+export type CsvGeometryLayerType = TabularGeometryLayerType;
 
 /**
  * Describes the inputs required to load CSV data into DuckDB.
@@ -88,13 +50,3 @@ export interface LoadCsvParams {
   /** Optional workspace override used by higher-level callers when qualifying the table name. */
   workspace?: string;
 }
-
-/**
- * Restricts CSV-derived geometry to vector layer families supported by the database.
- *
- * CSV imports can only produce point, polyline, or polygon layers because raster outputs are not inferred from tabular rows.
- *
- * @example
- * const layerType: CsvGeometryLayerType = 'points';
- */
-export type CsvGeometryLayerType = Extract<LayerType, 'points' | 'polylines' | 'polygons'>;

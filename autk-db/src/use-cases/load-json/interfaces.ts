@@ -1,59 +1,25 @@
-import type { LayerType } from '@urban-toolkit/autk-core';
+import type {
+  DefaultLatLngGeometryColumns,
+  LatLngGeometryColumns,
+  TabularGeometryColumns,
+  TabularGeometryLayerType,
+  WktGeometryColumns,
+} from '../load-tabular';
 
-/**
- * Enables point geometry creation from the default `Latitude` and `Longitude` JSON fields.
- *
- * Set to `true` to use the shorthand mode where latitude and longitude columns are named `Latitude` and `Longitude`.
- *
- * @example
- * const columns: JsonDefaultLatLngGeometryColumns = true;
- */
-export type JsonDefaultLatLngGeometryColumns = true;
+/** Builds point geometry from the default `Latitude` and `Longitude` JSON columns. */
+export type JsonDefaultLatLngGeometryColumns = DefaultLatLngGeometryColumns;
 
-/**
- * Describes how to build point geometry from explicit latitude and longitude JSON fields.
- *
- * @example
- * const columns: JsonLatLngGeometryColumns = { latColumnName: 'lat', longColumnName: 'lng' };
- */
-export interface JsonLatLngGeometryColumns {
-  /** Name of the field that stores latitude values used to create point geometries. */
-  latColumnName: string;
-  /** Name of the field that stores longitude values used to create point geometries. */
-  longColumnName: string;
-}
+/** Builds point geometry from named latitude and longitude JSON columns. */
+export type JsonLatLngGeometryColumns = LatLngGeometryColumns;
 
-/**
- * Describes how to build geometry from a single WKT JSON field.
- *
- * @example
- * const columns: JsonWktGeometryColumns = { wktColumnName: 'geom' };
- */
-export interface JsonWktGeometryColumns {
-  /** Name of the field that stores WKT geometry text such as `POINT(...)` or `POLYGON(...)`. */
-  wktColumnName: string;
-}
+/** Builds geometry from one JSON column of WKT text. */
+export type JsonWktGeometryColumns = WktGeometryColumns;
 
-/**
- * Lists the supported ways to derive geometry while loading a JSON file.
- *
- * Use `true` for default lat/lng columns, provide a `JsonLatLngGeometryColumns` object for custom column names, or a `JsonWktGeometryColumns` object for WKT-based geometry.
- *
- * @example
- * const geo: JsonGeometryColumns = true; // uses default Latitude/Longitude fields
- * const geoWkt: JsonGeometryColumns = { wktColumnName: 'shape' };
- */
-export type JsonGeometryColumns =
-  | JsonDefaultLatLngGeometryColumns
-  | JsonLatLngGeometryColumns
-  | JsonWktGeometryColumns;
+/** Ways to derive geometry while loading JSON. See `TabularGeometryColumns`. */
+export type JsonGeometryColumns = TabularGeometryColumns;
 
-/**
- * Restricts JSON-derived geometry to vector layer families supported by the database.
- *
- * Only `points`, `polylines`, and `polygons` are valid layer types for JSON data sources.
- */
-export type JsonGeometryLayerType = Extract<LayerType, 'points' | 'polylines' | 'polygons'>;
+/** Layer types that JSON rows can produce. */
+export type JsonGeometryLayerType = TabularGeometryLayerType;
 
 /**
  * Describes the inputs required to load JSON data into DuckDB.

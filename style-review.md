@@ -1,10 +1,10 @@
 # Autark code style review
 
-2026-12-06
+2026-12-06, updated the same day after the first fixes
 
 ## Verdict
 
-The Autark code is reasonable, and better than most research code. Its typing is strict, its documentation thorough, and its error messages specific, and failures roll back cleanly. The problems are size and consistency, not quality: two coding conventions coexist, a few files do too much (`map.ts` above all), and some public API shapes disagree. None of this blocks 5.1.0, but three small items are cheaper to fix before the release than after it.
+The Autark code is reasonable, and better than most research code. Its typing is strict, its documentation thorough, and its error messages specific, and failures roll back cleanly. The problems are size and consistency, not quality: two coding conventions coexist, a few files do too much (`map.ts` above all), and some public API shapes disagree. None of this blocks 5.1.0. The three items that were cheaper to fix before the release than after it are now fixed, along with the simple duplication and the CSV and JSON loaders (see Changes since the review).
 
 ## Scope and measurements
 
@@ -19,6 +19,27 @@ The review covers the TypeScript sources of the five packages on the `jupytergis
 | autk-compute | 2,972 | 1 | 3 | 4 | 2 | 43 | 2 |
 
 ESLint passes on all packages, and no file has an empty `catch {}`. Formatting is not enforced: `make lint` does not run Prettier, and 245 of the 290 files differ from the repository's `.prettierrc`, which asks for 2-space indentation while most files use 4.
+
+## Changes since the review
+
+Three commits on `jupytergis` act on the review. The findings below are left as written, with fixed items marked.
+
+- `008d4927` fixes the three items for 5.1.0.
+  - `loadVectorTiles` now takes `(id, options)`. The tutorial, gallery, tests, reference docs and the JupyterGIS adapter were updated to match.
+  - `isLayerType` checks `LAYER_TYPE_VALUES`, so it accepts `'background'`, and a test covers it.
+  - AGENTS.md has a Code Style section on private members, field initialization and loader signatures.
+- `42e7aabc` removes the simple duplication.
+  - In `map.ts`, the layer creators share `defaultRenderInfo`, `applyInitialThematic` and `neutralThematic`. The file is now 3,556 lines.
+  - COG and GeoZarr import `DEFAULT_RASTER_TILE_SIZE` and `LEVEL_RESOLUTION_TOLERANCE` from `tiled-raster-utils.ts`.
+  - The nine hand-written SQL escapes call `quoteSqlLiteral`.
+  - The nine transaction blocks call a tested `withTransaction` helper.
+- The commit "refactor(db): share one loader between CSV and JSON" merges the CSV and JSON loaders.
+  - The shared work lives in `use-cases/load-tabular.ts`, written as plain functions like `load-parquet.ts`.
+  - Each format adds only its DuckDB read call, and CSV adds its in-memory serializer.
+  - The two loaders drop from 1,089 lines to 559. The public API and error messages are unchanged.
+  - A new test loads the same rows as CSV and as JSON and checks that the tables match.
+
+All 1,967 unit tests pass after these commits. The GPU suites, which cover only autk-map, passed after `42e7aabc`, and the loader commit changes only autk-db.
 
 ## Strengths
 
@@ -40,26 +61,20 @@ Five patterns recur across the packages, ranked by how much they cost maintainer
     - `db.ts` repeats the same "Database not initialized" guard 18 times, and `loadOsm` runs about 220 lines.
     - `plots/registered.ts` (1,755 lines) mixes types, the registry, validation, the drawing class and the contract checker.
 3. **Inconsistent API shapes.**
-    - `loadVectorTiles({ id, … })` is the only loader that takes its id inside the options object. The others take `(id, options)`.
+    - ~~`loadVectorTiles({ id, … })` is the only loader that takes its id inside the options object. The others take `(id, options)`.~~ Fixed.
     - `queryFeatures(x, y, { layer })` calls the id `layer`.
     - autk-db use cases have four `exec` signatures: a params object, positional arguments, params plus extra arguments, and destructuring.
 4. **Duplication.**
-    - The four `create*Layer` methods in `map.ts` repeat their render-info setup and initial thematic step.
+    - ~~The four `create*Layer` methods in `map.ts` repeat their render-info setup and initial thematic step.~~ Fixed.
     - Render-state uniforms and the color-selection logic are copied between the triangle, sprite and building shaders.
-    - The COG and GeoZarr sources share boilerplate, and GeoZarr inlines constants that COG names.
-    - autk-db's CSV and JSON loaders are near-copies, about 870 lines together. Transaction boilerplate appears 9 times.
-    - Nine places escape SQL literals by hand instead of calling `quoteSqlLiteral`. All of them escape correctly, so this is style, not a security risk.
+    - The COG and GeoZarr sources share boilerplate, and ~~GeoZarr inlines constants that COG names~~ (fixed).
+    - ~~autk-db's CSV and JSON loaders are near-copies, about 870 lines together.~~ Fixed. ~~Transaction boilerplate appears 9 times.~~ Fixed.
+    - ~~Nine places escape SQL literals by hand instead of calling `quoteSqlLiteral`.~~ Fixed. All of them escaped correctly, so this was style, not a security risk.
 
-    Since this review, the simple cases are fixed:
-    - The `create*Layer` methods share `defaultRenderInfo`, `applyInitialThematic` and `neutralThematic`.
-    - COG and GeoZarr import `DEFAULT_RASTER_TILE_SIZE` and `LEVEL_RESOLUTION_TOLERANCE` from `tiled-raster-utils.ts`.
-    - All nine hand-written escapes call `quoteSqlLiteral`.
-    - The nine transaction blocks call a `withTransaction` helper.
+    The shader uniforms and the rest of the COG and GeoZarr boilerplate remain. Each needs a larger refactor.
+5. **Boilerplate comments.** `@throws Never throws.` and `@returns Nothing.` appear about 200 times. A few JSDoc examples are wrong, such as an example in `load-csv/queries.ts` that no longer matched quoted identifiers (that file has since been removed).
 
-    The shader uniforms, the rest of the COG and GeoZarr boilerplate, and the CSV and JSON loaders remain. Each needs a real refactor.
-5. **Boilerplate comments.** `@throws Never throws.` and `@returns Nothing.` appear about 200 times. A few JSDoc examples are wrong, such as an example in `load-csv/queries.ts` that no longer matches quoted identifiers.
-
-The review found one real bug: `isLayerType` in autk-core omits `'background'`, a valid `LayerType`, so the guard rejects it. No source file calls the guard, which limits the impact to external callers.
+The review found one real bug: `isLayerType` in autk-core omitted `'background'`, a valid `LayerType`, so the guard rejected it. No source file called the guard, which limited the impact to external callers. It is fixed.
 
 ## Package notes
 
@@ -105,7 +120,7 @@ The SQL helpers and the plot registry are good; structure is the issue.
 
 ## Recommendations
 
-Three items belong before 5.1.0, because changing them after the release breaks callers. The rest can wait.
+Three items belonged before 5.1.0, because changing them after the release breaks callers. All three are done. The rest can wait.
 
 **Before 5.1.0**
 
@@ -128,7 +143,7 @@ These fit with the deferred data-source split (L.1 to L.3 in PLAN.md).
 - [ ] Split `map.ts` into a layer factory, a pure thematic encoder, and selection, hover and terrain controllers.
 - [ ] Add a typed `requireLayer(id, Class)` helper to replace the lookup blocks and the cast-after-type-check pattern.
 - [ ] Merge the render-state uniforms into one struct with a shared WGSL include and color function, and narrow the `Pipeline` base class.
-- [ ] Move shared raster-source code (display bands, level choice, abort-safe bitmaps, default tile size) into `tiled-raster-utils.ts`.
+- [ ] Move shared raster-source code (display bands, level choice, abort-safe bitmaps) into `tiled-raster-utils.ts`. The default tile size and level tolerance already live there.
 - [ ] Give autk-db a `ready()` accessor, break up `loadOsm`, and settle on one use-case shape. (The `withTransaction` helper is done.)
 - [ ] Split `plots/registered.ts` by responsibility.
 - [ ] Turn the triangulators into typed free functions with a shared mesh type, and move pure logic out of the compute GPU classes.

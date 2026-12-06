@@ -289,7 +289,7 @@ A point commits on click. Use Enter or double-click to finish a line or polygon,
 
 ### Point clustering
 
-`new PointClusterLayer(map, id, points, options?)` groups a geographic GeoJSON point collection within a configurable screen distance. It uses the existing point symbols and shows a count on each group of two or more features. Set the view before creating the layer.
+`new PointClusterLayer(map, id, points, options?)` groups a geographic GeoJSON point collection within a configurable screen distance. Create it after initializing the map. It groups points once the view is available and regroups them when the camera settles. It uses the existing point symbols and labels each group of two or more features with its count. Set `pointSize` and `clusterSize` to customize symbol sizes in CSS pixels.
 
 ```ts
 const clusters = new PointClusterLayer(map, 'stations', stations, { radius: 40 });
@@ -297,8 +297,25 @@ const hits = await map.queryFeatures(x, y, { layer: 'stations' });
 const selected = hits.flatMap(index => clusters.getMembers(index));
 ```
 
-`setData()` replaces the points and `setRadius()` changes the displayed-pixel distance. Use a radius of zero to draw each point separately. `destroy()` removes the cluster layer.
+Radius and blur are in CSS pixels. Weights are clamped to zero through one and default to one when the property is missing or nonnumeric. Gradient colors use evenly spaced normalized RGBA values. Use `updateRenderInfo` to change layer opacity or visibility and `removeLayer` to release its resources. Keep the source as a separate point layer when you need to pick individual features.
 
+clusters.setSelection(hits.flatMap(index => clusters.getMemberIndices(index)));
+```
+
+`setSelection()` highlights any cluster that contains a selected source member. The selection follows those members across regrouping. `setData()` replaces the points and clears member selection. `setRadius()` changes the displayed-pixel distance. Use a radius of zero to draw each point separately. `destroy()` removes the cluster layer.
+
+### Density heatmap
+
+`map.loadHeatmap(id, options)` draws the density of geographic GeoJSON points and multipoints. After initializing the map, set a view or load a layer to establish the map origin.
+
+```ts
+map.loadHeatmap('station-density', {
+    collection: stations,
+    radius: 10,
+    blur: 15,
+    weightProperty: 'intensity',
+    gradient: [[0, 0.2, 0.8, 1], [1, 0.25, 0, 1]],
+});
 Categorical legends display one color swatch and wrapping label per row. They stay
 within the canvas and scroll when the category list is tall. Continuous legends
 retain their horizontal color ramp. Layer-menu legend buttons select one thematic

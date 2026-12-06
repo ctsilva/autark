@@ -95,6 +95,7 @@ import { MouseEvents } from './events-mouse';
 import { ResizeEvents } from './events-resize';
 
 import { Renderer } from './renderer';
+import type { LoadHeatmapParams } from './layer-heatmap';
 
 import { Layer } from './layer';
 import { LayerManager } from './layer-manager';
@@ -1438,6 +1439,30 @@ export class AutkMap {
      * Streams one source layer and geometry family from a Web Mercator MVT endpoint or PMTiles archive.
      * Set the view before calling this on an empty map.
      */
+    /** Adds a GPU-accumulated point density layer. The point kernels use CSS pixel sizes. */
+    loadHeatmap(id: string, options: LoadHeatmapParams): void {
+        if (!this.isInitialized) throw new Error('Initialize the map before loading a heatmap.');
+        const { opacity = 1 } = options;
+        if (!Number.isFinite(opacity) || opacity < 0 || opacity > 1) {
+            throw new Error('Heatmap opacity must be between zero and one.');
+        }
+        const layer = this._layerManager.addHeatmapLayer(
+            { id, typeLayer: 'points' },
+            { opacity, colormap: { config: this.defaultColorMap() }, isColorMap: false },
+            options, this._workspaceCrs,
+        );
+        if (!layer) throw new Error(`Layer "${id}" already exists.`);
+        try {
+            layer.createPipeline(this._renderer);
+            layer.setChangeListener(() => this.requestRender());
+        } catch (error) {
+            this._layerManager.removeLayerById(id);
+            throw error;
+        }
+        this._ui.refreshLayerList();
+        this.requestRender();
+    }
+
     loadVectorTiles({ id, opacity = 1, colorMap, ...options }: LoadVectorTilesParams): void {
         if (!ADVANCED_TILE_SOURCES) throw new Error('Vector tiles require the ESM or CJS build of Autark.');
         if (!this._layerManager.hasOrigin) {

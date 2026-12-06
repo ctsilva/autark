@@ -32,6 +32,7 @@ import { VectorTileLayer } from './layer-vector-tiles';
 import type { VectorTileLayerOptions } from './layer-vector-tiles';
 import { ImageOverlayLayer } from './layer-image-overlay';
 import type { ImageOverlaySource } from './layer-image-overlay';
+import { HeatmapLayer, type LoadHeatmapParams } from './layer-heatmap';
 import { Triangles3DLayer } from './layer-triangles3D';
 import { Triangles2DLayer } from './layer-triangles2D';
 import { SpriteLayer } from './layer-sprite';
@@ -164,6 +165,14 @@ export class LayerManager {
     ): ImageOverlayLayer | null {
         if (this._hasLayerId(layerInfo.id)) return null;
         return this._register(new ImageOverlayLayer(layerInfo, layerRender, source, crs, () => this._origin));
+    }
+
+    /** Adds a point density layer to the ordered stack. */
+    addHeatmapLayer(
+        layerInfo: LayerInfo, layerRender: LayerRenderInfo, options: LoadHeatmapParams, crs: string,
+    ): HeatmapLayer | null {
+        if (this._hasLayerId(layerInfo.id)) return null;
+        return this._register(new HeatmapLayer(layerInfo, layerRender, options, crs, () => this._origin));
     }
 
     /** Reports a duplicate id on the console and returns whether the id is taken. */

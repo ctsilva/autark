@@ -119,6 +119,7 @@ export { GeometryEditor } from './geometry-editor';
 export type { EditableGeometry, GeometryEditorEvents, GeometryEditorOptions, GeometryEditorTool } from './geometry-editor';
 export { PointClusterLayer } from './point-cluster-layer';
 export type { PointClusterOptions } from './point-cluster-layer';
+export type { LoadHeatmapParams } from './layer-heatmap';
 /** Native overlay rendering and editing named selections (regions and flow arrows) over `AutkMap`. */
 export { SelectionOverlay } from './selection-overlay';
 export type { SelectionTool } from './selection-overlay';

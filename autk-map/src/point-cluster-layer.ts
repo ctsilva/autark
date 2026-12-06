@@ -10,11 +10,16 @@ export interface PointClusterOptions {
     radius?: number;
     /** Style of the count shown on clusters. Pass false to hide counts. */
     label?: Omit<LayerLabelStyle, 'property'> | false;
+    /** Display size of a singleton symbol in CSS pixels. Defaults to 12. */
+    pointSize?: number;
+    /** Display size of a cluster symbol in CSS pixels. Defaults to 27. */
+    clusterSize?: number;
 }
 
 type XY = [number, number];
 interface Group { anchor: XY; indices: number[] }
 const neighborOffsets = [-1, 0, 1];
+const viewQuietMs = 120;
 
 /** Groups a geographic point collection in screen space and draws it as an ordinary point layer. */
 export class PointClusterLayer {
@@ -22,31 +27,38 @@ export class PointClusterLayer {
     private members: number[][] = [];
     private layer: Layer;
     private radius: number;
+    private readonly pointSize: number;
+    private readonly clusterSize: number;
+    private selected = new Set<number>();
     private label?: LayerLabelStyle;
     private frame: number | undefined;
+    private viewTimer: ReturnType<typeof setTimeout> | undefined;
     private readonly removeDestroyListener: () => void;
     private destroyed = false;
 
-    /** Set the view and initialize the map before creating this layer. */
+    /** Initialize the map before creating this layer. Grouping starts once the view is available. */
     constructor(
         private readonly map: AutkMap,
         private readonly id: string,
         collection: FeatureCollection<Point>,
-        { radius = 40, label }: PointClusterOptions = {},
+        { radius = 40, label, pointSize = 12, clusterSize = 27 }: PointClusterOptions = {},
     ) {
-        if (!map.isInitialized || !map.getView()) throw new Error('Initialize the map and set its view before clustering points.');
+        if (!map.isInitialized) throw new Error('Initialize the map before clustering points.');
         this.points = copyPoints(collection);
         this.radius = validateRadius(radius);
+        this.pointSize = pointSize;
+        this.clusterSize = clusterSize;
         this.members = this.groups();
         const clustered = this.collection(this.members);
         map.loadCollection(id, { type: 'points', sourceCrs: 'EPSG:4326', collection: clustered });
         this.layer = map.layerManager.searchByLayerId(id)!;
-        map.updateRenderInfo(id, { sizeUnits: 'pixels', pointSize: 12, featureStyle: this.sizes(this.members) });
+        map.updateRenderInfo(id, { sizeUnits: 'pixels', pointSize, featureStyle: this.sizes(this.members) });
         if (label !== false) {
             this.label = { fontSize: 11, fillColor: '#ffffff', ...label, property: 'point_count_label' };
             this.prepareLabels(clustered);
         }
-        map.events.on(MapRuntimeEvent.VIEW_CHANGE, this.schedule);
+        map.events.on(MapRuntimeEvent.VIEW_CHANGE, this.onViewChange);
+        map.events.on(MapRuntimeEvent.VIEW_SETTLED, this.onViewSettled);
         this.removeDestroyListener = map.onDestroy(() => this.destroy());
     }
 
@@ -55,11 +67,14 @@ export class PointClusterLayer {
         if (this.destroyed) return;
         const points = copyPoints(collection);
         const previous = this.points;
+        const previousSelection = this.selected;
         this.points = points;
+        this.selected = new Set();
         try {
             this.update(true);
         } catch (error) {
             this.points = previous;
+            this.selected = previousSelection;
             throw error;
         }
     }
@@ -76,16 +91,39 @@ export class PointClusterLayer {
         return (this.members[featureIndex] ?? []).map(index => structuredClone(this.points[index]));
     }
 
+    /** Resolves a displayed symbol to indices in the current source point collection. */
+    getMemberIndices(featureIndex: number): readonly number[] {
+        return this.members[featureIndex]?.slice() ?? [];
+    }
+
+    /** Highlights clusters containing the given source indices, including after reclustering. */
+    setSelection(members: readonly number[]): void {
+        if (this.destroyed) return;
+        this.selected = new Set(members);
+        this.applySelection();
+    }
+
     destroy(): void {
         if (this.destroyed) return;
         this.destroyed = true;
         if (this.frame !== undefined) cancelAnimationFrame(this.frame);
-        this.map.events.off(MapRuntimeEvent.VIEW_CHANGE, this.schedule);
+        clearTimeout(this.viewTimer);
+        this.map.events.off(MapRuntimeEvent.VIEW_CHANGE, this.onViewChange);
+        this.map.events.off(MapRuntimeEvent.VIEW_SETTLED, this.onViewSettled);
         this.removeDestroyListener();
         if (this.map.layerManager.searchByLayerId(this.id) === this.layer) this.map.removeLayer(this.id);
     }
 
-    private schedule = () => {
+    private onViewChange = () => {
+        if (this.frame !== undefined) cancelAnimationFrame(this.frame);
+        this.frame = undefined;
+        clearTimeout(this.viewTimer);
+        // Resize and interrupted movements can publish changes without a settle event.
+        this.viewTimer = setTimeout(this.onViewSettled, viewQuietMs);
+    };
+
+    private onViewSettled = () => {
+        clearTimeout(this.viewTimer);
         if (this.frame !== undefined) return;
         this.frame = requestAnimationFrame(() => {
             this.frame = undefined;
@@ -115,6 +153,18 @@ export class PointClusterLayer {
         this.map.updateCollection(this.id, this.collection(members), { featureStyle: this.sizes(members) });
         this.layer = this.map.layerManager.searchByLayerId(this.id)!;
         this.members = members;
+        if (this.selected.size) this.applySelection();
+    }
+
+    private applySelection(): void {
+        if (this.map.layerManager.searchByLayerId(this.id) !== this.layer) return;
+        const selected: number[] = [];
+        if (this.selected.size) {
+            for (const [index, members] of this.members.entries()) {
+                if (members.some(member => this.selected.has(member))) selected.push(index);
+            }
+        }
+        this.map.setFeatureSelection(this.id, selected);
     }
 
     private groups(): number[][] {
@@ -181,7 +231,7 @@ export class PointClusterLayer {
     }
 
     private sizes(members: number[][]) {
-        return { pointSize: Float32Array.from(members, indices => indices.length > 1 ? 27 : 12) };
+        return { pointSize: Float32Array.from(members, indices => indices.length > 1 ? this.clusterSize : this.pointSize) };
     }
 }
 

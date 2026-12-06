@@ -1,6 +1,7 @@
 import type { FeatureCollection, Point } from 'geojson';
 
 import { AutkMap } from '../src/map';
+import type { SpriteLayer } from '../src/layer-sprite';
 import { PointClusterLayer } from '../src/point-cluster-layer';
 
 export async function runWebGpuCases() {
@@ -35,10 +36,14 @@ export async function runWebGpuCases() {
         const picked = await picks(0);
         assert(JSON.stringify(picked) === '[0]', `The cluster symbol must be pickable at its centroid, saw ${JSON.stringify(picked)}`);
         assert(clusters.getMembers(1)[0]?.id === 2, 'An isolated point remains a singleton');
+        clusters.setSelection([1]);
+        const selected = () => (map.layerManager.searchByLayerId('points') as SpriteLayer).highlightedIds;
+        assert(selected().join() === '0', 'Selecting a source member must highlight its cluster');
         map.setView({ center, zoom: 15 });
         await frame();
         assert(clusters.getMembers(0).length === 1 && clusters.getMembers(1)[0]?.id === 1,
             'Zooming in must split the cluster');
+        assert(selected().join() === '1', 'The selection must follow its source member after reclustering');
         map.setView({ center, zoom: 12 });
         await frame();
         assert(clusters.getMembers(0).length === 2, 'Zooming out must regroup the points');
@@ -48,9 +53,36 @@ export async function runWebGpuCases() {
         clusters.setData({ ...data, features: [data.features[2]] });
         assert(clusters.getMembers(0)[0]?.properties?.name === 'point 2' && clusters.getMembers(1).length === 0,
             'A data replacement must replace membership and retain member attributes');
+        assert(selected().length === 0, 'Replacing the source must clear old member indices');
+
+        clusters.setRadius(40);
+        const large: FeatureCollection<Point> = {
+            type: 'FeatureCollection',
+            features: Array.from({ length: 10000 }, (_, index) => ({
+                type: 'Feature', id: index, properties: {},
+                geometry: { type: 'Point', coordinates: [(index % 100) * 0.0005 - 0.025, Math.floor(index / 100) * 0.0005 - 0.025] },
+            })),
+        };
+        clusters.setData(large);
+        const replaceCollection = map.updateCollection.bind(map);
+        let rebuilds = 0;
+        let clusterTimeMs = 0;
+        map.updateCollection = (...args: Parameters<AutkMap['updateCollection']>) => {
+            rebuilds++;
+            const started = performance.now();
+            replaceCollection(...args);
+            clusterTimeMs += performance.now() - started;
+        };
+        let cameraFrames = 0;
+        map.events.on('viewChange', () => cameraFrames++);
+        await map.flyTo({ center, zoom: 15 }, { duration: 280 });
+        await frame();
+        assert(cameraFrames > 2 && rebuilds === 1,
+            `Expected one cluster layer rebuild for the 10,000-point flight with ${cameraFrames} camera updates, saw ${rebuilds}`);
         clusters.destroy();
         assert(!map.getLayerOrder().includes('points'), 'Destroying a cluster layer must remove its visible layer');
-        return { status: 'passed', checks: ['cluster picks', 'zoom regrouping', 'source IDs and replacement', 'layer teardown'] };
+        return { status: 'passed', checks: ['cluster picks', 'zoom regrouping', 'member selection', 'source IDs and replacement', 'layer teardown'],
+            flight: { points: large.features.length, cameraFrames, rebuilds, layerReplacementMs: Math.round(clusterTimeMs * 10) / 10 } };
     } finally {
         clusters?.destroy();
         map.destroy();

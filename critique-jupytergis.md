@@ -162,6 +162,34 @@ This review covers feature stores, GeoJSON (Deck.gl), raster GeoPackage, and ope
 
 Each overlay change rebuilds the overlay layer and restyles every baseline tile. That is acceptable within the overlay's soft limit. Live folding against PostGIS and TiPG is still unverified, as PLAN.md records.
 
+## Documentation pass findings (2026-12-06)
+
+These came up while adding doc comments to the new files. No code was changed. Line numbers are from the commented files.
+
+| # | Finding | Where | Sev |
+| --- | --- | --- | --- |
+| D1 | **The editor ignores `snapDistance` for grabbing and closing.** Grabbing a vertex and closing a polygon on its first vertex use a fixed 8 px, and the click tolerance is a fixed 6 px. Only snapping honors the option. | `geometry-editor.ts` | Low-Med |
+| D2 | **Clusters drop points that can't be projected.** Points behind the camera, and all points before a view is set, join no group and are missing from `getMembers` until a later regroup. | `point-cluster-layer.ts` | Low-Med |
+| D3 | **`PointClusterLayer.update()` silently destroys itself if its map layer was replaced.** `setData` then returns without an error. | `point-cluster-layer.ts` | Low |
+| D4 | **A missing or non-numeric heatmap weight counts as 1, not 0.** This relates to H3. | `layer-heatmap.ts` | Low |
+| D5 | **`HeatmapLayer.destroy()` keeps references to the freed GPU objects.** Calling `createPipeline` twice would leak the first set. | `layer-heatmap.ts` | Low |
+| D6 | **A PMTiles zoom range that misses the archive is reported as transient.** The plain `Error` is emitted with `permanent: false`, so hosts treat it as retryable. | `layer-vector-tiles.ts` | Low |
+| D7 | **The "needs the ESM build" errors disagree.** Some say "the Autark ESM build", others "the ESM or CJS build". CJS also loads these modules. | `layer-vector-tiles.ts`, `vector-tile-source.ts`, `vector-tile-decoder.ts`, `map.ts`, `pmtiles-source.ts` | Low |
+| D8 | **Parquet geometry without GeoParquet metadata is assumed to be WGS 84 without a warning.** The returned `type` can also be `undefined` for an empty file without geometry types and without `layerType`. | `load-parquet.ts` | Low |
+| D9 | **`updateCollection` has dead code.** `hadOrigin` is always true because the replaced layer exists, so the `resetOrigin()` branch never runs. | `map.ts` | Low |
+| D10 | **`loadHeatmap` doesn't require a map origin.** `loadImage`, `loadTiles` and `loadVectorTiles` throw on an empty map without a view. Confirm this is intended. | `map.ts` | Low |
+| D11 | **Vector tile selection and overrides compare IDs as strings.** `1` and `"1"` match the same feature. Now documented; confirm it is intended. | `map.ts` | Low |
+| D12 | **GeoZarr's row bound check uses `>` where COG uses `>=`.** Columns use `>=` in both. | `geozarr-tile-source.ts` (`mapPixels`) | Low |
+| D13 | **Replacing a cached GeoZarr chunk doesn't refresh its LRU position.** It happens only when two tiles fetch the same chunk at once. | `geozarr-tile-source.ts` (`ChunkCache.set`) | Low |
+| D14 | **PMTiles header and metadata reads ignore the abort signal.** The caller stops waiting, but the request keeps running. | `pmtiles-source.ts` | Low |
+| D15 | **Hillshade divides by `sun.up` unguarded.** At elevation 0 the divisor is 0. It's harmless today because nothing is shaded then. | `hillshade-tile-source.ts` | Low |
+| D16 | **The building wireframe cache is keyed only on the index array.** Changed positions with reused indices return stale lines. The crease test compares an edge's triangles only with the first, and `Math.abs(dot)` misses opposite-facing coplanar faces. | `building-wireframe.ts` | Low |
+| D17 | **`style.font` is ignored when `fontFamily` or `fontSize` is set.** The field comment only hints at this. | `label-overlay.ts` | Low |
+
+Two harmless items: `explicit-colormap.wgsl` samples the palette texture in explicit-stop modes, where the result is unused, and the label collision grid accepts boxes entirely outside the viewport.
+
+The UMD build is now 516 kB (145 kB gzip), up from the 485 kB (135 kB) recorded for milestone D. The growth came with milestones E and F. Comments don't change the size.
+
 ## Milestones E and F
 
 - **E.5, density heatmap scaling.** Chrome readback verifies weights, radius, blur, and ramps. Profile large point collections and high-resolution canvases to measure how point count, kernel size, and density texture size affect frame time.

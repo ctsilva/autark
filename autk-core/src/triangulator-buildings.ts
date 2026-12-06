@@ -23,6 +23,54 @@ import { LayerComponent, LayerGeometry } from "./types-mesh";
 
 import { buildBuildingPartMesh, MeshData } from "./triangulator-roofs";
 import { getBuildingParts } from './building-feature';
+import { valueAtPath } from './utils-data';
+
+/** Clamped linear mapping from a building property to its top elevation. */
+export interface BuildingHeightScale {
+    property: string;
+    domain: readonly [min: number, max: number];
+    range: readonly [start: number, end: number];
+    fallback?: number;
+}
+
+/** Custom extrusion elevations in the same units as the building mesh coordinates. */
+export interface BuildingExtrusionOptions {
+    /** Top elevation, read from a part property or computed using a scale. */
+    height: string | BuildingHeightScale;
+    /** Base elevation or part property path. Defaults to zero. */
+    baseHeight?: number | string;
+}
+
+function readHeight(properties: Record<string, unknown>, path: string): number | undefined {
+    const value = valueAtPath(properties, path.replace(/^properties\./, ''));
+    const number = typeof value === 'string' && value.trim().length ? Number(value) : value;
+    return typeof number === 'number' && Number.isFinite(number) ? number : undefined;
+}
+
+function customBuildingHeights({ height, baseHeight = 0 }: BuildingExtrusionOptions) {
+    if (typeof height === 'string' ? !height.trim()
+        : !height.property.trim() || ![...height.domain, ...height.range, height.fallback ?? 0].every(Number.isFinite)
+            || !(height.domain[0] < height.domain[1])) {
+        throw new Error('Building height requires a property path or a finite scale with an increasing domain.');
+    }
+    if (typeof baseHeight === 'string' ? !baseHeight.trim() : !Number.isFinite(baseHeight)) {
+        throw new Error('Building base height requires a finite value or a property path.');
+    }
+    return (properties: Record<string, unknown>): number[] => {
+        const base = typeof baseHeight === 'string' ? readHeight(properties, baseHeight) : baseHeight;
+        let top = typeof height === 'string' ? readHeight(properties, height) : readHeight(properties, height.property);
+        if (typeof height !== 'string') {
+            if (top === undefined) {
+                top = height.fallback;
+            } else {
+                const [min, max] = height.domain;
+                const fraction = Math.max(0, Math.min(1, (top - min) / (max - min)));
+                top = (1 - fraction) * height.range[0] + fraction * height.range[1];
+            }
+        }
+        return base !== undefined && top !== undefined && top > base ? [base, top] : [];
+    };
+}
 
 /**
  * Builds extruded mesh geometry for OSM-style buildings.
@@ -45,16 +93,20 @@ export class TriangulatorBuildings {
      * @param origin World-space origin used to convert coordinates into local XY space.
      * @param allowZeroHeightBuildings When `true`, parts with missing height tags get a random fallback height.
      * Explicit zero or invalid height tags are never replaced by that fallback.
+     * @param extrusion Optional custom elevations. Property paths may be prefixed by `properties.`.
      * @returns A tuple of mesh chunks and per-feature component metadata.
      * @throws If building geometries or part indices are unsupported or ambiguous.
      * Parts without height metadata are skipped (or given fallback height).
      * @example
      * const [meshes, comps] = TriangulatorBuildings.buildMesh(buildingsFC, origin);
      */
-    static buildMesh(geojson: FeatureCollection, origin: number[], allowZeroHeightBuildings: boolean = false): [LayerGeometry[], LayerComponent[]] {
+    static buildMesh(
+        geojson: FeatureCollection, origin: number[], allowZeroHeightBuildings = false, extrusion?: BuildingExtrusionOptions,
+    ): [LayerGeometry[], LayerComponent[]] {
         const mesh: LayerGeometry[] = [];
         const comps: LayerComponent[] = [];
         let skippedNoHeight = 0;
+        const resolveHeights = extrusion ? customBuildingHeights(extrusion) : TriangulatorBuildings.computeBuildingHeights;
 
         for (let fId = 0; fId < geojson.features.length; fId++) {
             const feature = geojson.features[fId];
@@ -67,11 +119,11 @@ export class TriangulatorBuildings {
                 const partGeom = part.geometry;
                 const partProps = part.properties;
 
-                let heightInfo = TriangulatorBuildings.computeBuildingHeights(partProps);
+                let heightInfo = resolveHeights(partProps);
                 if (!heightInfo.length) { 
                     skippedNoHeight++;
                     const hasHeightTag = ['height', 'building:height', 'levels', 'building:levels'].some(key => key in partProps);
-                    if (!allowZeroHeightBuildings || hasHeightTag) continue;
+                    if (extrusion || !allowZeroHeightBuildings || hasHeightTag) continue;
                     heightInfo = [0, (3 + 4 * Math.random()) * 3.4]; // Fallback only when height metadata is missing
                 }
 

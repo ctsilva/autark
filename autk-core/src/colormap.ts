@@ -21,6 +21,7 @@ import {
     ResolvedDomain,
     ColorRGB,
     ColorTEX,
+    ExplicitColorMap,
 } from './types-colormap';
 
 import type { TypedArray } from './types-buffer';
@@ -75,6 +76,51 @@ const DIVERGING_INTERPOLATORS = new Set<ColorMapInterpolator>([
  * RGBA textures for GPU upload.
  */
 export class ColorMap {
+    /** Validates explicit stops before installing a color scale. */
+    public static validateExplicitStops({ stops, interpolation, fallback }: ExplicitColorMap): void {
+        const isHex = (color: string) => /^#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i.test(color);
+        if ((interpolation !== 'linear' && interpolation !== 'step')
+            || !Array.isArray(stops) || stops.length === 0
+            || stops.some(({ value, color }, index) => !Number.isFinite(value)
+                || !isHex(color) || (index > 0 && value <= stops[index - 1].value))
+            || (fallback !== undefined && !isHex(fallback))) {
+            throw new Error('Explicit colormap stops need increasing finite values, hex colors, and step or linear interpolation.');
+        }
+    }
+
+    /** Reads short or full hexadecimal RGB and RGBA colors, preserving transparent RGB channels. */
+    public static hexToRgba(color: ColorHEX): ColorRGB {
+        const hex = color.slice(1);
+        const full = hex.length <= 4 ? Array.from(hex, digit => digit.repeat(2)).join('') : hex;
+        const byte = (offset: number) => Number.parseInt(full.slice(offset, offset + 2), 16);
+        return { r: byte(0), g: byte(2), b: byte(4), alpha: full.length === 8 ? byte(6) / 255 : 1 };
+    }
+
+    /** Samples the configured stops in data units. Missing values use the supplied fallback. */
+    public static getExplicitColorFunction(config: ExplicitColorMap): (value: number | null | undefined) => ColorRGB | undefined {
+        ColorMap.validateExplicitStops(config);
+        const stops = config.stops.map(({ value, color }) => ({ value, color: ColorMap.hexToRgba(color) }));
+        const fallback = config.fallback === undefined ? undefined : ColorMap.hexToRgba(config.fallback);
+        return (value) => {
+            if (value === null || value === undefined || !Number.isFinite(value)) return fallback && { ...fallback };
+            let low = 0;
+            let high = stops.length - 1;
+            if (value <= stops[low].value) return { ...stops[low].color };
+            if (value >= stops[high].value) return { ...stops[high].color };
+            while (high - low > 1) {
+                const middle = Math.floor((low + high) / 2);
+                if (stops[middle].value <= value) low = middle;
+                else high = middle;
+            }
+            const start = stops[low];
+            if (config.interpolation === 'step') return { ...start.color };
+            const end = stops[high];
+            const ratio = (value - start.value) / (end.value - start.value);
+            const mix = (channel: keyof ColorRGB) => start.color[channel] + (end.color[channel] - start.color[channel]) * ratio;
+            return { r: mix('r'), g: mix('g'), b: mix('b'), alpha: mix('alpha') };
+        };
+    }
+
     /**
      * Samples a color interpolator at a normalized value, returning RGBA.
      *
@@ -458,6 +504,7 @@ export class ColorMap {
         values: number[] | string[] | TypedArray,
         config: ColorMapConfig,
     ): ResolvedDomain {
+        if (config.explicitStops) return config.explicitStops.stops.map(({ value }) => value);
         const scale = config.interpolator ?? config;
         const isCategorical = ColorMap.isCategorical(scale)
             || (typeof scale === 'string' && (

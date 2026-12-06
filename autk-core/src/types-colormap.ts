@@ -157,7 +157,11 @@ export enum ColorMapInterpolator {
  * This config couples the selected interpolator with the domain strategy so
  * both `autk-core` and `@urban-toolkit/autk-map` resolve and display the same scale.
  */
-export type ColorMapConfig = { domainSpec: ColorMapDomainSpec } & (
+export type ColorMapConfig = {
+    domainSpec: ColorMapDomainSpec;
+    /** An explicit numeric scale takes precedence over the palette and domain strategy. */
+    explicitStops?: ExplicitColorMap;
+} & (
   | { interpolator: ColorMapInterpolator; type?: never; colors?: never }
   | (CustomColorPalette & { interpolator?: never })
 );
@@ -169,7 +173,11 @@ export type CustomColorPalette = {
 };
 
 /** Optional colormap settings for choosing a scale, configuring its domain, or both. */
-export type ColorMapOptions = { domainSpec?: ColorMapDomainSpec } & (
+export type ColorMapOptions = {
+    domainSpec?: ColorMapDomainSpec;
+    /** Set explicit stops, or pass null to restore the underlying palette. */
+    explicitStops?: ExplicitColorMap | null;
+} & (
   | { interpolator: ColorMapInterpolator; type?: never; colors?: never }
   | (CustomColorPalette & { interpolator?: never })
   | { interpolator?: never; type?: never; colors?: never }
@@ -179,6 +187,16 @@ export type ColorMapOptions = { domainSpec?: ColorMapDomainSpec } & (
  * Hexadecimal color string used by styling APIs.
  */
 export type ColorHEX = `#${string}`;
+
+/** Numeric color stops in strictly increasing value order. Endpoints clamp out-of-range values. */
+export interface ExplicitColorMap {
+    /** Hex colors accept RGB and RGBA in short or full notation. Labels override the numeric legend entries. */
+    stops: readonly { value: number; color: ColorHEX; label?: string }[];
+    /** Step interpolation uses the last stop at or below the value. */
+    interpolation: 'step' | 'linear';
+    /** Color for missing and non-finite values. */
+    fallback?: ColorHEX;
+}
 
 /**
  * RGBA color representation used by sampling and map styling APIs.

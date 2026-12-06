@@ -45,6 +45,33 @@ describe('building parts share one feature identity', () => {
     expect(Math.min(...heights[1])).toBe(5);
   });
 
+  it('uses named part elevations and inherits the configured base property', () => {
+    const [meshes] = TriangulatorBuildings.buildMesh(buildings([square(0)], {
+      height: 100,
+      base: 3,
+      parts: [{ geometryIndex: 0, measurements: { roof: '16.5' } }],
+    }), [0, 0], false, { height: 'properties.measurements.roof', baseHeight: 'base' });
+    const heights = meshes.flatMap(mesh => Array.from(mesh.position).filter((_, i) => i % 3 === 2));
+    expect(Math.min(...heights)).toBe(3);
+    expect(Math.max(...heights)).toBe(16.5);
+  });
+
+  it('maps a chosen field to top elevations and uses a finite fallback for missing values', () => {
+    const [meshes] = TriangulatorBuildings.buildMesh(buildings([square(0), square(3)], {
+      parts: [{ geometryIndex: 0, floors: 5 }],
+    }), [0, 0], false, {
+      baseHeight: 1,
+      height: { property: 'floors', domain: [0, 10], range: [10, 30], fallback: 8 },
+    });
+    const heights = [[], []] as number[][];
+    for (const mesh of meshes) {
+      for (let i = 0; i < mesh.position.length; i += 3)
+        heights[mesh.position[i] < 3 ? 0 : 1].push(mesh.position[i + 2]);
+    }
+    expect(heights.map(values => Math.max(...values))).toEqual([20, 8]);
+    expect(heights.map(values => Math.min(...values))).toEqual([1, 1]);
+  });
+
   it('rejects building parts without explicit indices', () => {
     expect(() => TriangulatorBuildings.buildMesh(buildings([square(0)], { parts: [{ height: 10 }] }), [0, 0]))
       .toThrow(/geometryIndex/);

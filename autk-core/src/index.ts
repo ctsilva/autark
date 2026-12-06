@@ -39,6 +39,7 @@ export type {
     ColorMapConfig,
     ColorMapOptions,
     CustomColorPalette,
+    ExplicitColorMap,
 } from './types-colormap';
 
 export type {
@@ -115,6 +116,7 @@ export { TriangulatorPolylines } from './triangulator-polylines';
 export { TriangulatorPolygons }  from './triangulator-polygons';
 /** Triangulates OSM-style building features into extruded 3D meshes. */
 export { TriangulatorBuildings } from './triangulator-buildings';
+export type { BuildingExtrusionOptions, BuildingHeightScale } from './triangulator-buildings';
 /** Normalizes building parts without changing their original geometries. */
 export { normalizeBuildingFeature } from './building-feature';
 export type { BuildingPartProperties } from './building-feature';

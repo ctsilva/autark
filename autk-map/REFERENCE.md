@@ -206,6 +206,14 @@ map.loadTiles('imagery', { source: TILE_SOURCES.esriWorldImagery });
 * **Statistics.** `map.getTileStats(id)` returns a read-only snapshot: the zoom (and the zoom the view wanted, when the tile cap lowered it), how many selected tiles are drawn with their own image, with an ancestor's or not at all, the request queue, cached textures with an estimated size in bytes, and cumulative counts of requests (retries included, not network transfers), cache reuses and pressure evictions. `map.renderStats` gives the number of frames rendered, the CPU time of the last frame and the average, and the frame rate while rendering. Time is CPU time around preparing and submitting a frame, not GPU time, and the rate is 0 while the map is idle. Reading either does not trigger rendering, so a page can poll them on a timer; a frame count that stops increasing means the map is idle.
 * **Limits.** Camera fitting retains automatic far-plane expansion; planet-scale views remain outside the tile feature's scope. Tiles beyond 20 camera heights from the ground point under the camera are not requested, so a nearly level camera shows imagery only up to that distance.
 
+### Transient geometry highlight
+
+Call `map.setGeometryHighlight(geometry, { sourceCrs: 'EPSG:4326' })` after initialization and view setup to show a GeoJSON point, line, polygon, or geometry collection. The highlight uses the map's overlay pass and follows the camera in flat and terrain views. It has no layer ID and leaves layer order and selection unchanged. Call `map.setGeometryHighlight(null)` to clear it.
+
+### Layer swipe
+
+`map.setLayerClips(new Map([['left', [0, 0, 0.5, 1]], ['right', [0.5, 0, 1, 1]]]))` clips the two layers to opposite halves of the flat view. Rectangles use normalized left, top, right, and bottom bounds and scale with the canvas. Clipping also applies to labels, picking, and raster Identify. An empty map clears every clip. Terrain views use the full layer footprints.
+
 ### Custom raster sources
 
 URL sources can supply `headers`, `query`, and geographic `bounds`. A `CustomTileSource` provides `loadTile(z, x, y, signal)` and returns an image, an image with numeric bands, or `null` for an empty tile. The map owns returned bitmaps. `map.sampleRasterTile(id, x, y)` samples a loaded display tile and includes its address, sample pixel, and band values. `await map.identifyRasterTile(id, x, y, signal)` uses native-resolution data when the source provides an Identify reader. Both use `null` for no-data bands. Custom rasters retain up to 64 MiB by default, with tiles needed for the current view protected from eviction. Set `maxCachedBytes` to choose a different limit.
@@ -266,6 +274,30 @@ The new line path removes CPU polygon buffering/triangulation, but carries addit
 * `requestRender()`: Requests one on-demand frame after an unobserved change; does not mark CPU buffers or cached uniforms dirty.
 * `screenToLonLat(px, py)`, `lonLatToScreen(lon, lat)`: Convert between canvas pixels and longitude and latitude on the ground plane (elevation 0). `screenToLonLat` returns `null` above the horizon of a tilted view.
 * `new RegionDrawer(map, host, options?)`: An overlay that draws polygons, rectangles, and arrows and emits them in longitude and latitude (`region`, `arrow` events). Vertices stay on the ground while the map zooms, and clicks above the horizon are ignored. `setTool('none')` gives the pointer back to the map; `destroy()` removes the overlay.
+* `new GeometryEditor(map, host, options?)` draws GeoJSON points, lines, and polygons in a positioned canvas host. Use `setTool('Point' | 'LineString' | 'Polygon')` and listen for `draw`. To move vertices, pass an existing geographic geometry to `edit()` and listen for `edit`. Use `setSnapTargets()` to supply longitude and latitude vertices. The default snap distance is eight displayed pixels.
+* `destroy()`: Releases event handlers and GPU resources.
+
+```ts
+const editor = new GeometryEditor(map, mapElement);
+editor.events.on('draw', ({ geometry }) => saveGeometry(geometry));
+editor.events.on('edit', ({ geometry }) => updateGeometry(geometry));
+editor.setSnapTargets([[2.35, 48.86]]);
+editor.setTool('Polygon');
+```
+
+A point commits on click. Use Enter or double-click to finish a line or polygon, or click the first polygon vertex to close the ring. Escape clears a draft or cancels the current vertex drag. `setTool('none')` exits editing. The map destroys the editor with its canvas.
+
+### Point clustering
+
+`new PointClusterLayer(map, id, points, options?)` groups a geographic GeoJSON point collection within a configurable screen distance. It uses the existing point symbols and shows a count on each group of two or more features. Set the view before creating the layer.
+
+```ts
+const clusters = new PointClusterLayer(map, 'stations', stations, { radius: 40 });
+const hits = await map.queryFeatures(x, y, { layer: 'stations' });
+const selected = hits.flatMap(index => clusters.getMembers(index));
+```
+
+`setData()` replaces the points and `setRadius()` changes the displayed-pixel distance. Use a radius of zero to draw each point separately. `destroy()` removes the cluster layer.
 
 Categorical legends display one color swatch and wrapping label per row. They stay
 within the canvas and scroll when the category list is tall. Continuous legends

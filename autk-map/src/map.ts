@@ -79,6 +79,8 @@ import {
     LoadTilesParams,
     LoadImageParams,
     SetLayerLabelsParams,
+    GeometryHighlightOptions,
+    LayerClipBounds,
     LoadTerrainParams,
     MapOptions,
     MapView,
@@ -119,6 +121,7 @@ import type { RasterRgbBands, RasterRgbRange } from './raster-rgb';
 import { SpriteLayer } from './layer-sprite';
 import { AutkMapUi, resolveMapUiConfig } from './map-ui';
 import { SelectionOverlay } from './selection-overlay';
+import { buildGeometryHighlight } from './geometry-highlight';
 import type { SelectionTool } from './selection-overlay';
 import { MapStyle } from './map-style';
 import { MapCamera } from './map-camera';
@@ -138,6 +141,7 @@ import type { TerrainDebugOptions } from './renderer-terrain';
 /** Elevation tile failures written to the console before further ones are muted. */
 const MAX_REPORTED_TERRAIN_ERRORS = 5;
 const TILE_ERROR_INTERVAL_MS = 1000;
+const FULL_LAYER_CLIP: LayerClipBounds = [0, 0, 1, 1];
 
 /**
  * Main map controller for rendering, interaction, and layer lifecycle.
@@ -221,6 +225,8 @@ export class AutkMap {
     private _namedSelectionUnsubs = new Map<NamedSelection, () => void>();
     private _selectionOverlay: SelectionOverlay | null = null;
     private _selectionLayers: Layer[] = [];
+    private _geometryHighlight: Layer[] = [];
+    private _layerClips = new Map<string, LayerClipBounds>();
     private _selectionLayersDirty = false;
     private _selectionTool: SelectionTool = 'none';
     private _nextSelectionIndex = 0;
@@ -294,8 +300,9 @@ export class AutkMap {
             this._camera,
             this._layerManager,
             this._picking,
-            (outlineWidth) => this.getSelectionOverlayLayers(outlineWidth),
+            (outlineWidth) => this.getSceneOverlayLayers(outlineWidth),
             () => this.visibilityZoom(),
+            (id) => this._layerClips.size ? (id ? this._layerClips.get(id) : undefined) ?? FULL_LAYER_CLIP : undefined,
         );
 
         this._ui = new AutkMapUi(this);
@@ -829,6 +836,11 @@ export class AutkMap {
             layer.destroy();
         }
         this._selectionLayers = [];
+    }
+
+    private getSceneOverlayLayers(outlineWidthWorld: number): readonly Layer[] {
+        const selection = this.getSelectionOverlayLayers(outlineWidthWorld);
+        return this._geometryHighlight.length ? [...selection, ...this._geometryHighlight] : selection;
     }
 
     private getSelectionOverlayLayers(outlineWidthWorld: number): readonly Layer[] {
@@ -1371,7 +1383,7 @@ export class AutkMap {
             const values = await layer.identifyAt(...position, signal);
             signal?.throwIfAborted();
             return this._layerManager.searchByLayerId(id) === layer &&
-                isLayerVisible(layer.layerRenderInfo, this.visibilityZoom()) ? values : null;
+                isLayerVisible(layer.layerRenderInfo, this.visibilityZoom()) && this.pointInLayerClip(id, x, y) ? values : null;
         } catch (error) {
             signal?.throwIfAborted();
             if (this._isDestroyed || this._layerManager.searchByLayerId(id) !== layer) return null;
@@ -1384,9 +1396,18 @@ export class AutkMap {
         if (!(layer instanceof TileLayer) || !this.isInitialized
             || !isLayerVisible(layer.layerRenderInfo, this.visibilityZoom())
             || !Number.isFinite(x) || !Number.isFinite(y)
-            || x < 0 || y < 0 || x >= this._renderer.cssWidth || y >= this._renderer.cssHeight) return null;
+            || x < 0 || y < 0 || x >= this._renderer.cssWidth || y >= this._renderer.cssHeight
+            || !this.pointInLayerClip(id, x, y)) return null;
         const position = this.screenToLonLat(x, y);
         return position ? { layer, position } : null;
+    }
+
+    private pointInLayerClip(id: string, x: number, y: number): boolean {
+        const clip = this._terrainRenderPath ? undefined : this._layerClips.get(id);
+        if (!clip) return true;
+        const { cssWidth, cssHeight } = this._renderer;
+        const [left, top, right, bottom] = clip;
+        return x >= left * cssWidth && y >= top * cssHeight && x < right * cssWidth && y < bottom * cssHeight;
     }
 
     /** Places an image at four WGS 84 corners. Set the view before loading on an empty map. */
@@ -2132,6 +2153,25 @@ export class AutkMap {
     }
 
     /**
+     * Highlights a GeoJSON geometry above the map without registering a layer or changing its selection.
+     * Pass `null` to clear it. Set the view or load a layer first to establish the map origin.
+     */
+    setGeometryHighlight(geometry: Geometry | null, options: GeometryHighlightOptions = {}): void {
+        if (this._isDestroyed) return;
+        if (geometry && (!this._isInitialized || !this._layerManager.hasOrigin)) {
+            throw new Error('Initialize the map and set its view before highlighting a geometry.');
+        }
+        const next = geometry ? buildGeometryHighlight(
+            geometry, options, this._workspaceCrs, this._layerManager.origin,
+            this.defaultColorMap(), this._renderer,
+        ) : [];
+        if (!next.length && !this._geometryHighlight.length) return;
+        this._geometryHighlight.forEach(layer => layer.destroy());
+        this._geometryHighlight = next;
+        this.requestRender();
+    }
+
+    /**
      * Sets the order the map draws its layers in, bottom first.
      *
      * Without one, the map draws its layers in the order by type: tile layers
@@ -2168,6 +2208,24 @@ export class AutkMap {
         this._layerManager.setLayerOrder(ids);
         this._ui.refreshLayerList();
         this.refreshAttribution();
+        this.requestRender();
+    }
+
+    /** Replaces the flat-map layer clips. Pass an empty map to restore the full viewport. */
+    setLayerClips(clips: ReadonlyMap<string, LayerClipBounds>): void {
+        const next = new Map<string, LayerClipBounds>();
+        for (const [id, clip] of clips) {
+            const [left, top, right, bottom] = clip;
+            if (clip.length !== 4 || clip.some(value => !Number.isFinite(value) || value < 0 || value > 1)
+                || left > right || top > bottom) {
+                throw new RangeError('Layer clips require normalized left, top, right, and bottom bounds.');
+            }
+            next.set(id, [left, top, right, bottom]);
+        }
+        if (next.size === this._layerClips.size && [...next].every(([id, bounds]) =>
+            bounds.every((value, index) => value === this._layerClips.get(id)?.[index]))) return;
+        this._layerClips = next;
+        this._picking.invalidatePickCache();
         this.requestRender();
     }
 
@@ -2219,7 +2277,7 @@ export class AutkMap {
         this._camera.update();
         const hits = await layer.queryFeatures(x, y, tolerance, this._camera, (child) =>
             child instanceof VectorLayer || child instanceof SpriteLayer
-                ? this.readFeatureIndices(child, x, y, tolerance, true)
+                ? this.readFeatureIndices(child, x, y, tolerance, true, id)
                 : Promise.resolve([]));
         return !this._isDestroyed && this._layerManager.searchByLayerId(id) === layer
             && isLayerVisible(layer.layerRenderInfo, this.visibilityZoom()) ? hits : [];
@@ -2241,13 +2299,13 @@ export class AutkMap {
     }
 
     private async readFeatureIndices(
-        layer: VectorLayer | SpriteLayer, x: number, y: number, tolerance: number, snapshot = false,
+        layer: VectorLayer | SpriteLayer, x: number, y: number, tolerance: number, snapshot = false, clipLayerId?: string,
     ): Promise<number[]> {
         const visibilityAtZoom = () => isLayerVisible(layer.layerRenderInfo, this.visibilityZoom());
         if (!visibilityAtZoom() || layer.components.length === 0) return [];
         const sourceComponents = layer.components;
         const revision = layer.pickingRevision;
-        this._flatRenderPath.renderPickingLayer(layer);
+        this._flatRenderPath.renderPickingLayer(layer, clipLayerId);
         const components = await this._renderer.readPickingWindow(x, y, tolerance);
         if (this._isDestroyed || (!snapshot && (!visibilityAtZoom() || layer.pickingRevision !== revision))) return [];
         return [...new Set(components.map(index => sourceComponents[index]?.featureIndex ?? index))].sort((a, b) => a - b);
@@ -2376,7 +2434,7 @@ export class AutkMap {
             path = new TerrainMapRenderPath(this._renderer, this._camera, this._layerManager, this._picking,
                 this._style, heights instanceof TileHeightSource ? heights : new StaticHeightSource(heights),
                 () => this.requestRender(), size, !hadOrigin,
-                (outlineWidth) => this.getSelectionOverlayLayers(outlineWidth), () => this.visibilityZoom());
+                (outlineWidth) => this.getSceneOverlayLayers(outlineWidth), () => this.visibilityZoom());
         } catch (error) {
             if (heights instanceof TileHeightSource) heights.destroy();
             throw error;
@@ -2697,6 +2755,8 @@ export class AutkMap {
         this._selectionOverlay?.destroy();
         this._selectionOverlay = null;
         this.destroySelectionLayers();
+        this._geometryHighlight.forEach(layer => layer.destroy());
+        this._geometryHighlight = [];
         this._selectionLayersDirty = false;
         for (const unsubscribe of this._namedSelectionUnsubs.values()) {
             unsubscribe();
@@ -2805,6 +2865,7 @@ export class AutkMap {
         const { layerRenderInfo } = layer;
         const state: LabelRenderState = {
             visible: isLayerVisible(layerRenderInfo, zoom), opacity: layerRenderInfo.opacity,
+            clip: this._terrainRenderPath ? undefined : this._layerClips.get(layer.layerInfo.id),
         };
         if (!state.visible || (!(layer instanceof VectorLayer) && !(layer instanceof SpriteLayer))) return state;
         let mask = this._labelMasks.get(layer);

@@ -24,6 +24,7 @@ import type {
     ElevationValidationOptions,
     CameraProjection,
     ColorMapOptions,
+    ColorRGB,
     TransferFunction,
     LayerComponent,
     LayerGeometry,
@@ -318,6 +319,17 @@ export interface SetLayerLabelsParams {
     sourceCrs?: string;
     style: LayerLabelStyle;
 }
+
+/** Optional styling and source CRS for a transient geometry highlight. */
+export interface GeometryHighlightOptions {
+    /** Defaults to the map's workspace CRS. */
+    sourceCrs?: string;
+    /** Defaults to blue. The color's alpha multiplies both fill and outline opacity. */
+    color?: ColorRGB;
+}
+
+/** A flat-map clipping rectangle as fractions of the canvas from its top-left corner. */
+export type LayerClipBounds = readonly [left: number, top: number, right: number, bottom: number];
 
 /**
  * Parameters for loading elevation tiles or a normalized terrain raster.

@@ -1,5 +1,6 @@
 import type { Camera } from '@urban-toolkit/autk-core';
 import type { FeatureCollection, Geometry, Position } from 'geojson';
+import type { LayerClipBounds } from './api';
 import { featureProperty } from './feature-style';
 
 /** Text drawn at a feature's point, polygon center, or line midpoint. */
@@ -23,6 +24,7 @@ export interface LayerLabelStyle {
 }
 
 export interface LabelRenderState {
+    clip?: LayerClipBounds;
     visible: boolean;
     opacity: number;
     isFeatureHidden?: (index: number) => boolean;
@@ -309,6 +311,14 @@ export class LabelOverlay {
             const { style } = layer;
             const size = style.fontSize ?? 13;
             if (!(size > 0) || !Number.isFinite(size)) continue;
+            const [left, top, right, bottom] = state.clip ?? [0, 0, 1, 1];
+            if (left === right || top === bottom) continue;
+            if (state.clip) {
+                context.save();
+                context.beginPath();
+                context.rect(left * width, top * height, (right - left) * width, (bottom - top) * height);
+                context.clip();
+            }
             const halo = style.haloColor ? Math.max(style.haloWidth ?? 2, 0) : 0;
             context.globalAlpha = Math.max(0, Math.min(state.opacity, 1));
             context.font = `${size}px ${style.fontFamily ?? 'sans-serif'}`;
@@ -324,7 +334,8 @@ export class LabelOverlay {
             for (const label of layer.features) {
                 if (state.isFeatureHidden?.(label.sourceIndex)) continue;
                 const center = project(label.point);
-                if (!center || center[0] < 0 || center[1] < 0 || center[0] > width || center[1] > height) continue;
+                if (!center || center[0] < left * width || center[1] < top * height
+                    || center[0] > right * width || center[1] > bottom * height) continue;
                 const [x, y] = center;
                 if (label.path && style.placement !== 'point') {
                     curvedLabel(context, label.text, label.path, project, halo, collisions);
@@ -338,6 +349,7 @@ export class LabelOverlay {
                 context.fillText(label.text, 0, 0);
                 context.restore();
             }
+            if (state.clip) context.restore();
         }
     }
 }

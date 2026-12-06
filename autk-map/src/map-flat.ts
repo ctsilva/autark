@@ -13,9 +13,10 @@ import { Layer } from './layer';
 import { LayerManager } from './layer-manager';
 import { Triangles3DLayer } from './layer-triangles3D';
 import { MapPickingController } from './map-picking';
-import { PipelineBuildingSSAO } from './pipeline-triangle-ssao';
+import { PipelineBuildingSSAO, SSAO_GEOMETRY_SCALE } from './pipeline-triangle-ssao';
 import { Renderer } from './renderer';
 import { isLayerVisible } from './types-layers';
+import type { LayerClipBounds } from './api';
 
 /** Space left around a rectangle that `fitBounds` frames, as a factor of the distance that just fits it. */
 const FIT_MARGIN = 1.08;
@@ -51,6 +52,7 @@ export class FlatMapRenderPath {
         /** Optional internal 2D overlay layers (such as native selection polygons) rendered on the ground plane. */
         private readonly getOverlayLayers?: (outlineWidthWorld: number) => readonly Layer[],
         private readonly getZoom?: () => number | null,
+        private readonly getLayerClip?: (layerId?: string) => LayerClipBounds | undefined,
     ) {}
 
     /** The rectangle last framed by {@link fitBounds}, which {@link resetCamera} returns to; `null` before one. */
@@ -134,13 +136,26 @@ export class FlatMapRenderPath {
     }
 
     /** Draws or reuses the picking texture for one layer without touching selection. */
-    renderPickingLayer(layer: Layer): void {
+    renderPickingLayer(layer: Layer, clipLayerId = layer.layerInfo.id): void {
         const visible = isLayerVisible(layer.layerRenderInfo, this.getZoom?.());
+        const clip = this.getLayerClip?.(clipLayerId);
         this.picking.renderPickIfNeeded(layer, this.camera, () => {
             const pass = this.renderer.beginPickingRenderPass();
-            if (visible) layer.renderPickingPass(this.camera, pass);
+            if (visible && this.applyClip(pass, clip)) layer.renderPickingPass(this.camera, pass);
             pass.end();
-        }, undefined, [Number(visible)]);
+        }, undefined, [Number(visible), ...(clip ?? [])]);
+    }
+
+    private applyClip(pass: GPURenderPassEncoder, clip?: LayerClipBounds, scale = 1): boolean {
+        if (!clip) return true;
+        const pixelWidth = this.renderer.pixelWidth * scale;
+        const pixelHeight = this.renderer.pixelHeight * scale;
+        const [left, top, right, bottom] = clip;
+        const x = Math.round(left * pixelWidth), y = Math.round(top * pixelHeight);
+        const width = Math.round(right * pixelWidth) - x, height = Math.round(bottom * pixelHeight) - y;
+        if (width <= 0 || height <= 0) return false;
+        pass.setScissorRect(x, y, width, height);
+        return true;
     }
 
     /** Renders the visible scene, independently of the offscreen picking image. */
@@ -167,16 +182,19 @@ export class FlatMapRenderPath {
         if (visible3DLayers.length > 0) {
             const geometryPassEncoder = PipelineBuildingSSAO.beginSharedGeometryPass(this.renderer);
             visible3DLayers.forEach((layer) => {
-                layer.renderSceneGeometry(this.camera, geometryPassEncoder);
+                if (this.applyClip(geometryPassEncoder, this.getLayerClip?.(layer.layerInfo.id), SSAO_GEOMETRY_SCALE)) {
+                    layer.renderSceneGeometry(this.camera, geometryPassEncoder);
+                }
             });
             geometryPassEncoder.end();
         }
         const mainPassEncoder = this.renderer.beginMainRenderPass();
         visible.forEach((layer) => {
-            if (!(layer instanceof Triangles3DLayer)) {
+            if (!(layer instanceof Triangles3DLayer) && this.applyClip(mainPassEncoder, this.getLayerClip?.(layer.layerInfo.id))) {
                 layer.renderPass(this.camera, mainPassEncoder);
             }
         });
+        this.applyClip(mainPassEncoder, this.getLayerClip?.());
         overlayLayers.forEach((layer) => {
             if (isLayerVisible(layer.layerRenderInfo, zoom) && !(layer instanceof Triangles3DLayer)) {
                 layer.renderPass(this.camera, mainPassEncoder);

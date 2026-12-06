@@ -51,6 +51,8 @@ export type {
     LoadTilesParams,
     LoadImageParams,
     SetLayerLabelsParams,
+    GeometryHighlightOptions,
+    LayerClipBounds,
     /** Parameters for updating raster values and related raster color state. */
     UpdateRasterParams,
     /** Parameters for updating thematic values from a feature collection. */
@@ -113,6 +115,10 @@ export type { FrameStatsSnapshot } from './frame-stats';
 /** A drawing tool over the map: polygons, rectangles and arrows, reported as longitude and latitude. */
 export { RegionDrawer, RegionDrawerEvent } from './region-drawer';
 export type { DrawTool, RegionDrawerOptions, RegionDrawerEvents } from './region-drawer';
+export { GeometryEditor } from './geometry-editor';
+export type { EditableGeometry, GeometryEditorEvents, GeometryEditorOptions, GeometryEditorTool } from './geometry-editor';
+export { PointClusterLayer } from './point-cluster-layer';
+export type { PointClusterOptions } from './point-cluster-layer';
 /** Native overlay rendering and editing named selections (regions and flow arrows) over `AutkMap`. */
 export { SelectionOverlay } from './selection-overlay';
 export type { SelectionTool } from './selection-overlay';

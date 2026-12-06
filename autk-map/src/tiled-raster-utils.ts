@@ -6,12 +6,19 @@
  * XYZ tiles. This module holds the parts they share: splitting a geographic
  * grid into pieces that fit the [-180, 180] longitude range, computing the
  * WGS 84 extent of those pieces, rectangle intersection, and turning
- * resampled float bands into an RGBA `ImageData` for display.
+ * resampled float bands into an RGBA `ImageData` for display. It also
+ * names the default tile size and the tolerance used to choose a resolution level.
  */
 
 import { lonLatToCrs } from '@urban-toolkit/autk-core';
 import { tileMercatorBounds } from './tile-index';
 import type { TileIndex } from './tile-index';
+
+/** Output tile edge in pixels when a source does not set `tileSize`. */
+export const DEFAULT_RASTER_TILE_SIZE = 256;
+
+/** Lets a level whose resolution equals the target, up to rounding, still be chosen. */
+export const LEVEL_RESOLUTION_TOLERANCE = 1.000001;
 
 /** Axis-aligned rectangle `[minX, minY, maxX, maxY]` in some CRS. */
 export type RasterBounds = readonly [minX: number, minY: number, maxX: number, maxY: number];

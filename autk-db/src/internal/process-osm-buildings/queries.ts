@@ -18,10 +18,10 @@ export const SELECT_ORPHAN_OUTLINE_OWNERS_QUERY = (
 ) => `
   WITH outlines AS (
     SELECT value->>'id' id, value->>'relationId' relation_id
-    FROM json_each('${JSON.stringify(outlines).replace(/'/g, "''")}'::JSON)
+    FROM json_each(${quoteSqlLiteral(JSON.stringify(outlines))}::JSON)
   ), orphans AS (
     SELECT json_extract_string(value, '$') id
-    FROM json_each('${JSON.stringify(orphanIds).replace(/'/g, "''")}'::JSON)
+    FROM json_each(${quoteSqlLiteral(JSON.stringify(orphanIds))}::JSON)
   )
   SELECT DISTINCT CAST(p.id AS VARCHAR) id, o.relation_id
   FROM ${qualifiedTableName} p

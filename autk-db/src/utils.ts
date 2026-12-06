@@ -1,6 +1,40 @@
 import type { BoundingBox } from '@urban-toolkit/autk-core';
 import { Column } from './interfaces';
 
+/** What {@link withTransaction} needs from a DuckDB connection. */
+interface TransactionConnection {
+  query(sql: string): Promise<unknown>;
+}
+
+/**
+ * Runs `work` in a DuckDB transaction. Commits when it succeeds; when it or the commit fails,
+ * rolls back, calls `onRollback` to restore in-memory state, and rethrows.
+ *
+ * @param conn Connection that runs the transaction statements.
+ * @param work Statements to run inside the transaction.
+ * @param options.enabled Set to false when the caller already holds a transaction: `work` then runs directly.
+ * @param options.onRollback Restores state the work changed outside the database.
+ * @returns The value `work` returns.
+ * @throws Whatever `work` or the commit throws.
+ */
+export async function withTransaction<T>(
+  conn: TransactionConnection,
+  work: () => Promise<T>,
+  { enabled = true, onRollback }: { enabled?: boolean; onRollback?: () => void } = {},
+): Promise<T> {
+  if (!enabled) return work();
+  await conn.query('BEGIN TRANSACTION');
+  try {
+    const result = await work();
+    await conn.query('COMMIT');
+    return result;
+  } catch (error) {
+    await conn.query('ROLLBACK');
+    onRollback?.();
+    throw error;
+  }
+}
+
 /** Quotes one DuckDB identifier, preserving embedded quotes and preventing additional statements. */
 export function quoteSqlIdentifier(identifier: string): string {
   if (typeof identifier !== 'string' || identifier.length === 0 || identifier.includes('\0')) {

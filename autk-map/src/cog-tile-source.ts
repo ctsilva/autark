@@ -26,6 +26,7 @@ import { resolveRasterTileSource } from './tile-source';
 import type { CustomTileSource } from './tile-source';
 
 import {
+    DEFAULT_RASTER_TILE_SIZE, LEVEL_RESOLUTION_TOLERANCE,
     geographicRasterFootprints, intersectRasterBounds, mercatorTileBounds, rasterPixelGrid, rasterTileImageData, unionGeographicRasterBounds,
 } from './tiled-raster-utils';
 import type { GeographicRasterFootprint, RasterBounds as Bounds, RasterRange as Range } from './tiled-raster-utils';
@@ -33,8 +34,6 @@ import type { GeographicRasterFootprint, RasterBounds as Bounds, RasterRange as 
 type CogImage = Awaited<ReturnType<GeoTIFF['getImage']>>;
 type PixelWindow = [left: number, top: number, right: number, bottom: number];
 
-// Lets an overview whose resolution equals the target, up to rounding, still be chosen.
-const OVERVIEW_TOLERANCE = 1.000001;
 // A source window up to this many times the tile size is read in one request;
 // larger windows are read block by block, aligned to the file's internal tiles.
 const MAX_WINDOW_SCALE = 4;
@@ -123,7 +122,7 @@ export async function createCogTileSource(options: CogTileSourceOptions): Promis
     if (![1, 3].includes(display.length) || display.some(band => !Number.isInteger(band) || band < 0 || band >= ranges.length)) {
         throw new Error('COG color bands must name one grayscale band or three RGB bands from the selected files.');
     }
-    const size = options.tileSize ?? 256;
+    const size = options.tileSize ?? DEFAULT_RASTER_TILE_SIZE;
     const loadRawTile: NonNullable<CustomTileSource['loadRawTile']> = async (z, x, y, signal) => {
         signal.throwIfAborted();
         const bounds = mercatorTileBounds({ z, x, y });
@@ -298,8 +297,8 @@ async function readCogWindow(
     const tilePixelX = (tile[2] - tile[0]) / size, tilePixelY = (tile[3] - tile[1]) / size;
     const resolutionX = (projected[2] - projected[0]) / (overlap[2] - overlap[0]) * tilePixelX;
     const resolutionY = (projected[3] - projected[1]) / (overlap[3] - overlap[1]) * tilePixelY;
-    const overview = file.overviews.find(level => level.pixelX <= resolutionX * OVERVIEW_TOLERANCE
-        && level.pixelY <= resolutionY * OVERVIEW_TOLERANCE) ?? file.base;
+    const overview = file.overviews.find(level => level.pixelX <= resolutionX * LEVEL_RESOLUTION_TOLERANCE
+        && level.pixelY <= resolutionY * LEVEL_RESOLUTION_TOLERANCE) ?? file.base;
     const [originX, originY] = file.origin;
     const { image, pixelX, pixelY } = overview;
     const x0 = Math.max(0, Math.floor((clipped[0] - originX) / pixelX));

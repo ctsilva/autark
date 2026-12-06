@@ -5,8 +5,8 @@ import { quoteSqlLiteral } from '../../utils';
 /** Presence/exact-value filters combined by OR; values are SQL literals, never expressions. */
 export function TAG_SET_MATCH(filters: OsmTagFilter[]): string {
   return `(${filters.map(({ key, value }) => {
-    const tag = `map_extract(tags, '${key.replace(/'/g, "''")}')[1]`;
-    return value === undefined ? `${tag} IS NOT NULL` : `${tag} = '${value.replace(/'/g, "''")}'`;
+    const tag = `map_extract(tags, ${quoteSqlLiteral(key)})[1]`;
+    return value === undefined ? `${tag} IS NOT NULL` : `${tag} = ${quoteSqlLiteral(value)}`;
   }).join(' OR ')})`;
 }
 

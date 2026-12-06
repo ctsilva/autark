@@ -49,6 +49,14 @@ Five patterns recur across the packages, ranked by how much they cost maintainer
     - The COG and GeoZarr sources share boilerplate, and GeoZarr inlines constants that COG names.
     - autk-db's CSV and JSON loaders are near-copies, about 870 lines together. Transaction boilerplate appears 9 times.
     - Nine places escape SQL literals by hand instead of calling `quoteSqlLiteral`. All of them escape correctly, so this is style, not a security risk.
+
+    Since this review, the simple cases are fixed:
+    - The `create*Layer` methods share `defaultRenderInfo`, `applyInitialThematic` and `neutralThematic`.
+    - COG and GeoZarr import `DEFAULT_RASTER_TILE_SIZE` and `LEVEL_RESOLUTION_TOLERANCE` from `tiled-raster-utils.ts`.
+    - All nine hand-written escapes call `quoteSqlLiteral`.
+    - The nine transaction blocks call a `withTransaction` helper.
+
+    The shader uniforms, the rest of the COG and GeoZarr boilerplate, and the CSV and JSON loaders remain. Each needs a real refactor.
 5. **Boilerplate comments.** `@throws Never throws.` and `@returns Nothing.` appear about 200 times. A few JSDoc examples are wrong, such as an example in `load-csv/queries.ts` that no longer matches quoted identifiers.
 
 The review found one real bug: `isLayerType` in autk-core omits `'background'`, a valid `LayerType`, so the guard rejects it. No source file calls the guard, which limits the impact to external callers.
@@ -110,7 +118,8 @@ Three items belong before 5.1.0, because changing them after the release breaks 
 - [ ] Add Prettier, or ESLint formatting rules, to `make lint`, and reformat the codebase once in its own commit.
 - [ ] Add a naming-convention lint rule so new code follows the chosen style.
 - [ ] Remove the `Never throws` and `Returns nothing` tags and fix the stale JSDoc examples.
-- [ ] Route the hand-written SQL escapes through `quoteSqlLiteral`, and add a lint rule against the regex.
+- [x] Route the hand-written SQL escapes through `quoteSqlLiteral`.
+- [ ] Add a lint rule against hand-written SQL escapes.
 
 **Later refactoring**
 
@@ -120,6 +129,6 @@ These fit with the deferred data-source split (L.1 to L.3 in PLAN.md).
 - [ ] Add a typed `requireLayer(id, Class)` helper to replace the lookup blocks and the cast-after-type-check pattern.
 - [ ] Merge the render-state uniforms into one struct with a shared WGSL include and color function, and narrow the `Pipeline` base class.
 - [ ] Move shared raster-source code (display bands, level choice, abort-safe bitmaps, default tile size) into `tiled-raster-utils.ts`.
-- [ ] Give autk-db a `ready()` accessor and a `withTransaction` helper, break up `loadOsm`, and settle on one use-case shape.
+- [ ] Give autk-db a `ready()` accessor, break up `loadOsm`, and settle on one use-case shape. (The `withTransaction` helper is done.)
 - [ ] Split `plots/registered.ts` by responsibility.
 - [ ] Turn the triangulators into typed free functions with a shared mesh type, and move pure logic out of the compute GPU classes.

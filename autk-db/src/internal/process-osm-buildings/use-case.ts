@@ -3,7 +3,7 @@ import type { Geometry } from 'geojson';
 import { computeIntersectingClusterIds } from '@urban-toolkit/autk-core';
 import { Column } from '../../interfaces';
 import { DEFAULT_WORKSPACE_NAME, OSM_BUILDING_MEMBER_ROLES, OSM_ELEMENT_METADATA_COLUMN } from '../../consts';
-import { getColumnsFromDuckDbTableDescribe, qualifySqlTable } from '../../utils';
+import { getColumnsFromDuckDbTableDescribe, qualifySqlTable, withTransaction } from '../../utils';
 import { ProcessOsmBuildingsParams } from './interfaces';
 import { SELECT_BUILDING_GEOMETRY_QUERY, SELECT_ORPHAN_OUTLINE_OWNERS_QUERY, COLLECT_BUILDING_PARTS_QUERY } from './queries';
 
@@ -165,14 +165,9 @@ export class ProcessOsmBuildingsUseCase {
     const fileName = `building_parts_${Date.now()}_${Math.random().toString(36).slice(2)}.json`;
     await this.db.registerFileText(fileName, JSON.stringify(mapping));
     try {
-      await this.conn.query('BEGIN TRANSACTION');
-      try {
+      await withTransaction(this.conn, async () => {
         await this.conn.query(COLLECT_BUILDING_PARTS_QUERY(qualifiedTableName, fileName, hasOsmMetadata));
-        await this.conn.query('COMMIT');
-      } catch (error) {
-        await this.conn.query('ROLLBACK');
-        throw error;
-      }
+      });
     } finally {
       await this.db.dropFile(fileName);
     }

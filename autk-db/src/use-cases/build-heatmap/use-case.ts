@@ -176,8 +176,7 @@ export class BuildHeatmapUseCase {
     ): Promise<void> {
         const qualifiedTableName = qualifySqlTable(workspace, tableName);
         const bandAssignments = bands.map((band) => {
-            const path = band.jsonPath.replace(/'/g, "''");
-            const raw = `COALESCE(json_extract(properties, '${path}')::DOUBLE, 0)`;
+            const raw = `COALESCE(json_extract(properties, ${quoteSqlLiteral(band.jsonPath)})::DOUBLE, 0)`;
             const min = `MIN(${raw}) OVER ()`;
             const max = `MAX(${raw}) OVER ()`;
             const value = band.normalize ? `COALESCE((${raw} - ${min}) / NULLIF(${max} - ${min}, 0), 0)` : raw;

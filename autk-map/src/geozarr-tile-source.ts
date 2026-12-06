@@ -25,6 +25,7 @@ import { resolveRasterTileSource } from './tile-source';
 import type { CustomTileSource } from './tile-source';
 import { TileReadCache } from './tile-read-cache';
 import {
+    DEFAULT_RASTER_TILE_SIZE, LEVEL_RESOLUTION_TOLERANCE,
     geographicRasterFootprints, intersectRasterBounds, mercatorTileBounds, rasterPixelGrid, rasterTileImageData, unionGeographicRasterBounds,
 } from './tiled-raster-utils';
 import type { RasterBounds, RasterRange } from './tiled-raster-utils';
@@ -196,7 +197,7 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
         ] as const : bounds,
         longitudeOffset: 0,
     }];
-    const size = options.tileSize ?? 256;
+    const size = options.tileSize ?? DEFAULT_RASTER_TILE_SIZE;
     const cache = new TileReadCache<string, Chunk<NumberDataType>>(
         chunk => chunk.data.byteLength, MAX_CACHED_BYTES, MAX_CACHED_CHUNKS,
     );
@@ -217,7 +218,8 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
             sourceDx = Math.min(sourceDx, (projected[2] - projected[0]) / (overlap[2] - overlap[0]) * mx);
             sourceDy = Math.min(sourceDy, (projected[3] - projected[1]) / (overlap[3] - overlap[1]) * my);
         }
-        const level = levels.find(level => Math.abs(level.dx) <= sourceDx * 1.000001 && Math.abs(level.dy) <= sourceDy * 1.000001) ?? finest;
+        const level = levels.find(level => Math.abs(level.dx) <= sourceDx * LEVEL_RESOLUTION_TOLERANCE
+            && Math.abs(level.dy) <= sourceDy * LEVEL_RESOLUTION_TOLERANCE) ?? finest;
         const pixels = mapPixels(level, overlaps,
             rasterPixelGrid(tileBounds, size, size, fromMercator, crs === 'EPSG:4326' || crs === 'EPSG:3395'), size);
         const bands: Float32Array[] = [];

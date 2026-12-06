@@ -1387,17 +1387,11 @@ export class AutkMap {
             id,
             typeLayer: type,
         };
-        const layerRenderInfo: LayerRenderInfo = {
-            opacity: 1.0,
-            colormap: { config: this.defaultColorMap() },
-            isColorMap: false,
-            isClick: false,
-            isSkip: false,
-        };
+        const layerRenderInfo = this.defaultRenderInfo();
         const layerData: LayerData = {
             geometry,
             components,
-            thematic: thematic ?? components.map(() => ({ value: 0, valid: 1 })),
+            thematic: thematic ?? neutralThematic(components.length),
         };
 
         this.createLayer(layerInfo, layerRenderInfo, layerData);
@@ -3263,13 +3257,7 @@ export class AutkMap {
             typeLayer: typeLayer,
         };
 
-        const layerRenderInfo: LayerRenderInfo = {
-            opacity: 1.0,
-            colormap: { config: this.defaultColorMap() },
-            isColorMap: false,
-            isClick: false,
-            isSkip: false,
-        };
+        const layerRenderInfo = this.defaultRenderInfo();
 
         const layerMesh = TriangulatorPolygons.buildMesh(geojson, this.layerManager.origin);
         if (layerMesh[0].length === 0 || layerMesh[1].length === 0) {
@@ -3295,24 +3283,11 @@ export class AutkMap {
             components: layerMesh[1],
             border: layerBorder[0],
             borderComponents: layerBorder[1],
-            thematic: layerMesh[1].map(() => {
-                return {
-                    value: 0,
-                    valid: 1,
-                };
-            }),
+            thematic: neutralThematic(layerMesh[1].length),
         };
 
         this.createLayer(layerInfo, layerRenderInfo, layerData);
-
-        if (property) {
-            try {
-                this.updateThematic(layerName, { collection: geojson, property });
-            } catch (error) {
-                this._layerManager.removeLayerById(layerName);
-                throw error;
-            }
-        }
+        this.applyInitialThematic(layerName, geojson, property);
     }
 
     /**
@@ -3330,13 +3305,7 @@ export class AutkMap {
             typeLayer: typeLayer,
         };
 
-        const layerRenderInfo: LayerRenderInfo = {
-            opacity: 1.0,
-            colormap: { config: this.defaultColorMap() },
-            isColorMap: false,
-            isClick: false,
-            isSkip: false,
-        };
+        const layerRenderInfo = this.defaultRenderInfo();
 
         const lines = PolylineBuilder.build(geojson, this.layerManager.origin);
         if (lines.geometry.length === 0 || lines.components.length === 0) {
@@ -3354,24 +3323,11 @@ export class AutkMap {
             geometry: lines.geometry,
             components: lines.components,
             polylineAttributes: lines.attributes,
-            thematic: lines.components.map(() => {
-                return {
-                    value: 0,
-                    valid: 1,
-                };
-            }),
+            thematic: neutralThematic(lines.components.length),
         };
 
         this.createLayer(layerInfo, layerRenderInfo, layerData);
-
-        if (property) {
-            try {
-                this.updateThematic(layerName, { collection: geojson, property });
-            } catch (error) {
-                this._layerManager.removeLayerById(layerName);
-                throw error;
-            }
-        }
+        this.applyInitialThematic(layerName, geojson, property);
     }
 
     /**
@@ -3389,13 +3345,7 @@ export class AutkMap {
             typeLayer: typeLayer,
         };
 
-        const layerRenderInfo: LayerRenderInfo = {
-            opacity: 1.0,
-            colormap: { config: this.defaultColorMap() },
-            isColorMap: false,
-            isClick: false,
-            isSkip: false,
-        };
+        const layerRenderInfo = this.defaultRenderInfo();
 
         const pointInstances = TriangulatorPoints.buildInstances(geojson, this.layerManager.origin);
         if (pointInstances.instances.length === 0 || pointInstances.components.length === 0) {
@@ -3407,24 +3357,11 @@ export class AutkMap {
             components: pointInstances.components,
             pointInstances: pointInstances.instances,
             pointInstanceCount: pointInstances.instances.length / 2,
-            thematic: pointInstances.components.map(() => {
-                return {
-                    value: 0,
-                    valid: 1,
-                };
-            }),
+            thematic: neutralThematic(pointInstances.components.length),
         };
 
         this.createLayer(layerInfo, layerRenderInfo, layerData);
-
-        if (property) {
-            try {
-                this.updateThematic(layerName, { collection: geojson, property });
-            } catch (error) {
-                this._layerManager.removeLayerById(layerName);
-                throw error;
-            }
-        }
+        this.applyInitialThematic(layerName, geojson, property);
     }
 
     /**
@@ -3441,13 +3378,7 @@ export class AutkMap {
             typeLayer: 'buildings',
         };
 
-        const layerRenderInfo: LayerRenderInfo = {
-            opacity: 1.0,
-            colormap: { config: this.defaultColorMap() },
-            isColorMap: false,
-            isClick: false,
-            isSkip: false,
-        };
+        const layerRenderInfo = this.defaultRenderInfo();
 
         const layerMesh = TriangulatorBuildings.buildMesh(
             geojson, this.layerManager.origin, config?.buildingsZeroHeight, config?.buildingExtrusion,
@@ -3459,24 +3390,11 @@ export class AutkMap {
         const layerData = {
             geometry: layerMesh[0],
             components: layerMesh[1],
-            thematic: layerMesh[1].map(() => {
-                return {
-                    value: 0,
-                    valid: 1,
-                };
-            }),
+            thematic: neutralThematic(layerMesh[1].length),
         };
 
         this.createLayer(layerInfo, layerRenderInfo, layerData);
-
-        if (property) {
-            try {
-                this.updateThematic(layerName, { collection: geojson, property });
-            } catch (error) {
-                this._layerManager.removeLayerById(layerName);
-                throw error;
-            }
-        }
+        this.applyInitialThematic(layerName, geojson, property);
     }
 
     /**
@@ -3499,13 +3417,7 @@ export class AutkMap {
             typeLayer: 'raster',
         };
 
-        const layerRenderInfo: LayerRenderInfo = {
-            opacity: 1.0,
-            colormap: { config: this.defaultColorMap() },
-            isColorMap: false,
-            isClick: false,
-            isSkip: false,
-        };
+        const layerRenderInfo = this.defaultRenderInfo();
 
         const layerMesh = TriangulatorRaster.buildMesh(geotiff, this.layerManager.origin);
         if (layerMesh[0].length === 0 || layerMesh[1].length === 0) {
@@ -3527,6 +3439,36 @@ export class AutkMap {
         this.createLayer(layerInfo, layerRenderInfo, layerData);
         try {
             this.updateRaster(layerName, { collection: geotiff, property, rgbRange });
+        } catch (error) {
+            this._layerManager.removeLayerById(layerName);
+            throw error;
+        }
+    }
+
+    /** Initial render state of a layer built from geometry: default color map, nothing selected or hidden. */
+    private defaultRenderInfo(): LayerRenderInfo {
+        return {
+            opacity: 1.0,
+            colormap: { config: this.defaultColorMap() },
+            isColorMap: false,
+            isClick: false,
+            isSkip: false,
+        };
+    }
+
+    /**
+     * Colors a newly created layer by a feature property, if one was given.
+     * Removes the layer when the property cannot be applied, so a failed load leaves nothing behind.
+     *
+     * @param layerName Id of the layer just created.
+     * @param geojson Source feature collection.
+     * @param property Feature property to color by. Nothing happens when it is omitted.
+     * @throws If the thematic update fails; the layer has then been removed.
+     */
+    private applyInitialThematic(layerName: string, geojson: FeatureCollection, property?: string): void {
+        if (!property) return;
+        try {
+            this.updateThematic(layerName, { collection: geojson, property });
         } catch (error) {
             this._layerManager.removeLayerById(layerName);
             throw error;
@@ -3577,6 +3519,11 @@ export class AutkMap {
             domainSpec: { type: ColorMapDomainStrategy.MIN_MAX },
         };
     }
+}
+
+/** One valid zero value per component, the thematic state before any property is applied. */
+function neutralThematic(count: number): LayerThematic[] {
+    return Array.from({ length: count }, () => ({ value: 0, valid: 1 }));
 }
 
 function parseCssColorToRgb(css: string): ColorRGB {

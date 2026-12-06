@@ -2,7 +2,7 @@ import { AsyncDuckDB, AsyncDuckDBConnection } from '@duckdb/duckdb-wasm';
 import { FeatureCollection, Geometry } from 'geojson';
 
 import { loadDb } from './duckdb';
-import { qualifySqlTable, quoteSqlIdentifier, quoteSqlLiteral, sqlEnvelope, sqlNumber } from './utils';
+import { qualifySqlTable, quoteSqlIdentifier, quoteSqlLiteral, sqlEnvelope, sqlNumber, withTransaction } from './utils';
 
 import {
     CsvTable,
@@ -450,6 +450,8 @@ export class AutkDb {
             !this.loadOsmLayerUseCase
         )
             throw new Error('Database not initialized. Please call init() first.');
+        // Locals keep the narrowed types inside the transaction callbacks below.
+        const { conn, loadOsmLayerUseCase } = this;
 
         if (!Array.isArray(params.autoLoadLayers?.layers) || params.autoLoadLayers.layers.some(layer => !['surface', 'parks', 'water', 'buildings', 'roads'].includes(layer))) {
             throw new Error('OSM layers must be surface, parks, water, buildings, or roads.');
@@ -495,7 +497,7 @@ export class AutkDb {
             }
 
             let surfaceLayerName: string | null = null;
-            let classifiedLandJson: string | null = null;
+            let classifiedLandJson: string | null = null; // Quoted SQL literal of the land mask GeoJSON.
             const clippableLayerNames: string[] = [];
 
             const requestedLayers = params.autoLoadLayers.layers;
@@ -533,25 +535,20 @@ export class AutkDb {
                     if (tableIndex !== -1) workspaceData.tables[tableIndex] = updatedTable;
                     await this.normalizeGeometryPrecision(updatedTable);
                     if (execResult.surfaceMask) {
-                        const maskJson = JSON.stringify(execResult.surfaceMask).replace(/'/g, "''");
-                        const mask = `ST_ReducePrecision(ST_Transform(ST_GeomFromGeoJSON('${maskJson}'), 'EPSG:4326', ${quoteSqlLiteral(targetCrs)}, always_xy := true), ${sqlNumber(workspaceData.precisionGrid)})`;
+                        const maskJson = quoteSqlLiteral(JSON.stringify(execResult.surfaceMask));
+                        const mask = `ST_ReducePrecision(ST_Transform(ST_GeomFromGeoJSON(${maskJson}), 'EPSG:4326', ${quoteSqlLiteral(targetCrs)}, always_xy := true), ${sqlNumber(workspaceData.precisionGrid)})`;
                         const validation = (await this.conn.query(`SELECT ST_IsValid(${mask}) AS valid_geometry,
-                            NOT ST_IsEmpty(ST_GeomFromGeoJSON('${maskJson}')) AND ST_IsEmpty(${mask}) AS collapsed`)).toArray()[0];
+                            NOT ST_IsEmpty(ST_GeomFromGeoJSON(${maskJson})) AND ST_IsEmpty(${mask}) AS collapsed`)).toArray()[0];
                         if (validation.collapsed) {
                             throw new Error(`Workspace precisionGrid ${workspaceData.precisionGrid} collapses the coastline mask; use a finer grid in a new workspace.`);
                         }
                         if (validation.valid_geometry) {
                             classifiedLandJson = maskJson;
-                            await this.conn.query('BEGIN TRANSACTION');
-                            try {
-                                await this.conn.query(`UPDATE ${qualifySqlTable(this.currentWorkspace, layerTable.name)}
+                            await withTransaction(this.conn, async () => {
+                                await conn.query(`UPDATE ${qualifySqlTable(this.currentWorkspace, layerTable.name)}
                                     SET geometry = ST_ReducePrecision(ST_CollectionExtract(ST_Intersection(ST_MakeValid(geometry), ${mask}), 3), ${sqlNumber(workspaceData.precisionGrid)});
                                     DELETE FROM ${qualifySqlTable(this.currentWorkspace, layerTable.name)} WHERE ST_IsEmpty(geometry);`);
-                                await this.conn.query('COMMIT');
-                            } catch (error) {
-                                await this.conn.query('ROLLBACK');
-                                throw error;
-                            }
+                            });
                         } else {
                             console.warn('[autk-db] Invalid reconstructed coastline mask; surface uses the full query area instead and coastal water is not generated.');
                         }
@@ -585,21 +582,16 @@ export class AutkDb {
                 const window = `ST_Intersection(${sqlEnvelope({ minLon: area.west, minLat: area.south, maxLon: area.east, maxLat: area.north })},
                     ${sqlEnvelope({ minLon: region.west, minLat: region.south, maxLon: region.east, maxLat: region.north })})`;
                 const sea = `ST_ReducePrecision(ST_Transform(ST_CollectionExtract(
-                    ST_Difference(${window}, ST_GeomFromGeoJSON('${classifiedLandJson}')), 3),
+                    ST_Difference(${window}, ST_GeomFromGeoJSON(${classifiedLandJson})), 3),
                     'EPSG:4326', ${quoteSqlLiteral(targetCrs)}, always_xy := true), ${sqlNumber(workspaceData.precisionGrid)})`;
                 const waterName = `${outputTableName}_water`;
                 const waterTable = qualifySqlTable(this.currentWorkspace, waterName);
-                await this.conn.query('BEGIN TRANSACTION');
-                try {
-                    await this.conn.query(`INSERT INTO ${waterTable} (id, properties, refs, geometry, ${OSM_ELEMENT_METADATA_COLUMN})
+                await withTransaction(this.conn, async () => {
+                    await conn.query(`INSERT INTO ${waterTable} (id, properties, refs, geometry, ${OSM_ELEMENT_METADATA_COLUMN})
                         SELECT (SELECT COALESCE(LEAST(MIN(id), 0), 0) - 1 FROM ${waterTable}),
                             map(['natural', 'water', 'generated'], ['water', 'sea', 'coastline']), []::BIGINT[], geometry, '[]'::JSON
                         FROM (SELECT ${sea} AS geometry) WHERE NOT ST_IsEmpty(geometry);`);
-                    await this.conn.query('COMMIT');
-                } catch (error) {
-                    await this.conn.query('ROLLBACK');
-                    throw error;
-                }
+                });
                 await this.refreshStoredBoundingBox(waterName);
                 const timing = timings.layers.find(item => item.layerName === waterName)!;
                 timing.loadMs += performance.now() - t0;
@@ -609,9 +601,8 @@ export class AutkDb {
             for (const tagSet of tagSets) {
                 const previousTables = [...workspaceData.tables];
                 const t0 = performance.now();
-                await this.conn.query('BEGIN TRANSACTION');
-                try {
-                    const table = await this.loadOsmLayerUseCase.execTagSet({
+                const loaded = await withTransaction(this.conn, async () => {
+                    const table = await loadOsmLayerUseCase.execTagSet({
                         osmInputTableName: outputTableName, tagSet, sourceCrs,
                         workspaceCrs: targetCrs, workspace: this.currentWorkspace,
                     });
@@ -621,27 +612,23 @@ export class AutkDb {
                     const qualifiedTable = qualifySqlTable(this.currentWorkspace, table.name);
                     // Intersections can be mixed-dimensional (e.g. a polygon merely touches the boundary).
                     const dimension = tagSet.type === 'points' ? 1 : tagSet.type === 'polylines' ? 2 : 3;
-                    await this.conn.query(`UPDATE ${qualifiedTable} SET geometry = ST_CollectionExtract(geometry, ${dimension});
+                    await conn.query(`UPDATE ${qualifiedTable} SET geometry = ST_CollectionExtract(geometry, ${dimension});
                         DELETE FROM ${qualifiedTable} WHERE geometry IS NULL OR ST_IsEmpty(geometry);`);
-                    const featureCount = Number((await this.conn.query(`SELECT COUNT(*) AS cnt FROM ${qualifiedTable}`)).toArray()[0].cnt);
+                    const featureCount = Number((await conn.query(`SELECT COUNT(*) AS cnt FROM ${qualifiedTable}`)).toArray()[0].cnt);
                     // A reload retains only this set's requested, nonempty family.
                     for (const type of ['points', 'polylines', 'polygons']) {
                         const name = `${outputTableName}_${tagSet.name}_${type}`;
                         if (name === table.name && featureCount > 0) continue;
-                        await this.conn.query(`DROP TABLE IF EXISTS ${qualifySqlTable(this.currentWorkspace, name)}`);
+                        await conn.query(`DROP TABLE IF EXISTS ${qualifySqlTable(this.currentWorkspace, name)}`);
                         workspaceData.tables = workspaceData.tables.filter(item => item.name !== name);
                     }
                     if (featureCount > 0) await this.initializeSpatialMetadata(table);
-                    await this.conn.query('COMMIT');
-                    if (featureCount > 0) timings.layers.push({
-                        layerName: table.name, layerType: table.type, tagSet: tagSet.name,
-                        loadMs: performance.now() - t0, featureCount,
-                    });
-                } catch (error) {
-                    await this.conn.query('ROLLBACK');
-                    workspaceData.tables = previousTables;
-                    throw error;
-                }
+                    return { table, featureCount };
+                }, { onRollback: () => { workspaceData.tables = previousTables; } });
+                if (loaded.featureCount > 0) timings.layers.push({
+                    layerName: loaded.table.name, layerType: loaded.table.type, tagSet: tagSet.name,
+                    loadMs: performance.now() - t0, featureCount: loaded.featureCount,
+                });
             }
 
             console.log(`OSM data loaded and completed in workspace '${this.currentWorkspace}'!`);
@@ -1025,15 +1012,15 @@ export class AutkDb {
     async updateTable(params: Omit<UpdateTableParams, 'workspace'>): Promise<Table> {
         if (!this.db || !this.conn || !this.updateTableUseCase)
             throw new Error('Database not initialized. Please call init() first.');
+        const { conn, updateTableUseCase } = this;
 
         const table = this.getTablesMetadata().find((t) => t.name === params.tableName);
         if (!table) throw new Error(`Table ${params.tableName} not found.`);
 
         const workspaceData = this.getCurrentWorkspaceData();
         const previousTables = workspaceData.tables.map(item => ({ ...item }));
-        await this.conn.query('BEGIN TRANSACTION');
-        try {
-            const result = await this.updateTableUseCase.exec(
+        return await withTransaction(this.conn, async () => {
+            const result = await updateTableUseCase.exec(
                 { ...params, workspace: this.currentWorkspace },
                 table
             );
@@ -1041,18 +1028,13 @@ export class AutkDb {
             if (tableIndex !== -1) workspaceData.tables[tableIndex] = result.table;
             if (result.table.source === 'osm' && result.table.columns.some(column => column.name === OSM_ELEMENT_METADATA_COLUMN && column.type === 'JSON')) {
                 // An arbitrary user update can change source identity, tags or component order.
-                await this.conn.query(`UPDATE ${qualifySqlTable(this.currentWorkspace, params.tableName)}
+                await conn.query(`UPDATE ${qualifySqlTable(this.currentWorkspace, params.tableName)}
                     SET ${OSM_ELEMENT_METADATA_COLUMN} = NULL`);
             }
             await this.normalizeGeometryPrecision(result.table);
             const updated = await this.refreshStoredBoundingBox(params.tableName);
-            await this.conn.query('COMMIT');
             return updated;
-        } catch (error) {
-            await this.conn.query('ROLLBACK');
-            workspaceData.tables = previousTables;
-            throw error;
-        }
+        }, { onRollback: () => { workspaceData.tables = previousTables; } });
     }
 
     /**
@@ -1219,20 +1201,14 @@ export class AutkDb {
         const workspaceData = this.getCurrentWorkspaceData();
         const hasWorkspaceContext = Boolean(workspaceData.workspaceBoundingBox);
         const previous = this.snapshotWorkspaceData(workspaceData);
-        await this.conn!.query('BEGIN TRANSACTION');
-        try {
+        return await withTransaction(this.conn!, async () => {
             const table = await load();
             this.registerTable(table);
             await this.normalizeGeometryPrecision(table);
             if (applyConstraints && hasWorkspaceContext) await this.applyWorkspaceConstraints(table.name, false);
             const result = await this.initializeSpatialMetadata(table);
-            await this.conn!.query('COMMIT');
             return result;
-        } catch (error) {
-            await this.conn!.query('ROLLBACK');
-            Object.assign(workspaceData, previous);
-            throw error;
-        }
+        }, { onRollback: () => { Object.assign(workspaceData, previous); } });
     }
 
     /**
@@ -1297,13 +1273,13 @@ export class AutkDb {
         const workspaceData = this.getCurrentWorkspaceData();
         const table = workspaceData.tables.find((item) => item.name === tableName);
         if (!table || !this.tableHasGeometry(table) || !workspaceData.workspaceBoundingBox) return;
+        const { workspaceBoundingBox } = workspaceData;
 
         const rowsBefore = await this.countRows(tableName);
-        if (transactional) await this.conn!.query('BEGIN TRANSACTION');
-        try {
+        await withTransaction(this.conn!, async () => {
             await this.clipLayerToBoundingBox(
                 tableName,
-                workspaceData.workspaceBoundingBox,
+                workspaceBoundingBox,
                 this.currentWorkspace,
             );
             if (workspaceData.workspaceCropLayer && workspaceData.workspaceCropLayer !== tableName) {
@@ -1315,11 +1291,7 @@ export class AutkDb {
                     false,
                 );
             }
-            if (transactional) await this.conn!.query('COMMIT');
-        } catch (error) {
-            if (transactional) await this.conn!.query('ROLLBACK');
-            throw error;
-        }
+        }, { enabled: transactional });
 
         // Clipping is expected (an OSM load is cut to the workspace on purpose), so only a table that ends up with
         // nothing is reported: that is almost never intended, and nothing else says why a layer later draws empty.
@@ -1448,8 +1420,7 @@ export class AutkDb {
             // Only expand buildings that need filtering. Expanding every collection
             // duplicates large JSON payloads and exhausts DuckDB-Wasm memory on city imports.
             const surface = `(SELECT ST_Union_Agg(ST_MakeValid(geometry)) FROM ${qualifiedCropLayer})`;
-            if (transactional) await this.conn!.query('BEGIN TRANSACTION');
-            try {
+            await withTransaction(this.conn!, async () => {
                 await this.conn!.query(`
       CREATE TEMP TABLE contained_building_parts AS
       WITH parts AS (
@@ -1478,11 +1449,7 @@ export class AutkDb {
       WHERE NOT ST_CoveredBy(geometry, ${surface}) AND id NOT IN (SELECT id FROM contained_building_parts);
       DROP TABLE contained_building_parts;
     `);
-                if (transactional) await this.conn!.query('COMMIT');
-            } catch (error) {
-                if (transactional) await this.conn!.query('ROLLBACK');
-                throw error;
-            }
+            }, { enabled: transactional });
             return;
         }
 
@@ -1498,8 +1465,7 @@ export class AutkDb {
             return;
         }
 
-        if (transactional) await this.conn!.query('BEGIN TRANSACTION');
-        try {
+        await withTransaction(this.conn!, async () => {
             await this.conn!.query(`
       DELETE FROM ${qualifiedLayer} AS l
       WHERE NOT EXISTS (
@@ -1517,10 +1483,6 @@ export class AutkDb {
       WHERE ST_Intersects(l.geometry, crop.geom);
     `);
             await this.conn!.query(`DELETE FROM ${qualifiedLayer} WHERE ST_IsEmpty(geometry);`);
-            if (transactional) await this.conn!.query('COMMIT');
-        } catch (error) {
-            if (transactional) await this.conn!.query('ROLLBACK');
-            throw error;
-        }
+        }, { enabled: transactional });
     }
 }

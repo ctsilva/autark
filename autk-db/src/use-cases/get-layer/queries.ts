@@ -1,7 +1,7 @@
 import { Table } from '../../interfaces';
 import type { LayerType } from '@urban-toolkit/autk-core';
 import { OSM_ELEMENT_METADATA_COLUMN } from '../../consts';
-import { quoteSqlIdentifier } from '../../utils';
+import { quoteSqlIdentifier, quoteSqlLiteral } from '../../utils';
 
 /**
  * Exports one GeoJSON feature per stored row, including multipart buildings.
@@ -84,6 +84,6 @@ function buildPropertiesExpression(layerTable: Table & { type: LayerType }): str
   const propertyColumns = layerTable.columns.filter(column => column.type !== 'GEOMETRY' && column.name !== 'geojson_id' && column.name !== OSM_ELEMENT_METADATA_COLUMN);
   if (propertyColumns.length === 0) return `'{}'::JSON`;
   return `json_object(${propertyColumns
-    .map(column => `'${column.name.replace(/'/g, "''")}', ${quoteSqlIdentifier(column.name)}`)
+    .map(column => `${quoteSqlLiteral(column.name)}, ${quoteSqlIdentifier(column.name)}`)
     .join(', ')})`;
 }

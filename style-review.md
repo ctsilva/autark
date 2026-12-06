@@ -22,7 +22,7 @@ ESLint passes on all packages, and no file has an empty `catch {}`. Formatting i
 
 ## Changes since the review
 
-Three commits on `jupytergis` act on the review. The findings below are left as written, with fixed items marked.
+Four commits on `jupytergis` act on the review. The findings below are left as written, with fixed items marked.
 
 - `008d4927` fixes the three items for 5.1.0.
   - `loadVectorTiles` now takes `(id, options)`. The tutorial, gallery, tests, reference docs and the JupyterGIS adapter were updated to match.
@@ -38,8 +38,13 @@ Three commits on `jupytergis` act on the review. The findings below are left as 
   - Each format adds only its DuckDB read call, and CSV adds its in-memory serializer.
   - The two loaders drop from 1,089 lines to 559. The public API and error messages are unchanged.
   - A new test loads the same rows as CSV and as JSON and checks that the tables match.
+- The commit "refactor(map): share COG and GeoZarr reading code" moves their shared code into `tiled-raster-utils.ts`.
+  - The shared code covers building the tile source with its abort-safe bitmap, display bands, range checks and integer type ranges, URL checks, level choice, the tile-pixel walk, reads with a concurrency limit, and no-data rounding.
+  - The two sources keep only how they open a file and fetch its pixels. They drop from 817 lines to 737; the shared module grows from 168 lines to 390, with documentation.
+  - It also fixes a bug: both sources accepted a `sampling` option but never passed it on, so it was ignored.
+  - GeoZarr chunk reads now start as soon as a slot frees up, as COG block reads did, instead of waiting for each batch of eight to finish.
 
-All 1,967 unit tests pass after these commits. The GPU suites, which cover only autk-map, passed after `42e7aabc`, and the loader commit changes only autk-db.
+All 1,974 unit tests pass after these commits. The raster GPU suites pass after the COG and GeoZarr commit, and the loader commit changes only autk-db.
 
 ## Strengths
 
@@ -67,11 +72,11 @@ Five patterns recur across the packages, ranked by how much they cost maintainer
 4. **Duplication.**
     - ~~The four `create*Layer` methods in `map.ts` repeat their render-info setup and initial thematic step.~~ Fixed.
     - Render-state uniforms and the color-selection logic are copied between the triangle, sprite and building shaders.
-    - The COG and GeoZarr sources share boilerplate, and ~~GeoZarr inlines constants that COG names~~ (fixed).
+    - ~~The COG and GeoZarr sources share boilerplate, and GeoZarr inlines constants that COG names.~~ Fixed.
     - ~~autk-db's CSV and JSON loaders are near-copies, about 870 lines together.~~ Fixed. ~~Transaction boilerplate appears 9 times.~~ Fixed.
     - ~~Nine places escape SQL literals by hand instead of calling `quoteSqlLiteral`.~~ Fixed. All of them escaped correctly, so this was style, not a security risk.
 
-    The shader uniforms and the rest of the COG and GeoZarr boilerplate remain. Each needs a larger refactor.
+    The shader uniforms remain. They need a larger refactor.
 5. **Boilerplate comments.** `@throws Never throws.` and `@returns Nothing.` appear about 200 times. A few JSDoc examples are wrong, such as an example in `load-csv/queries.ts` that no longer matched quoted identifiers (that file has since been removed).
 
 The review found one real bug: `isLayerType` in autk-core omitted `'background'`, a valid `LayerType`, so the guard rejected it. No source file called the guard, which limited the impact to external callers. It is fixed.
@@ -143,7 +148,7 @@ These fit with the deferred data-source split (L.1 to L.3 in PLAN.md).
 - [ ] Split `map.ts` into a layer factory, a pure thematic encoder, and selection, hover and terrain controllers.
 - [ ] Add a typed `requireLayer(id, Class)` helper to replace the lookup blocks and the cast-after-type-check pattern.
 - [ ] Merge the render-state uniforms into one struct with a shared WGSL include and color function, and narrow the `Pipeline` base class.
-- [ ] Move shared raster-source code (display bands, level choice, abort-safe bitmaps) into `tiled-raster-utils.ts`. The default tile size and level tolerance already live there.
+- [x] Move shared raster-source code (display bands, level choice, abort-safe bitmaps) into `tiled-raster-utils.ts`.
 - [ ] Give autk-db a `ready()` accessor, break up `loadOsm`, and settle on one use-case shape. (The `withTransaction` helper is done.)
 - [ ] Split `plots/registered.ts` by responsibility.
 - [ ] Turn the triangulators into typed free functions with a shared mesh type, and move pure logic out of the compute GPU classes.

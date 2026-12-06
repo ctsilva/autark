@@ -21,12 +21,12 @@ import { createCoordinateTransform, isSupportedCrs, lonLatToCrs, reprojectBounds
 import type { Array as ZarrArray, Attributes, Chunk, DataType, NumberDataType } from 'zarrita';
 
 import { ADVANCED_TILE_SOURCES } from './advanced-tile-sources';
-import { resolveRasterTileSource } from './tile-source';
 import type { CustomTileSource } from './tile-source';
 import { TileReadCache } from './tile-read-cache';
 import {
-    DEFAULT_RASTER_TILE_SIZE, LEVEL_RESOLUTION_TOLERANCE,
-    geographicRasterFootprints, intersectRasterBounds, mercatorTileBounds, rasterPixelGrid, rasterTileImageData, unionGeographicRasterBounds,
+    DEFAULT_RASTER_TILE_SIZE, checkRasterRange, chooseResolutionLevel, createRawRasterTileSource, forEachTilePixel,
+    geographicRasterFootprints, integerRasterRange, intersectRasterBounds, isSeparableCrs, mercatorTileBounds, rasterPixelGrid,
+    readWithLimit, requireHttpUrl, resolveDisplayBands, storedNoData, tilePixelSizeInSource, unionGeographicRasterBounds, unionRasterBounds,
 } from './tiled-raster-utils';
 import type { RasterBounds, RasterRange } from './tiled-raster-utils';
 
@@ -116,9 +116,7 @@ const MAX_CACHED_BYTES = 16 * 1024 * 1024;
  */
 export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions): Promise<CustomTileSource> {
     if (!ADVANCED_TILE_SOURCES) throw new Error('GeoZarr sources require the ESM or CJS build.');
-    if (!/^(?:https?:\/\/|\/(?!\/))/i.test(options.url)) {
-        throw new Error('A GeoZarr source requires an HTTP, HTTPS, or root-relative URL.');
-    }
+    requireHttpUrl(options.url, 'A GeoZarr source requires an HTTP, HTTPS, or root-relative URL.');
     if (!options.bands.length || options.bands.some(name => !isRelativeZarrPath(name) || name.includes('/'))) {
         throw new Error('A GeoZarr source requires named band arrays.');
     }
@@ -127,10 +125,8 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
         options.noData.some(value => value !== null && !Number.isFinite(value)))) {
         throw new Error('Provide one finite GeoZarr no-data value or null per band.');
     }
-    const display = options.colorBands ?? (options.bands.length < 3 ? [0] as const : [0, 1, 2] as const);
-    if (![1, 3].includes(display.length) || display.some(band => !Number.isInteger(band) || band < 0 || band >= options.bands.length)) {
-        throw new Error('GeoZarr color bands must name one grayscale band or three RGB bands.');
-    }
+    const display = resolveDisplayBands(options.colorBands, options.bands.length,
+        'GeoZarr color bands must name one grayscale band or three RGB bands.');
     options.signal?.throwIfAborted();
     const zarr = await import('zarrita');
     // The caller's signal cancels store requests only while the source opens;
@@ -184,7 +180,7 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
     levels.sort((a, b) => Math.abs(b.dx * b.dy) - Math.abs(a.dx * a.dy));
     const finest = levels[levels.length - 1]!;
     const ranges = finest.bands.map((band, index) => displayRange(band.array, options.ranges?.[index]));
-    const bounds = unionBounds(levels.map(level => level.bounds));
+    const bounds = unionRasterBounds(levels.map(level => level.bounds));
     const fromMercator = crs === 'EPSG:3857' ? undefined : createCoordinateTransform('EPSG:3857', crs);
     const footprints = crs === 'EPSG:4326' ? geographicRasterFootprints(bounds) : undefined;
     const geographic = footprints ? unionGeographicRasterBounds(footprints.map(part => part.bounds))
@@ -209,19 +205,11 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
             return overlap ? [{ bounds: overlap, longitudeOffset }] : [];
         });
         if (!overlaps.length) return null;
-        const mx = (tileBounds[2] - tileBounds[0]) / size;
-        const my = (tileBounds[3] - tileBounds[1]) / size;
-        // Tile pixel size in source units, estimated from each overlap's projected extent.
-        let sourceDx = Infinity, sourceDy = Infinity;
-        for (const { bounds: overlap } of overlaps) {
-            const projected = fromMercator ? reprojectBounds(overlap, 'EPSG:3857', crs) : overlap;
-            sourceDx = Math.min(sourceDx, (projected[2] - projected[0]) / (overlap[2] - overlap[0]) * mx);
-            sourceDy = Math.min(sourceDy, (projected[3] - projected[1]) / (overlap[3] - overlap[1]) * my);
-        }
-        const level = levels.find(level => Math.abs(level.dx) <= sourceDx * LEVEL_RESOLUTION_TOLERANCE
-            && Math.abs(level.dy) <= sourceDy * LEVEL_RESOLUTION_TOLERANCE) ?? finest;
-        const pixels = mapPixels(level, overlaps,
-            rasterPixelGrid(tileBounds, size, size, fromMercator, crs === 'EPSG:4326' || crs === 'EPSG:3395'), size);
+        // The finest pixel size over the overlaps decides the level.
+        const target = overlaps.map(({ bounds: overlap }) => tilePixelSizeInSource(tileBounds, size, overlap, crs))
+            .reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1])]);
+        const level = chooseResolutionLevel(levels, level => [Math.abs(level.dx), Math.abs(level.dy)], target, finest);
+        const pixels = mapPixels(level, overlaps, rasterPixelGrid(tileBounds, size, size, fromMercator, isSeparableCrs(crs)), size);
         const bands: Float32Array[] = [];
         // Limit chunk reads across bands even when a tile covers many source chunks.
         for (const band of level.bands) bands.push(await readBand(band, pixels, signal, cache));
@@ -229,29 +217,17 @@ export async function createGeoZarrTileSource(options: GeoZarrTileSourceOptions)
         if (!bands.some(band => band.some(Number.isFinite))) return null;
         return { width: size, height: size, crs: 'EPSG:3857', bounds: tileBounds, bands };
     };
-    const source: CustomTileSource = {
+    return createRawRasterTileSource({
         attribution: options.attribution,
         minZoom: options.minZoom,
         maxZoom: options.maxZoom,
-        tileSize: size,
+        sampling: options.sampling,
         bounds: options.bounds ?? [
             Math.max(-180, geographic[0]), Math.max(-90, geographic[1]),
             Math.min(180, geographic[2]), Math.min(90, geographic[3]),
         ],
-        loadRawTile,
-        async loadTile(z, x, y, signal) {
-            const raw = await loadRawTile(z, x, y, signal);
-            if (!raw) return null;
-            const image = await createImageBitmap(rasterTileImageData(raw.bands, ranges, display, size));
-            if (signal.aborted) {
-                image.close();
-                signal.throwIfAborted();
-            }
-            return { image, raw };
-        },
-    };
-    resolveRasterTileSource(source);
-    return source;
+        size, ranges, display, loadRawTile,
+    });
 }
 
 /** True for a relative path of nonempty segments that are not `.` or `..` and contain no `\`, `?`, `#` or `%`. */
@@ -321,7 +297,7 @@ function buildLevel(
         if (row < 0 || column < 0 || row === column) throw new Error(`GeoZarr band '${array.path}' lacks the declared spatial dimensions.`);
         const fill = attributes._FillValue ?? attributes.missing_value;
         const missing = noData ? noData[index] ?? null : typeof fill === 'number' ? fill : null;
-        return { array, row, column, noData: missing !== null && array.dtype === 'float32' ? Math.fround(missing) : missing };
+        return { array, row, column, noData: storedNoData(missing, array.dtype === 'float32') };
     });
     const first = bands[0]!;
     const width = first.array.shape[first.column]!;
@@ -354,30 +330,20 @@ function readCrs(attrs: Attributes, metadata: LevelMetadata[], levels: Level[], 
     const declared = override ?? attrs['proj:code'] ?? attrs['proj:wkt2'] ?? attrs.crs ?? metadata.find(level => level.crs)?.crs ??
         attrs.spatial_ref ?? attrs.proj4 ?? attrs.proj4_params;
     if (isSupportedCrs(declared)) return declared;
-    const [minX, minY, maxX, maxY] = unionBounds(levels.map(level => level.bounds));
+    const [minX, minY, maxX, maxY] = unionRasterBounds(levels.map(level => level.bounds));
     if (declared === undefined && minX >= -180 && minY >= -90 && maxY <= 90 &&
         (maxX <= 180 || (minX >= 0 && maxX <= 360))) return 'EPSG:4326';
     throw new Error('GeoZarr needs a supported CRS in its metadata or a CRS override.');
 }
 
-function unionBounds(bounds: readonly RasterBounds[]): RasterBounds {
-    return [
-        Math.min(...bounds.map(level => level[0])), Math.min(...bounds.map(level => level[1])),
-        Math.max(...bounds.map(level => level[2])), Math.max(...bounds.map(level => level[3])),
-    ];
-}
-
 /** Display range from the override, then `valid_range` or `valid_min`/`valid_max`, then the data type. */
 function displayRange(array: ZarrArray<NumberDataType>, override?: RasterRange | null): RasterRange {
+    if (override) return checkRasterRange(override, 'GeoZarr display ranges must be finite and increasing.');
     const attrs = record(array.attrs);
     const metadata = numericArray(attrs.valid_range, 2) ?? numericArray([attrs.valid_min, attrs.valid_max], 2);
-    const range = override ?? metadata;
-    if (range && range.length === 2 && range.every(Number.isFinite) && range[0] < range[1]) return [range[0], range[1]];
-    if (override) throw new Error('GeoZarr display ranges must be finite and increasing.');
+    if (metadata && metadata[0] < metadata[1]) return [metadata[0], metadata[1]];
     const integer = /^(u?)int(8|16|32)$/.exec(array.dtype);
-    if (!integer) return [0, 1];
-    const bits = Number(integer[2]);
-    return integer[1] ? [0, 2 ** bits - 1] : [-(2 ** (bits - 1)), 2 ** (bits - 1) - 1];
+    return integer ? integerRasterRange(Number(integer[2]), !integer[1]) : [0, 1];
 }
 
 /** Finds the level pixel under the center of each tile pixel. */
@@ -387,28 +353,20 @@ function mapPixels(
     const rows = new Float64Array(size * size).fill(-1);
     const columns = new Float64Array(size * size);
     for (const { bounds: overlap, longitudeOffset } of overlaps) {
-        for (let row = 0; row < size; row++) {
-            const my = grid.y(row);
-            if (my < overlap[1] || my >= overlap[3]) continue;
-            for (let column = 0; column < size; column++) {
-                const mx = grid.x(column);
-                if (mx < overlap[0] || mx >= overlap[2]) continue;
-                const [x, y] = grid.project(column, row);
-                const sourceColumn = Math.floor((x + longitudeOffset - level.x) / level.dx);
-                const sourceRow = Math.floor((y - level.y) / level.dy);
-                if (!(sourceColumn >= 0 && sourceColumn < level.width && sourceRow >= 0 && sourceRow < level.height)) continue;
-                const pixel = row * size + column;
-                rows[pixel] = sourceRow;
-                columns[pixel] = sourceColumn;
-            }
-        }
+        forEachTilePixel(grid, size, overlap, (pixel, x, y) => {
+            const sourceColumn = Math.floor((x + longitudeOffset - level.x) / level.dx);
+            const sourceRow = Math.floor((y - level.y) / level.dy);
+            if (!(sourceColumn >= 0 && sourceColumn < level.width && sourceRow >= 0 && sourceRow < level.height)) return;
+            rows[pixel] = sourceRow;
+            columns[pixel] = sourceColumn;
+        });
     }
     return { rows, columns };
 }
 
 /**
  * Reads one band for the mapped tile pixels. Pixels are grouped by chunk, and
- * chunks are fetched in batches of MAX_PARALLEL_CHUNKS unless cached.
+ * at most MAX_PARALLEL_CHUNKS chunks are fetched at once unless cached.
  */
 async function readBand(band: Band, pixels: PixelMap, signal: AbortSignal, cache: TileReadCache<string, Chunk<NumberDataType>>): Promise<Float32Array> {
     const { array, row, column } = band;
@@ -431,18 +389,15 @@ async function readBand(band: Band, pixels: PixelMap, signal: AbortSignal, cache
         read.pixels.push(index);
     }
 
-    const entries = [...addressed];
-    for (let batch = 0; batch < entries.length; batch += MAX_PARALLEL_CHUNKS) {
+    await readWithLimit(addressed, MAX_PARALLEL_CHUNKS, async ([id, { indices, pixels: requests }]) => {
         signal.throwIfAborted();
-        await Promise.all(entries.slice(batch, batch + MAX_PARALLEL_CHUNKS).map(async ([id, { indices, pixels: requests }]) => {
-            const chunk = await cache.read(id, signal, requestSignal => array.getChunk(indices, { signal: requestSignal }));
-            for (const pixel of requests) {
-                const chunkRow = pixels.rows[pixel]! % chunkRows;
-                const chunkColumn = pixels.columns[pixel]! % chunkColumns;
-                const value = chunk.data[chunkRow * chunk.stride[row]! + chunkColumn * chunk.stride[column]!]!;
-                if (Number.isFinite(Math.fround(value)) && value !== band.noData) output[pixel] = value;
-            }
-        }));
-    }
+        const chunk = await cache.read(id, signal, requestSignal => array.getChunk(indices, { signal: requestSignal }));
+        for (const pixel of requests) {
+            const chunkRow = pixels.rows[pixel]! % chunkRows;
+            const chunkColumn = pixels.columns[pixel]! % chunkColumns;
+            const value = chunk.data[chunkRow * chunk.stride[row]! + chunkColumn * chunk.stride[column]!]!;
+            if (Number.isFinite(Math.fround(value)) && value !== band.noData) output[pixel] = value;
+        }
+    });
     return output;
 }

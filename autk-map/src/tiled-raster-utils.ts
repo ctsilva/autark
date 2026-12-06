@@ -1,18 +1,27 @@
 /**
  * @module TiledRasterUtils
- * Shared geometry and color helpers for the COG and GeoZarr tile sources.
+ * Shared reading, geometry and color helpers for the COG and GeoZarr tile sources.
  *
  * Both sources read georeferenced grids and resample them into Web Mercator
- * XYZ tiles. This module holds the parts they share: splitting a geographic
- * grid into pieces that fit the [-180, 180] longitude range, computing the
- * WGS 84 extent of those pieces, rectangle intersection, and turning
- * resampled float bands into an RGBA `ImageData` for display. It also
- * names the default tile size and the tolerance used to choose a resolution level.
+ * XYZ tiles. Only how they open a file and fetch its pixels differs. This
+ * module holds the rest:
+ *
+ * - Option checks: the source URL, display bands and display ranges.
+ * - Grid geometry: splitting a geographic grid into pieces that fit the
+ *   [-180, 180] longitude range, their WGS 84 extent, rectangle union and
+ *   intersection, and the pixel centers of a tile.
+ * - Reading: choosing the resolution level for a tile, visiting the tile
+ *   pixels inside a source footprint, and running reads with a bounded number
+ *   in flight.
+ * - Output: turning resampled float bands into an RGBA `ImageData`, and
+ *   building the `CustomTileSource` that returns both the image and the raw bands.
  */
 
-import { lonLatToCrs } from '@urban-toolkit/autk-core';
+import { lonLatToCrs, reprojectBounds } from '@urban-toolkit/autk-core';
 import { tileMercatorBounds } from './tile-index';
 import type { TileIndex } from './tile-index';
+import { resolveRasterTileSource } from './tile-source';
+import type { CustomTileSource, RawTileSamples } from './tile-source';
 
 /** Output tile edge in pixels when a source does not set `tileSize`. */
 export const DEFAULT_RASTER_TILE_SIZE = 256;
@@ -165,4 +174,217 @@ export function rasterPixelGrid(
     const X = Float64Array.from({ length: width }, (_, column) => transform([x(column), y(0)])[0]);
     const Y = Float64Array.from({ length: height }, (_, row) => transform([x(0), y(row)])[1]);
     return { x, y, project: (column: number, row: number) => [X[column], Y[row]] };
+}
+
+/** True for CRSs whose axes transform independently of each other, so {@link rasterPixelGrid} can use its separable path. */
+export function isSeparableCrs(crs: string): boolean {
+    return crs === 'EPSG:4326' || crs === 'EPSG:3395';
+}
+
+/**
+ * Checks that a source URL is HTTP, HTTPS or root-relative.
+ *
+ * @param url URL to check.
+ * @param message Error message for an invalid URL.
+ * @throws With `message` when the URL has another scheme or is protocol-relative.
+ */
+export function requireHttpUrl(url: string, message: string): void {
+    if (!/^(?:https?:\/\/|\/(?!\/))/i.test(url)) throw new Error(message);
+}
+
+/**
+ * Resolves the bands shown in the display image.
+ *
+ * Without `colorBands`, band 0 is shown as grayscale when there are fewer than
+ * three bands, and bands 0-2 as RGB otherwise.
+ *
+ * @param colorBands Bands chosen by the caller.
+ * @param bandCount Number of bands the source exposes.
+ * @param message Error message for an invalid choice.
+ * @returns One band index for grayscale or three for RGB.
+ * @throws With `message` unless the choice names one or three existing bands.
+ */
+export function resolveDisplayBands(
+    colorBands: readonly number[] | undefined, bandCount: number, message: string,
+): readonly number[] {
+    const display = colorBands ?? (bandCount < 3 ? [0] : [0, 1, 2]);
+    if (![1, 3].includes(display.length) || display.some(band => !Number.isInteger(band) || band < 0 || band >= bandCount)) {
+        throw new Error(message);
+    }
+    return display;
+}
+
+/**
+ * Checks a display range given by the caller.
+ *
+ * @param range The range.
+ * @param message Error message for an invalid range.
+ * @returns The range.
+ * @throws With `message` unless both ends are finite and the range is increasing.
+ */
+export function checkRasterRange(range: RasterRange, message: string): RasterRange {
+    if (!range.every(Number.isFinite) || range[1] <= range[0]) throw new Error(message);
+    return range;
+}
+
+/**
+ * Default display range for an integer sample type: its full range of values.
+ *
+ * @param bits Bits per sample.
+ * @param signed Whether the type is signed.
+ * @returns `[0, 2^bits - 1]` for unsigned types, `[-2^(bits-1), 2^(bits-1) - 1]` for signed ones.
+ */
+export function integerRasterRange(bits: number, signed: boolean): RasterRange {
+    return signed ? [-(2 ** (bits - 1)), 2 ** (bits - 1) - 1] : [0, 2 ** bits - 1];
+}
+
+/**
+ * The no-data value as stored in the samples. Float32 samples hold it rounded
+ * to float32, so a comparison with the unrounded value would never match.
+ *
+ * @param noData No-data value, or null for none.
+ * @param float32 Whether the samples are float32.
+ * @returns The value to compare samples with.
+ */
+export function storedNoData(noData: number | null, float32: boolean): number | null {
+    return noData !== null && float32 ? Math.fround(noData) : noData;
+}
+
+/**
+ * Smallest rectangle containing all the given rectangles, in one CRS.
+ *
+ * @param bounds Rectangles to combine; at least one.
+ * @returns Their union.
+ */
+export function unionRasterBounds(bounds: readonly RasterBounds[]): RasterBounds {
+    return [
+        Math.min(...bounds.map(bound => bound[0])), Math.min(...bounds.map(bound => bound[1])),
+        Math.max(...bounds.map(bound => bound[2])), Math.max(...bounds.map(bound => bound[3])),
+    ];
+}
+
+/**
+ * Estimates a tile pixel's size in source CRS units over part of the tile.
+ *
+ * @param tile The tile's Web Mercator extent.
+ * @param size Tile edge in pixels.
+ * @param overlap Part of the tile covered by the source, in Web Mercator.
+ * @param crs Source CRS.
+ * @returns Pixel width and height in source units.
+ */
+export function tilePixelSizeInSource(tile: RasterBounds, size: number, overlap: RasterBounds, crs: string): [number, number] {
+    const projected = crs === 'EPSG:3857' ? overlap : reprojectBounds(overlap, 'EPSG:3857', crs);
+    return [
+        (projected[2] - projected[0]) / (overlap[2] - overlap[0]) * (tile[2] - tile[0]) / size,
+        (projected[3] - projected[1]) / (overlap[3] - overlap[1]) * (tile[3] - tile[1]) / size,
+    ];
+}
+
+/**
+ * Chooses the coarsest resolution level that is at least as fine as the tile.
+ *
+ * @param levels Levels sorted coarsest first.
+ * @param pixelSize Level pixel width and height, as positive numbers in source units.
+ * @param target Tile pixel size in source units, from {@link tilePixelSizeInSource}.
+ * @param finest Level used when none is fine enough.
+ * @returns The chosen level.
+ */
+export function chooseResolutionLevel<Level>(
+    levels: readonly Level[], pixelSize: (level: Level) => readonly [number, number], target: readonly [number, number], finest: Level,
+): Level {
+    return levels.find((level) => {
+        const [x, y] = pixelSize(level);
+        return x <= target[0] * LEVEL_RESOLUTION_TOLERANCE && y <= target[1] * LEVEL_RESOLUTION_TOLERANCE;
+    }) ?? finest;
+}
+
+/**
+ * Visits each tile pixel whose center lies inside `overlap`, with the center in the source CRS.
+ *
+ * @param grid Pixel centers of the tile, from {@link rasterPixelGrid}.
+ * @param size Tile edge in pixels.
+ * @param overlap Part of the tile to visit, in Web Mercator.
+ * @param visit Called with the pixel's index in row-major order and its center in the source CRS.
+ */
+export function forEachTilePixel(
+    grid: ReturnType<typeof rasterPixelGrid>, size: number, overlap: RasterBounds,
+    visit: (index: number, sourceX: number, sourceY: number) => void,
+): void {
+    for (let row = 0; row < size; row++) {
+        const y = grid.y(row);
+        if (y < overlap[1] || y >= overlap[3]) continue;
+        for (let column = 0; column < size; column++) {
+            const x = grid.x(column);
+            if (x < overlap[0] || x >= overlap[2]) continue;
+            const [sourceX, sourceY] = grid.project(column, row);
+            visit(row * size + column, sourceX!, sourceY!);
+        }
+    }
+}
+
+/**
+ * Runs `read` for every item with at most `limit` calls in flight. A new call
+ * starts as soon as one finishes. The first failure rejects the returned promise.
+ *
+ * @param items Items to read.
+ * @param limit Most concurrent calls.
+ * @param read Reads one item.
+ */
+export async function readWithLimit<T>(items: Iterable<T>, limit: number, read: (item: T) => Promise<void>): Promise<void> {
+    const pending = items[Symbol.iterator]();
+    const worker = async () => {
+        for (let next = pending.next(); !next.done; next = pending.next()) await read(next.value);
+    };
+    await Promise.all(Array.from({ length: Math.max(1, limit) }, worker));
+}
+
+/** Inputs to {@link createRawRasterTileSource}. */
+export interface RawRasterTileSourceOptions extends Pick<CustomTileSource, 'attribution' | 'minZoom' | 'maxZoom' | 'sampling' | 'identify'> {
+    /** Geographic extent of the data. */
+    bounds: NonNullable<CustomTileSource['bounds']>;
+    /** Tile edge in pixels. */
+    size: number;
+    /** Display range of each band. */
+    ranges: readonly RasterRange[];
+    /** Bands shown in the image, from {@link resolveDisplayBands}. */
+    display: readonly number[];
+    /** Reads the resampled bands of one Web Mercator tile, or null when the tile has no data. */
+    loadRawTile: NonNullable<CustomTileSource['loadRawTile']>;
+}
+
+/**
+ * Builds and validates a tile source whose tiles carry both raw bands and a display image.
+ *
+ * `loadTile` reads the raw bands and draws them with {@link rasterTileImageData}.
+ * When the request is canceled while the image is created, the image is
+ * closed before the cancellation is rethrown, so no bitmap leaks.
+ *
+ * @param options Source options, the raw reader and the display settings.
+ * @returns The tile source.
+ * @throws If the common tile source options are invalid.
+ */
+export function createRawRasterTileSource(options: RawRasterTileSourceOptions): CustomTileSource {
+    const { loadRawTile, ranges, display, size } = options;
+    const source: CustomTileSource = {
+        attribution: options.attribution,
+        bounds: options.bounds,
+        minZoom: options.minZoom,
+        maxZoom: options.maxZoom,
+        tileSize: size,
+        ...(options.sampling ? { sampling: options.sampling } : {}),
+        loadRawTile,
+        async loadTile(z, x, y, signal) {
+            const raw: RawTileSamples | null = await loadRawTile(z, x, y, signal);
+            if (!raw) return null;
+            const image = await createImageBitmap(rasterTileImageData(raw.bands, ranges, display, size));
+            if (signal.aborted) {
+                image.close();
+                signal.throwIfAborted();
+            }
+            return { image, raw };
+        },
+        ...(options.identify ? { identify: options.identify } : {}),
+    };
+    resolveRasterTileSource(source);
+    return source;
 }

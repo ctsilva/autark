@@ -14,6 +14,7 @@ import {
     JsonTable,
     OsmLayerTable,
     Table,
+    UserTable,
 } from './interfaces';
 import type { AutkDbInitOptions, WorkspaceConfiguration, WorkspaceData } from './interfaces';
 import type { BoundingBox, LayerType } from '@urban-toolkit/autk-core';
@@ -45,6 +46,8 @@ import type { LoadGeoTiffParams } from './use-cases/load-geotiff/interfaces';
 import { RasterStore } from './raster-store';
 import { LoadJsonUseCase } from './use-cases/load-json';
 import type { LoadJsonParams } from './use-cases/load-json/interfaces';
+import { loadParquetTable, readParquetInput } from './use-cases/load-parquet';
+import type { LoadParquetParams } from './use-cases/load-parquet';
 import { LoadOsmLayerUseCase } from './use-cases/load-osm-layer';
 import type { LoadOsmLayerParams } from './use-cases/load-osm-layer/interfaces';
 import { LoadOsmFromOverpassApiUseCase } from './use-cases/load-osm-overpass';
@@ -230,7 +233,12 @@ export class AutkDb {
                 throw new Error('Database was destroyed during initialization.');
             }
 
-            await conn.query('INSTALL spatial; LOAD spatial;');
+            const spatial = await conn.query('SELECT loaded FROM duckdb_extensions() WHERE extension_name = \'spatial\'');
+            if (!spatial.toArray()[0]?.loaded) {
+                // Initialize the WASM CRS registry before the first spatial load (duckdb-wasm #2199).
+                await conn.query('SELECT count(*) FROM duckdb_coordinate_systems()');
+                await conn.query('INSTALL spatial; LOAD spatial;');
+            }
             await conn.query(`CREATE SCHEMA IF NOT EXISTS ${DEFAULT_WORKSPACE_NAME}`);
             await conn.query(`USE ${DEFAULT_WORKSPACE_NAME}`);
             if (epoch !== this.lifecycleEpoch) {
@@ -705,6 +713,19 @@ export class AutkDb {
             workspace: this.currentWorkspace,
             workspaceCrs: this.getCurrentWorkspaceData().crs,
         }));
+    }
+
+    /** Loads Parquet columns or a GeoParquet vector layer into the active workspace. */
+    async loadParquet(params: LoadParquetParams): Promise<UserTable> {
+        const db = this.db;
+        const conn = this.conn;
+        if (!db || !conn) throw new Error('Database not initialized. Please call init() first.');
+        const workspace = this.currentWorkspace;
+        const bytes = await readParquetInput(params);
+        if (db !== this.db || conn !== this.conn || workspace !== this.currentWorkspace) {
+            throw new Error('The active workspace changed while reading the Parquet file.');
+        }
+        return this.loadVectorTable(() => loadParquetTable(db, conn, params, bytes, workspace, this.getCurrentWorkspaceData().crs));
     }
 
     /**

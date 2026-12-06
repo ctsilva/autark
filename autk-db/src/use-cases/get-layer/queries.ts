@@ -77,7 +77,8 @@ export const GET_LAYER_OSM_ELEMENTS_QUERY = (table: Table & { type: LayerType },
 
 /** Uses stored feature attributes, or constructs attributes for column-based tables. */
 function buildPropertiesExpression(layerTable: Table & { type: LayerType }): string {
-  if (layerTable.columns.some(column => column.name === 'properties')) {
+  if (!(layerTable.source === 'user' && layerTable.layerAttributes === 'columns')
+      && layerTable.columns.some(column => column.name === 'properties')) {
     return `COALESCE(CAST(properties AS JSON), '{}'::JSON)`;
   }
   const propertyColumns = layerTable.columns.filter(column => column.type !== 'GEOMETRY' && column.name !== 'geojson_id' && column.name !== OSM_ELEMENT_METADATA_COLUMN);

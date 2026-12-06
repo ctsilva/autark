@@ -78,6 +78,7 @@ export type {
   LoadCsvParams,
 } from './use-cases/load-csv/interfaces';
 export type { LoadGeojsonParams } from './use-cases/load-geojson/interfaces';
+export type { LoadParquetParams } from './use-cases/load-parquet';
 export type {
   JsonDefaultLatLngGeometryColumns,
   JsonLatLngGeometryColumns,

@@ -181,6 +181,8 @@ export interface UserTable extends BaseTable {
   source: 'user';
   /** Optional layer kind when the user table should participate in rendering. */
   type?: LayerType;
+  /** Reads feature attributes from distinct columns, including an ordinary column called `properties`. */
+  layerAttributes?: 'columns';
 }
 
 /**

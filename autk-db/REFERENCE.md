@@ -158,6 +158,7 @@ console.log(parcels.type); // 'polygons'
 * `loadOsm(params)`: Loads OpenStreetMap data from Overpass API or PBF-backed workflows.
 * `loadCsv(params)`, `loadJson(params)`: Imports tabular or JSON data.
 * `loadGeojson(params)`: Imports custom GeoJSON layers.
+* `loadParquet(params)`: Imports a Parquet table from `parquetFileUrl` or `parquetBuffer` into `outputTableName` in the active workspace. DuckDB preserves the SQL column types.
 * `loadGeoTiff(params)`, `getGeoTiffLayer(tableName)`: Imports and exports GeoTIFF-derived raster layers. For color-coded RGB GeoTIFFs, pass `categoricalRgb: { type: 'categorical', domainSpec: { type: ColorMapDomainStrategy.USER, params: [...] }, colors: [...] }` with one distinct hex color per class name. The import uses exact RGB matches and nearest-neighbor downsampling and returns `band_1` with category names in its band metadata. Unmatched colors become NoData with a warning; an import with no matches fails.
 * `getLayer(layerTableName, options?)`: Exports a layer table as a GeoJSON `FeatureCollection`; `GetLayerOptions.osmElements` opts into individual OSM elements when preserved provenance is available.
 * `getBoundingBoxFromLayer(layerName)`: Computes a layer bounding box.
@@ -167,6 +168,16 @@ console.log(parcels.type); // 'polygons'
 * `rawQuery(params)`: Executes one `SELECT` or `WITH` query against the current workspace. SQL strings, quoted identifiers, comments, and a trailing semicolon are supported; multiple statements and mutation keywords outside quoted text are rejected. `CREATE_TABLE` output names use the same quoted-name contract as loaders. **This is not a security sandbox:** SELECT expressions and table functions can access external resources or have side effects. Never pass SQL from an untrusted user; control DuckDB extensions, filesystem/network access, and database permissions separately.
 * `buildHeatmap(params)`: Creates a grid internally and builds aggregated heatmap outputs. Set `smoothingSigma` to apply a Gaussian blur to each output band. Sigma is expressed in grid cells (0–32, default 0), and the blur runs after aggregation and optional normalization. Smoothed values may be fractional, including counts. Use a higher sigma on a finer grid to retain the same smoothing distance.
 * `removeLayer(tableName)`: Drops a table from the current workspace.
+
+For GeoParquet, `loadParquet` reads the primary geometry column and projects it to the workspace CRS. It omits other geometry columns and bounding-box covering columns declared in the file metadata. A declared geometry column with an omitted CRS defaults to WGS 84 longitude and latitude. Use `geometryColumn` to select a different WKB column. Provide `sourceCrs` when a selected column in a GeoParquet file has no metadata entry, has an unknown CRS, or has no authority identifier. Map layers accept one geometry family per table, including multipart geometries. To export an empty spatial table as a layer, pass `layerType` when the file has no geometry type metadata.
+
+```ts
+await db.loadParquet({
+  outputTableName: 'regions',
+  parquetFileUrl: '/data/regions.parquet',
+});
+const regions = await db.getLayer('regions');
+```
 
 Omit `groupBy` or pass `[]` to get one band counting nearby rows. Each explicit `groupBy` entry must include `aggregateFn`, such as `groupBy: [{ column: 'temperature', aggregateFn: 'avg' }]`.
 

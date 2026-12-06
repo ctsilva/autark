@@ -139,6 +139,8 @@ To try feature identification, select `france_regions` in the layer tree, choose
 
 The development worktree resolves `@urban-toolkit/autk-map` from the Autark checkout through an ignored local link. This enables the camera and picking APIs before the next npm release. After changes in Autark, rebuild `@urban-toolkit/autk-map` in the Autark checkout. In the JupyterGIS worktree, rebuild `@jupytergis/base` first, then `@jupytergis/jupytergis-core` and `@jupytergis/jupytergis-lab`. The Lab extension bundles the base stylesheet. The `autark-labextensions` directory links to both built extensions for the preview.
 
+To test Feature Store on the development server, start JupyterLab with `PYTHONPATH="$PWD/python/jupytergis_core"` from the JupyterGIS worktree so it loads the updated Python code. Live baseline tiles and folding require the server's PostGIS and TiPG configuration.
+
 - [x] **[JupyterGIS]** Commit the integration to the fork's `autark-renderer` branch. The registry, renderer, and browser test commits are `f7d5af63`, `dde47bd9`, and `8555db33`, respectively. [JupyterGIS fork branch](https://github.com/ctsilva/jupytergis/tree/autark-renderer)
 - [x] **[JupyterGIS]** Allow registered renderer IDs in project files and list them in the chooser. The Python constructor and setter validate the three built-in IDs. The reader preserves IDs registered by extensions.
 - [x] **[Adapter]** Implement `IMapAdapter` in `AutarkAdapter` and create a canvas inside the target element.
@@ -462,11 +464,12 @@ The review build produces a 508.26 kB ESM entry (126.83 kB gzip), a 0.04 kB CJS 
 - [ ] **E.2 Terrain comparison**: terrain layers are composited before projection. Screen-space clipping of individual terrain overlays needs a separate rendering path. The comparison control is disabled while terrain is active.
 - [x] **E.3 Highlight an arbitrary geometry (S) [Autark]**: `setGeometryHighlight` shows transient GeoJSON points, lines, polygons, and geometry collections. The overlay follows the flat or terrain camera and stays outside the layer registry and picking. The JupyterGIS adapter uses it for geometry that has no registered feature match.
 - [x] **E.4 Changing the CRS [Adapter]**: rebuild the renderer when switching between EPSG:3857 and EPSG:3395. Preserve geographic center, zoom, bearing, and pitch and reload the document layers. A browser round trip checks the projected bounds and vector picking.
-- [ ] **E.5 GPU density heatmap (M) [Autark]**. Add interactive accumulation with radius, blur, weight, and gradient. The gallery's existing example builds a raster through `autk-db`.
-- [ ] **E.5 Host heatmap [Adapter]**. Translate JupyterGIS heatmap settings and verify a styled document through renderer switching before enabling the row in the chooser.
+- [x] **E.5 GPU density heatmap [Autark]**. `loadHeatmap` accumulates weighted point kernels on the GPU and colors their density in layer order. Configure CSS-pixel radius and blur, a source weight field, a gradient, and opacity. A Chrome WebGPU test checks pixels for each setting and verifies that overlapping weights add before the gradient is applied.
+- [x] **E.5 Host heatmap [Adapter]**. Apply one KDE pipeline to point data, with one optional companion vector style. Support field filters, layer zoom ranges, density ramps, and constant heatmap alpha. A Chrome test switches the earthquake example from OpenLayers, checks the rendered density and companion style, and updates the ramp in the shared document.
 - [x] **E.6 Point clustering [Autark]**: `PointClusterLayer` groups geographic points in screen space at the current view. Cluster counts use the label overlay and picks resolve to the original member features.
-- [ ] **E.6 Clustering performance [Autark]**. Avoid rebuilding the point layer on successive camera frames as cluster membership changes. Measure the updated behavior on a larger collection. [Review E3](critique-jupytergis.md#milestone-e)
-- [ ] **E.6 Host clustering [Adapter]**: connect the JupyterGIS cluster settings and Identify panel to native cluster membership.
+- [x] **E.6 Clustering performance [Autark]**. Regroup when the camera settles, with a short quiet-time fallback. A 10,000-point Chrome WebGPU test recorded one layer rebuild over 18 camera updates during a zoom flight. Selection follows original member indices as groups split and merge.
+- [x] **E.6 Host clustering [Adapter]**. Apply the document's cluster radius and constant circle styles to point and multipoint vector data. Identify shows original source attributes and highlights the picked members. A JupyterGIS Chrome test verifies the green chooser row, member Identify, and regrouping after a saved radius change.
+- [ ] **E.6 Authored cluster styles [Adapter]**. The current path uses built-in count labels. Data-driven or conditional styling of aggregated features needs semantics for cluster fields such as member count.
 
 ## Milestone F: formats and the remainder
 
@@ -475,14 +478,18 @@ Budget for document semantics, not only file parsing. The MapLibre capability ta
 - [x] **F.1 File-backed vector conversions [Adapter]**: shapefile, vector GeoPackage, and GeoParquet through the host loaders. GeoPackage uses the selected table and a geographic output projection. GeoParquet uses the document source's declared projection. Marker sources already work through B.6.
 - [x] **F.1 Flat polygon records [Adapter]**: load inline or file-backed records, resolve the geometry accessor, retain attributes and holes, and honor fill and outline flags.
 - [x] **F.1 STAC raster assets [Adapter]**: render one supported display image or GeoTIFF per item using the existing image and COG loaders. Relative asset URLs resolve through the item's self link.
-- [ ] **F.1 Feature stores [Adapter]**: vector tiles (D) plus an editable overlay (E.1). They track a baseline version across folds and visibly mark pending deletes. Test an edit, a pending delete, and a fold that refreshes the baseline before claiming parity.
+- [x] **F.1 OpenEO [Adapter]**. Render image and numeric TIFF tiles through the JupyterGIS OpenEO service loader and apply raster symbology. Identify reads the original TIFF bands from the loaded tile. Chrome verifies rendering, style changes, and Identify with a saved service URL fixture.
+- [x] **F.1 Raster GeoPackage [Adapter]**. Load document-relative files and remote archives through the host reader. Use the selected tile table or composite the archive's tables when no table is selected. Honor the source's interpolation setting when overzooming. Chrome verifies renderer switching and changing the selected table.
+- [x] **F.1 GeoJSON (Deck.gl) [Adapter]**. Use JupyterGIS's existing style compiler to translate point, line, and polygon colors and sizes. Apply authored elevations to native extrusions, with solid surfaces, wireframes, and Identify in flat map mode. Chrome verifies the chooser, saved styling, and switching from MapLibre to Autark.
+- [x] **F.1 Feature stores [Adapter]**. Render the versioned vector-tile baseline with the shared editable overlay. Initialize empty overlays when opening an existing store. A Chrome test adds and moves a feature, marks and restores a pending delete, switches between Autark and OpenLayers, and identifies the edited feature after the baseline version changes.
+- [ ] **F.1 Live fold verification**. The browser test reproduces the shared-document updates from the fold service and serves fixture tiles for both versions. Run the same workflow with PostGIS and TiPG to verify the database write and catalog refresh.
 - [x] **F.2 Parquet and GeoParquet in `autk-db` [Autark]**: `loadParquet` imports SQL columns or a GeoParquet vector layer through DuckDB. It reads geometry and CRS metadata, supports explicit overrides, and projects to the active workspace.
 - [x] **F.2 GeoParquet correctness [Autark]**. Import the selected geometry and omit other declared geometry and covering columns. Require a source CRS when an explicitly selected column has no metadata entry. Regression tests cover the default CRS, alternate geometry selection, and a projected column with a CRS override. [GeoParquet metadata](https://geoparquet.org/releases/v1.1.0/)
 - [ ] **F.3 Styled vector basemaps (L, doubtful)**: **Decide** whether to do this at all.
 
 ### Renderer chooser coverage
 
-On a linked SDK build, the chooser still shows unsupported entries for Heatmap (KDE), Point Clustering, Feature Store, OpenEO, raster GeoPackage, and GeoJSON (Deck.gl). Milestones E and F cover the first three. OpenEO, raster GeoPackage, and Deck.gl GeoJSON need explicit scope decisions under the plan's broader parity goal. A document may also contain unsupported parameters for a supported layer type. The chooser lists layers it would skip when switching, independently of the capability table.
+The linked SDK build shows green for all chooser rows in a flat map, including OpenEO and raster GeoPackage. The published rc.3 SDK still shows capability flags for that release. The chooser also lists any document layers it would skip because of their specific parameters.
 
 ## Compatibility register
 
@@ -517,15 +524,18 @@ Update this table in the same pull request as the change. Add a row when a chang
 | B.7 | Labels | Additive | ESM label rendering loads on demand | Lazy 2D overlay with collision checks | Verified locally |
 | C.1 | Custom `TileLayer` sources and optional error callbacks | Additive | Consumers reading `TileLayer.source` or observing tile load completion | Existing URL sources keep `source.urlTemplate` and `source.subdomains`. The new `rasterSource` getter exposes the full union. Terminal tile errors have a separate callback and retain the legacy `TileStore.onChange` count. | Verified locally |
 | C.6, C.7 | GPU raster band expressions, explicit stops, and COG streaming | Additive | Apps that opt into the new raster options | Use `loadTiles({ colorStyle })` for GPU band coloring. The whole-file raster path retains its palette behavior and honors explicit stops when supplied. | Verified locally |
+| F.1 | Raster tile texture filtering | Additive | Apps displaying tile images with sharp cell boundaries | Set the tile source's `sampling` option to `nearest`. The default is `linear`. | Used by the JupyterGIS raster GeoPackage adapter |
 | C.5, C.8, D.3 | Image overlays, hillshade, and streamed vector tiles | Additive | Existing layer order calls | Image overlays and hillshade use the imagery slot. Vector tiles use their geometry family slot. | Implemented locally |
-| E.5 | Heatmap layer type | Union widening | Consumers with an exhaustive switch over `LayerType` | Apply the union rule above | Open |
+| E.5 | GPU density heatmap | Additive | Hosts that opt into a density layer | Call `loadHeatmap`. The layer uses the existing point slot in the render order and keeps the public `LayerType` union intact. | Verified in Chrome WebGPU and JupyterGIS |
 | C.4, C.7, C.10, D.1, D.2 | Build profiles for archive and streaming sources | Additive | Apps that opt into advanced sources | ESM and CJS load readers lazily. One worker serves all vector tile layers. It bundles the SDK build's copy of `autk-core`, `proj4`, `earcut`, and `gl-matrix`, which can differ from the application's installed dependencies. Application-defined CRS registrations use the main thread. Lean UMD excludes the optional readers and worker. See the D.5 build sizes. | Verified locally |
 | A.1, A.10 | Autark loads when selected in JupyterGIS | Additive | JupyterGIS users choosing Autark or opening a document saved with it | The registration can load before the SDK. Selecting Autark resolves installed capabilities. The pinned rc.3 runtime opens XYZ and constant GeoJSON, and reports unsupported sources and styles. | Verified in linked and pinned builds |
 | E.1 | Geometry editor | Additive | Hosts that opt into drawing and vertex editing | Use `GeometryEditor` with geographic GeoJSON | Native and JupyterGIS workflows verified locally |
+| F.1 | Feature store baseline tiles | Additive | Hosts with a streamed baseline and editable overlay | Use `setVectorTileFeatureOverrides` for live edits and pending deletes. XYZ tile sources can opt into same-origin credentials. | Verified in Chrome WebGPU and JupyterGIS with versioned tile fixtures |
+| F.1 | Extruded GeoJSON styles | Additive | Hosts styling extruded polygons and JupyterGIS documents saved with Deck.gl GeoJSON | Building layers accept per-feature color and opacity. Existing building defaults apply when no feature style is set. | Verified in Chrome WebGPU and JupyterGIS |
 | F.2 | Parquet and GeoParquet import | Additive | Hosts importing Parquet into DuckDB | Use `loadParquet` and export spatial tables with `getLayer` | Verified locally |
 | E.3 | Standalone geometry highlight | Additive | Hosts highlighting a feature outside the layer tree | The overlay is temporary and independent of named selections, picking, and document layers. | Verified locally |
 | E.4 | Mercator CRS changes | Additive | JupyterGIS users switching between the supported projections | The host reloads the map in the selected projection and keeps its geographic view. | Verified locally |
-| E.6 | Point clusters | Additive | Map users grouping point datasets | Opt in with `PointClusterLayer` and resolve picks with `getMembers`. | Native API verified locally |
+| E.6 | Point clusters | Additive | Map users grouping point datasets | Use `PointClusterLayer` and resolve picks with `getMembers` or `getMemberIndices`. Use `setSelection` to retain source member highlighting across regrouping. | Verified in Chrome WebGPU and JupyterGIS |
 | E.2 | Flat-map clipping | Additive | Hosts that enable layer comparison | API bounds are normalized to the canvas and persist across resize. Terrain views use the full layer footprints. | Verified locally |
 | B.3 | Per-feature styles on replacement collections | Behavior change | Callers of `updateCollection` using feature-indexed style arrays | Supply `UpdateCollectionOptions.featureStyle` for the new feature order. Layer-level style and thematic configuration carry forward. | Verified locally |
 | C.5 | Image overlay registration and size checks | Behavior change | Images whose rows represent latitude or whose four corners form a skewed quadrilateral | Sample a geographic grid before reprojecting so the four corners stay exact and rows follow the source coordinates. Reject textures exceeding the GPU size limit with a layer error. | Verified locally |
@@ -597,6 +607,21 @@ After the antimeridian fix, `make verify` passed 1,953 Autark tests with three s
 
 The remaining performance, interoperability, and implementation questions are tracked in [critique-jupytergis.md](critique-jupytergis.md).
 
+### Documentation and gallery coverage
+
+The verification rule above asks for a gallery example for each user-visible feature. Only S05 (vector symbology), B04 (raster bands), B05 (GeoZarr), and D07 (vector tiles) exist so far. Every new API is in `autk-map/REFERENCE.md` and `autk-db/REFERENCE.md`, but the tutorials behind autarkjs.org do not mention them.
+
+- [ ] **Gallery: raster sources [Autark]**. One page with a source picker for WMS, COG streaming, PMTiles raster, hillshade, and image overlays.
+- [ ] **Gallery: map tools [Autark]**. The geometry editor, `setGeometryHighlight`, and layer swipe (`setLayerClips`).
+- [ ] **Gallery: point aggregation [Autark]**. `PointClusterLayer` and the GPU `loadHeatmap` side by side. Retitle or describe the existing `heatmap-vis` entry, which builds a raster through `autk-db`, so the two heatmaps are not confused.
+- [ ] **Gallery: camera and events [Autark]**. A small embedding demo with `flyTo`, `getBounds`, `queryFeatures`, `setNavigationEnabled`, and the `MapRuntimeEvent` events.
+- [ ] **Gallery: point markers [Autark]**. Markers from an `ImageBitmap`, unless they fit into the vector symbology page.
+- [ ] **Gallery: Parquet [Autark]**. Load a small GeoParquet file through `loadParquet` and draw it.
+- [ ] **Reference layout [Autark]**. Group `autk-map/REFERENCE.md` sections as camera and events, styling, raster sources, vector tiles, tools, and aggregation, followed by the API summary. Highlight and swipe currently sit before the summary and clustering and heatmap after it. Raster sources are split between "Custom raster sources" and "Raster layers".
+- [ ] **Tutorials [Autark]**. Update both tutorial copies with at least the camera API, the new raster formats, vector tiles, and Parquet. The two copies have diverged, and merging them is an open decision.
+  - [ ] `tutorial/` in this repository: `map.html` and `formats.html`.
+  - [ ] The standalone tutorial at `~/src/autark-tutorial` (`ctsilva/autark-tutorial`): `map.html`, `formats.html`, and `db.html`. It vendors the published 5.0.0-rc.3 packages, so update it after the 5.1.0 release, or vendor a local build. Run `npm run check` afterward.
+
 ## Open decisions
 
 - [x] **Release.** Decided 2026-12-05: milestone A goes into 5.1.0. Nothing here is held for 5.0.0.
@@ -616,6 +641,7 @@ The remaining performance, interoperability, and implementation questions are tr
 - [x] **Dependency** for clustering (E.6). Use the existing point and label layers with a screen-space grid.
 - [x] **CRS changes** (E.4). Rebuild the adapter for the two supported Mercator projections.
 - [ ] **Styled vector basemaps** (F.3).
+- [ ] **One tutorial.** Whether to merge `tutorial/` in this repository with the standalone `ctsilva/autark-tutorial`. To be settled with Marcos. Until then, both are updated.
 - [x] **Autark development branch.** Autark implementation work uses `jupytergis`.
 
 ## Beyond the renderer

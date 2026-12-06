@@ -4,10 +4,7 @@ This review covers Autark's `jupytergis` branch and the JupyterGIS fork's `autar
 
 ## What to address next
 
-First, from the second code review (below):
-
-- Decide R1. An existing app that sets `opacity: 0` can no longer pick the layer.
-- Fix E3, where clusters rebuild the whole layer on almost every zoom frame.
+Decide R1. An existing app that sets `opacity: 0` can no longer pick the layer.
 
 The local profiles put COG requests and decoding first, followed by sharing vector tile fetches across geometry layers. Measure those changes before restructuring shared GPU pipelines.
 
@@ -111,9 +108,7 @@ E.5 (heatmap) was not reviewed because it was still being written. Items marked 
 | # | Finding | Where | Category | Sev |
 | --- | --- | --- | --- | --- |
 | E2 | **A double-click adds a duplicate vertex** [Verified]. The vertex is skipped only if it is bit-identical to the last one, then `dblclick` finishes the shape. Lines and polygons end with a zero-length edge, and Point mode emits two `draw` events. `RegionDrawer` already uses a 4 px tolerance. | `geometry-editor.ts:215-216` | correctness | Med |
-| E3 | **Every change in cluster membership rebuilds the whole layer** [Verified]. Each change calls `updateCollection`, which brings new buffers and pipelines, a label update, and DOM refreshes of the legend and layer list. Wheel zoom, `flyTo` and pitched pans change membership almost every frame. Re-cluster at quantized zoom steps or on `VIEW_SETTLED`, and update styles in place. | `point-cluster-layer.ts:106-118`; `map.ts:1201-1248` | efficiency | High |
-| E4 | **Clustering and snapping project each point on every update.** Each `lonLatToScreen` call does a layout read (`getBoundingClientRect`) and a proj4 call. With 100,000 points that means 100,000 of each per frame. The editor's snapping does the same on each pointer move. Project once when the data is set, then use the view-projection matrix per frame. | `point-cluster-layer.ts:125-128`; `geometry-editor.ts:146-152` | efficiency | Med |
-| E5 | **Re-clustering drops the cluster selection without an event.** A cluster's feature `id` is its first member's index, so after regrouping the same id names a different cluster. Map the selection by member, or emit a cleared event and document that IDs last only until the next re-cluster. | `point-cluster-layer.ts:115, 171` | correctness | Med |
+| E4 | **Clustering and snapping project each point individually.** Clustering now runs after the camera settles. Each regroup still reads canvas layout and calls proj4 per source point. The editor does the same for snap targets on each pointer move. Cache projected coordinates and reuse the canvas bounds during each update. | `point-cluster-layer.ts` (`groups`), `geometry-editor.ts` (`closest`) | efficiency | Med |
 | E6 | **The drawing half of `GeometryEditor` duplicates `RegionDrawer`'s polygon tool.** Both have an SVG overlay, wheel forwarding, closing on the first vertex, Enter and Escape handling, and screen-to-geographic conversion. They have already drifted apart: the editor lacks the double-click tolerance (E2), terrain edge subdivision (its preview cuts through hills), and the editable-target guard. With both active, `RegionDrawer`'s document-level Escape also cancels the editor's draft. Extract a shared base, or build `RegionDrawer`'s polygon tool on the editor. | `geometry-editor.ts:43-70, 254-261` vs `region-drawer.ts:98-125, 333-353` | duplication | Med |
 | E7 | **The editor rebuilds every handle element** on each view change and pointer move. It also removes the handle under the pointer. Reuse the elements, and coalesce redraws per frame as `RegionDrawer` does. | `geometry-editor.ts:281-299` | efficiency | Low-Med |
 | E8 | **The map can't be panned while a drawing tool is active,** so a shape can't be drawn past the edge of the view. | `geometry-editor.ts:135, 208` | UX | Low-Med |
@@ -127,6 +122,17 @@ Lower-severity items:
 - The conversion from normalized clip to pixels is written three times.
 
 PLAN.md decided on a screen grid for clustering, so a library such as supercluster was not considered. The grid search is O(n·k), and centroids are computed safely across the antimeridian.
+
+**E.5 heatmap and E.6 cluster follow-up (2026-12-06).** The new code passes Autark `make verify` (1,955 tests), all 20 GPU suites, and the JupyterGIS typecheck and Jest suite (289 tests). The heatmap is a separate layer class registered as `typeLayer: 'points'`, so the public `LayerType` union is unchanged. Remaining items:
+
+| # | Finding | Where | Sev |
+| --- | --- | --- | --- |
+| H1 | **Style APIs treat a heatmap as a vector or sprite layer.** `updateThematic` casts any `'points'` layer to `VectorLayer \| SpriteLayer` [Verified], and `updateColorMap` takes the vector path for anything that isn't a raster or vector tile layer. Called with a heatmap ID, they fail with an unrelated error. Reject heatmap layers with a clear message. | `map.ts:1537, 1898` | Low-Med |
+| H2 | **The density pass is re-encoded on every frame.** `prepareRender` clears the density texture and redraws every point kernel even when the camera, the viewport and the data are unchanged, for example on frames caused by hover or tile progress. The cost grows with the number of points. Skip accumulation when the view-projection matrix and size are unchanged. | `layer-heatmap.ts` (`prepareRender`) | Low-Med |
+| H3 | **Weights are not coerced like other numeric fields.** A numeric string, or a missing or non-numeric weight, gets the full weight of 1. Feature scales now parse numeric strings (Q4). Use the same rule, and decide whether a missing weight should count as 0 or 1. | `layer-heatmap.ts` constructor | Low |
+| C1 | **`pointSize` and `clusterSize` are not validated.** NaN or a negative value goes straight into the per-feature size buffer. | `point-cluster-layer.ts` constructor | Low |
+
+By design, clusters keep their grouping during a zoom flight and regroup only after the view settles, or after 120 ms without a view change.
 
 ### F.2 `loadParquet`
 
@@ -143,9 +149,23 @@ Two more small items:
 
 A URL input still lacks an integration test.
 
+## Third review: F.1 and the remaining chooser entries (2026-12-06)
+
+This review covers feature stores, GeoJSON (Deck.gl), raster GeoPackage, and openEO. Autark passes `make verify` (1,955 tests, 3 skipped) and all 20 GPU suites. JupyterGIS passes the typecheck, Jest (289 tests), `oxlint`, and `oxfmt --check`. The new browser specs were not rerun in this review. The shared JupyterGIS fixes are committed separately from the adapter, so they can go upstream on their own. The translations match the existing renderers: Deck.gl units and the 1,000 m default elevation, OpenLayers' GeoPackage zoom handling, and MapLibre's openEO band coloring.
+
+| # | Finding | Where | Sev |
+| --- | --- | --- | --- |
+| T3 | **openEO colors pixels on the CPU.** The adapter runs the compiled color function per pixel on the main thread, as MapLibre does, then passes raw bands for Identify. Autark's GPU `colorStyle` could shade the bands instead. PNG tiles are also read back to compute bands for every tile. | `openEO.ts` | Low-Med |
+| T4 | **The Python and TypeScript models handle feature store overlays differently.** `fromJSON` in TypeScript clears every overlay, while the Python `set()` keeps existing overlays and only creates missing ones. Confirm that both match the intended lifetime of an overlay across reloads. | `model.ts`, `jgis_ydoc.py` | Low-Med |
+| T5 | **`setVectorTileFeatureOverrides` ignores unknown IDs.** Other layer methods throw for a missing layer. A typo silently does nothing. | `map.ts` | Low |
+| T6 | **Two static capability flags join the public API.** `supportsBuildingFeatureStyle` and `supportsRasterTileSampling` exist only for feature detection by hosts. Decide whether that is the pattern for 5.1.0, and list them in the compatibility register. | `map.ts`, `REFERENCE.md` | Low |
+
+Each overlay change rebuilds the overlay layer and restyles every baseline tile. That is acceptable within the overlay's soft limit. Live folding against PostGIS and TiPG is still unverified, as PLAN.md records.
+
 ## Milestones E and F
 
-- **E.5, density heatmaps.** Implement GPU kernel accumulation and gradient mapping. Verify radius, blur, and weights on a known fixture before profiling a larger dataset.
-- **E.6, cluster integration.** The native layer can resolve picked symbols to source features. Wire document settings and member Identify into JupyterGIS, then measure camera updates with a larger point collection.
-- **F.1, editable feature stores.** Verify the baseline, pending deletes, and folds before enabling this source. Polygon record support covers flat geometry, and STAC renders one supported raster asset per item. Broader parity would include extruded polygon records and STAC items with several display assets.
+- **E.5, density heatmap scaling.** Chrome readback verifies weights, radius, blur, and ramps. Profile large point collections and high-resolution canvases to measure how point count, kernel size, and density texture size affect frame time.
+- **E.6, cluster styling.** JupyterGIS applies the document radius and constant circle styles and exposes cluster members in Identify. Conditional styles, data-driven mappings, and authored cluster labels still need support for aggregate fields.
+- **F.1, live feature store folds.** The adapter was verified with versioned tile fixtures and simulated fold notifications. The Python service clears the shared overlay before writing its snapshot to PostGIS. A failed write currently logs the error without restoring those edits. Verify live folds and failure recovery before release.
+- **F.1, other formats.** Polygon record support covers flat geometry, and STAC renders one supported raster asset per item. Broader parity would include extruded polygon records and STAC items with several display assets.
 - **F.3, styled vector basemaps.** Decide whether these are in scope once pipeline reuse and shared tile decoding have been measured.

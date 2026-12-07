@@ -34,9 +34,10 @@ export interface TileEntry<T> {
 
 /**
  * Why an entry left the cache: `pressure` when the cache needed room, `removed`
- * when the caller deleted or cleared it (for example at teardown).
+ * when the caller deleted or cleared it (for example at teardown), `replaced`
+ * when {@link TileCache.replaceReady} gave the entry a new value.
  */
-export type TileEvictionReason = 'pressure' | 'removed';
+export type TileEvictionReason = 'pressure' | 'removed' | 'replaced';
 
 /** Callback run for an entry that leaves the cache while holding a value. */
 export type TileEvictionHandler<T> = (entry: TileEntry<T>, reason: TileEvictionReason) => void;
@@ -222,6 +223,42 @@ export class TileCache<T> {
         this.entries.delete(key);
         this.release(entry, 'removed');
         return true;
+    }
+
+    /**
+     * Replaces the value of every ready entry, for example to rebuild GPU resources from data each value keeps.
+     * The old value goes to the eviction handler with reason `replaced`. When `replace` returns `undefined` the
+     * entry is removed instead (reason `removed`), so the tile loads again when it is next wanted.
+     *
+     * @param replace - Builds the new value from the old one.
+     * Returning the old value keeps it as it is.
+     *
+     * @returns How many entries now hold a new value.
+     */
+    replaceReady(replace: (value: T, entry: TileEntry<T>) => T | undefined): number {
+        let replaced = 0;
+        for (const [key, entry] of [...this.entries]) {
+            if (entry.state !== 'ready') continue;
+            const old = entry.value!;
+            let next: T | undefined;
+            try {
+                next = replace(old, entry);
+            } catch {
+                next = undefined;
+            }
+            if (next === old) continue;
+            if (next === undefined) {
+                this.entries.delete(key);
+                this.release(entry, 'removed');
+                continue;
+            }
+            this.bytes += this.sizeOf(next) - this.sizeOf(old);
+            entry.value = next;
+            this.onEvict?.({ ...entry, value: old }, 'replaced');
+            replaced++;
+        }
+        this.evictOverflow();
+        return replaced;
     }
 
     /** Removes every entry, running the eviction handler for those holding a value. */

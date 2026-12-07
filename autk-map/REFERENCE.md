@@ -277,7 +277,7 @@ Geographic EPSG:4326 COG and GeoZarr grids can use 0–360° longitude. Tile cov
 
 COG, GeoZarr, PMTiles, and MVT readers load on demand in ESM and CommonJS. The UMD build omits these readers and the vector tile worker. Use `ADVANCED_TILE_SOURCES` to check the build's capability. A single-file ESM bundle that does not need these readers can use the Vite define `'globalThis.__AUTK_DISABLE_ADVANCED_TILE_SOURCES__': 'true'` to exclude them at build time.
 
-To shade numeric bands on the GPU, pass `colorStyle` to `loadTiles`. The style takes a band expression, explicit color stops, optional gamma, and nearest or linear sampling. Band indices start at zero. The expression `['-', ['band', 1], ['band', 0]]` subtracts the first band from the second. Sampling returns original values even while the map displays derived colors.
+To shade numeric bands on the GPU, pass `colorStyle` to `loadTiles`. The style takes a band expression, explicit color stops, optional gamma, and nearest or linear sampling. Band indices start at zero. The expression `['-', ['band', 1], ['band', 0]]` subtracts the first band from the second. Sampling returns original values even while the map displays derived colors. `map.setRasterColorStyle(id, style)` replaces the style of a loaded layer without requesting tiles again: each tile keeps its original bands, so only the bands the new expression reads are uploaded. Use it to switch the variable shown from a multi-band source, or to step through bands that hold successive times. An invalid style throws and leaves the layer as it was.
 
 Use `await map.loadImage(id, { url, coordinates })` to place one image at four WGS 84 corners. Supply the corners clockwise, starting at the upper left. Set the view first on an empty map.
 
@@ -474,6 +474,7 @@ Radius and blur are in CSS pixels. Weights accept numeric values and numeric str
 * `loadMesh(id, params)`: Loads prebuilt mesh geometry directly.
 * `loadTiles(id, params)`: Loads a tile basemap from a URL template or a preset (`TILE_SOURCES`).
 * `identifyRasterTile(id, x, y, signal?)`: Reads original numeric samples at a canvas position. Sources can provide a native-resolution reader.
+* `setRasterColorStyle(id, style)`: Recolors a tile layer loaded with a `colorStyle`, from the bands its tiles already hold.
 * `loadVectorTiles(id, options)` and `queryVectorTileFeatures(x, y, options)`: Load streamed vector geometry and query visible tile features.
 * `getTileStats(id)`, `renderStats`: Read-only statistics of a tile layer and of rendered frames; neither triggers rendering.
 * `MapRuntimeEvent.TILE_PROGRESS` reports current visible imagery coverage by layer. `MapRuntimeEvent.LAYER_ERROR` reports tile fetch or upload failures, including the layer ID and failure message. `MapRuntimeEvent.RENDER` fires after a scene frame is submitted.

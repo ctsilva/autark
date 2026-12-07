@@ -109,6 +109,7 @@ import type { FrameStatsSnapshot } from './frame-stats';
 import { TileLayer } from './layer-tiles';
 import type { LabelOverlay, LabelRenderState } from './label-overlay';
 import type { TileLayerStats } from './layer-tiles';
+import type { RasterColorStyle } from './raster-color-style';
 import type { RasterTileSource } from './tile-source';
 import type { RasterTileSample } from './raster-tile-samples';
 import { VectorTileLayer } from './layer-vector-tiles';
@@ -1460,6 +1461,28 @@ export class AutkMap {
 
         this._ui.refreshLayerList();
         this.refreshAttribution();
+        this.requestRender();
+    }
+
+    /**
+     * Recolors a raster tile layer with a new band expression and color map, without loading its tiles again.
+     *
+     * Loaded tiles keep their original bands, so switching between bands, expressions or color maps only
+     * re-uploads what the new expression reads and recompiles the shader. Use it to switch the variable shown
+     * from a multi-band source, or to step through bands that hold successive times.
+     *
+     * @param id ID of a layer loaded with {@link AutkMap.loadTiles} and a `colorStyle`.
+     * @param style The new expression, color map and sampling.
+     * @throws If there is no tile layer with that id, it was loaded without a `colorStyle`, or the style is invalid.
+     *   The layer then keeps its current style.
+     * @example
+     * map.loadTiles('flood', { source: cog, colorStyle: depthStyle });
+     * map.setRasterColorStyle('flood', { expression: ['band', 1], colorMap: velocityColors });
+     */
+    setRasterColorStyle(id: string, style: RasterColorStyle): void {
+        const layer = this._layerManager.searchByLayerId(id);
+        if (!(layer instanceof TileLayer)) throw new Error(`Layer "${id}" is not a tile layer.`);
+        layer.setColorStyle(style);
         this.requestRender();
     }
 

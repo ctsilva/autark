@@ -115,6 +115,26 @@ export async function runWebGpuCases() {
         assert(sample?.values[0] === 0.25 && sample.values[1] === 0, 'Identify must return original values before color treatment.');
         checks.push('raw texture upload, band math, gamma, stops, no-data, and Identify');
 
+        const bandLayer = map.layerManager.searchByLayerId('bands') as TileLayer;
+        const requests = bandLayer.stats.requests;
+        device.pushErrorScope('validation');
+        map.setRasterColorStyle('bands', { expression: ['band', 1], sampling: 'nearest',
+            colorMap: { interpolation: 'step', fallback: '#000', stops: [{ value: 0, color: '#0f0' }, { value: 0.5, color: '#fff' }] } });
+        bandLayer.prepareRender(map.camera);
+        const recolored = await readPixels('bands');
+        const recolorValidation = await device.popErrorScope();
+        if (recolorValidation) throw new Error(recolorValidation.message);
+        near(recolored, 32, 32, [0, 255, 0, 255], 'recolored lower step');
+        near(recolored, 32, 96, [255, 255, 255, 255], 'recolored upper step');
+        near(recolored, 96, 96, [0, 255, 0, 255], 'recolored other band');
+        assert(bandLayer.stats.requests === requests, 'Recoloring must not request tiles again.');
+        assert(map.sampleRasterTile('bands', 32, 32)?.values[0] === 0.25, 'Identify must still read the original bands after recoloring.');
+        let refused = false;
+        try { map.setRasterColorStyle('bands', { expression: ['band', 9], colorMap: { stops: [] } } as never); }
+        catch { refused = true; }
+        assert(refused && (await readPixels('bands'))[(32 * 128 + 32) * 4 + 3] === 255, 'An invalid style must leave the layer drawing.');
+        checks.push('setRasterColorStyle recolors loaded tiles without requests');
+
         const solid = new OffscreenCanvas(4, 4);
         const ctx = solid.getContext('2d')!;
         ctx.fillStyle = 'lime';

@@ -109,6 +109,7 @@ export class TileStore<T> {
     private cacheReuses = 0;
     private evictions = 0;
     private destroyed = false;
+    private readonly onChange?: () => void;
 
     /**
      * Creates a store.
@@ -118,6 +119,7 @@ export class TileStore<T> {
     constructor(options: TileStoreOptions<T>) {
         this.source = options.source;
         this.sourceId = tileSourceId(options.source);
+        this.onChange = options.onChange;
         this.now = options.now ?? Date.now;
         this.preloadAncestors = Math.max(0, Math.floor(options.preloadAncestors ?? DEFAULT_PRELOAD_ANCESTORS));
         this.retryCooldownMs = Math.max(0, options.retryCooldownMs ?? DEFAULT_RETRY_COOLDOWN_MS);
@@ -305,6 +307,16 @@ export class TileStore<T> {
         }
         this.loader.retainOnly(keep);
         this.loader.requestAll(requests);
+    }
+
+    /**
+     * Rebuilds every loaded value in place, without a request: see {@link TileCache.replaceReady}.
+     * A tile whose value cannot be rebuilt (`replace` returns `undefined` or throws) is dropped and loads again.
+     */
+    replaceReady(replace: (value: T, tile: TileIndex) => T | undefined): number {
+        const replaced = this.cache.replaceReady((value, entry) => replace(value, entry.tile));
+        this.onChange?.();
+        return replaced;
     }
 
     /** Cancels all loading and releases every held value. The store cannot be used afterwards. */

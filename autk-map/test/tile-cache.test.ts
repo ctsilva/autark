@@ -216,3 +216,37 @@ describe('TileCache statistics and eviction reasons', () => {
     expect(reasons).toEqual([['a', 'pressure'], ['b', 'removed'], ['c', 'removed']]);
   });
 });
+
+describe('TileCache replaceReady', () => {
+  it('swaps ready values in place, releases the old ones and keeps the byte count', () => {
+    const released: Array<[string | undefined, string]> = [];
+    const cache = new TileCache<string>(8, (entry, reason) => released.push([entry.value, reason]), { sizeOf: value => value.length });
+    ready(cache, 'a', 'aa');
+    ready(cache, 'b', 'bbbb');
+    cache.startLoading('c', tile(2));
+    const entryA = cache.peek('a')!;
+    expect(cache.replaceReady(value => value + '!')).toBe(2);
+    expect(entryA.value).toBe('aa!');
+    expect(cache.peek('b')?.value).toBe('bbbb!');
+    expect(cache.peek('c')?.state).toBe('loading');
+    expect(cache.bytes).toBe(8);
+    expect(released).toEqual([['aa', 'replaced'], ['bbbb', 'replaced']]);
+  });
+
+  it('keeps a value returned unchanged and drops one that cannot be rebuilt', () => {
+    const released: Array<[string | undefined, string]> = [];
+    const cache = new TileCache<string>(8, (entry, reason) => released.push([entry.value, reason]), { sizeOf: value => value.length });
+    ready(cache, 'keep');
+    ready(cache, 'drop');
+    ready(cache, 'throw');
+    expect(cache.replaceReady(value => {
+      if (value === 'throw') throw new Error('no data');
+      return value === 'keep' ? value : undefined;
+    })).toBe(0);
+    expect(cache.peek('keep')?.value).toBe('keep');
+    expect(cache.peek('drop')).toBeUndefined();
+    expect(cache.peek('throw')).toBeUndefined();
+    expect(cache.bytes).toBe(4);
+    expect(released).toEqual([['drop', 'removed'], ['throw', 'removed']]);
+  });
+});

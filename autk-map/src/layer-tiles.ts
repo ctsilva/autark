@@ -108,6 +108,8 @@ const NO_SELECTION: SelectionSummary = { zoom: null, wantedZoom: null, selected:
 
 interface LoadedTileTexture extends TileTexture {
     raw?: LocatedTileSamples;
+    /** The color program a band texture was built for; a tile that finished loading across a style change differs. */
+    program?: RasterColorProgram;
 }
 
 const EMPTY_FRAME: TileFrame<TileTexture> = {
@@ -123,7 +125,7 @@ export class TileLayer<Source extends RasterTileSource = TileSource> extends Lay
     private readonly _crs: string;
     private readonly _options: TileLayerOptions<Source>;
     private readonly _getOrigin: () => readonly number[] | undefined;
-    private readonly _colorProgram?: RasterColorProgram;
+    private _colorProgram?: RasterColorProgram;
     private readonly _identifyLifetime = new AbortController();
 
     private _pipeline: PipelineTiles | null = null;
@@ -240,6 +242,15 @@ export class TileLayer<Source extends RasterTileSource = TileSource> extends Lay
         this._renderer = renderer;
         this._pipeline = pipeline;
         pipeline.build(this);
+        // Read the pipeline and color program when a tile arrives, not when the store is made:
+        // setColorStyle replaces both.
+        const bandTexture = (tile: TileIndex, raw: LocatedTileSamples) => {
+            const current = this._pipeline;
+            if (!current || !this._colorProgram) throw new Error('Tile layer was destroyed.');
+            const program = this._colorProgram;
+            const bands = rasterBandsForGpu(tile, raw, program.bands);
+            return { ...current.createBandTexture(bands, raw.width, raw.height), raw, program };
+        };
 
         this._store = new TileStore<LoadedTileTexture>({
             source: this._source,
@@ -250,9 +261,7 @@ export class TileLayer<Source extends RasterTileSource = TileSource> extends Lay
                     const samples = await this._source.loadRawTile(tile.z, tile.x, tile.y, signal);
                     signal.throwIfAborted();
                     if (!samples) return null;
-                    const raw = locateTileSamples(tile, samples);
-                    const bands = rasterBandsForGpu(tile, raw, this._colorProgram.bands);
-                    return { ...pipeline.createBandTexture(bands, raw.width, raw.height), raw };
+                    return bandTexture(tile, locateTileSamples(tile, samples));
                 }
                 const result = 'loadTile' in this._source
                     ? await this._source.loadTile(tile.z, tile.x, tile.y, signal)
@@ -263,16 +272,13 @@ export class TileLayer<Source extends RasterTileSource = TileSource> extends Lay
                     // A tile cancelled while it downloaded must not cost a texture.
                     signal.throwIfAborted();
                     const raw = 'image' in result && result.raw ? locateTileSamples(tile, result.raw) : undefined;
-                    if (raw && this._colorProgram) {
-                        const bands = rasterBandsForGpu(tile, raw, this._colorProgram.bands);
-                        return { ...pipeline.createBandTexture(bands, raw.width, raw.height), raw };
-                    }
+                    if (raw && this._colorProgram) return bandTexture(tile, raw);
                     if (this._source.theme && this._source.theme !== 'original') {
                         const themed = applyTileTheme(bitmap, this._source.theme);
                         bitmap.close();
                         bitmap = themed;
                     }
-                    return { ...pipeline.createTileTexture(bitmap), raw };
+                    return { ...this._pipeline!.createTileTexture(bitmap), raw };
                 } finally {
                     bitmap.close();
                 }
@@ -290,6 +296,53 @@ export class TileLayer<Source extends RasterTileSource = TileSource> extends Lay
                 }
                 this._onError?.(message, permanent);
             },
+        });
+    }
+
+    /**
+     * Recolors the layer with a new band expression and color map, without loading tiles again.
+     *
+     * Each loaded tile keeps its original bands, so the bands the new expression reads are uploaded from
+     * memory; a tile that kept no bands is dropped and loads again. The layer must have been created with a
+     * `colorStyle` (its tiles are then loaded with their raw bands).
+     *
+     * @param style - The new expression, color map and sampling.
+     * @throws If the layer has no color style, or the style is invalid; the layer keeps its current style.
+     */
+    setColorStyle(style: RasterColorStyle): void {
+        if (!this._colorProgram) throw new Error(`Tile layer '${this._layerInfo.id}' was not loaded with a colorStyle.`);
+        const program = compileRasterColorStyle(style);
+        const renderer = this._renderer;
+        if (!renderer || !this._pipeline) {
+            this._colorProgram = program;
+            return;
+        }
+        const pipeline = new PipelineTiles(renderer, program, this._source.sampling);
+        try { pipeline.build(this); }
+        catch (error) { pipeline.destroy(); throw error; }
+        // Nothing may draw with the old textures once they are released below.
+        this._frame = this._underlayFrame = EMPTY_FRAME;
+        this._sampleTiles = [];
+        const old = this._pipeline;
+        this._pipeline = pipeline;
+        this._colorProgram = program;
+        this._underlayPipeline?.destroy();
+        this._underlayPipeline = null;
+        this.rebuildBandTextures();
+        old.destroy();
+        this.makeLayerDataDirty();
+    }
+
+    /** Rebuilds the band textures made for an older color program from the bands each tile kept. */
+    private rebuildBandTextures(): void {
+        const pipeline = this._pipeline;
+        const program = this._colorProgram;
+        if (!pipeline || !program) return;
+        this._store?.replaceReady((value, tile) => {
+            if (value.program === program) return value;
+            if (!value.raw) return undefined;
+            const bands = rasterBandsForGpu(tile, value.raw, program.bands);
+            return { ...pipeline.createBandTexture(bands, value.raw.width, value.raw.height), raw: value.raw, program };
         });
     }
 
@@ -347,14 +400,26 @@ export class TileLayer<Source extends RasterTileSource = TileSource> extends Lay
         const items = new Map<string, FrameTile<LoadedTileTexture>>();
         let ready = 0;
         let fallbackCount = 0;
+        const program = this._colorProgram;
+        let rebuilt = false;
+        const current = (value: LoadedTileTexture | undefined) => {
+            if (!value?.program || value.program === program || rebuilt) return;
+            rebuilt = true;
+            this.rebuildBandTextures();
+        };
         for (const [key, tile] of wanted) {
             const entry = store.get(tile);
+            current(entry?.value); // rebuilds in place: `entry` stays valid, or loses its value if it had to be dropped
             if (entry?.state === 'ready' && entry.value) {
                 items.set(key, { tile, ref: entry.value });
                 ready++;
                 continue;
             }
-            const fallback = store.fallbackFor(tile);
+            let fallback = store.fallbackFor(tile);
+            if (fallback?.entry.value?.program && fallback.entry.value.program !== program && !rebuilt) {
+                current(fallback.entry.value);
+                fallback = store.fallbackFor(tile);
+            }
             if (fallback?.entry.value) {
                 items.set(key, { tile, ref: fallback.entry.value, levels: fallback.levels });
                 fallbackCount++;

@@ -1,5 +1,8 @@
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type ViteDevServer, defineConfig } from 'vite';
+import { type Plugin, type ViteDevServer, defineConfig } from 'vite';
 
 export function pluginWatchNodeModules(modules: string[]) {
   const pattern = `/node_modules\\/(?!${modules.join('|')}).*/`;
@@ -14,10 +17,43 @@ export function pluginWatchNodeModules(modules: string[]) {
   };
 }
 
+// autk-db loads DuckDB's worker and wasm from beside its own module. Vite does not
+// see those URLs (they are built at run time), so copy them next to the built chunks.
+const DUCKDB_ASSETS = [
+  'duckdb-mvp.wasm',
+  'duckdb-browser-mvp.worker.js',
+  'duckdb-eh.wasm',
+  'duckdb-browser-eh.worker.js',
+];
+
+export function pluginDuckDbAssets(): Plugin {
+  let assetsDir = 'assets';
+  return {
+    name: 'autk-duckdb-assets',
+    apply: 'build',
+    configResolved(config) {
+      assetsDir = config.build.assetsDir;
+    },
+    generateBundle() {
+      const dist = dirname(createRequire(import.meta.url).resolve('@urban-toolkit/autk-db'));
+      for (const file of DUCKDB_ASSETS) {
+        this.emitFile({
+          type: 'asset',
+          fileName: `${assetsDir}/${file}`,
+          source: readFileSync(join(dist, file)),
+        });
+      }
+    },
+  };
+}
+
 export default defineConfig({
   build: {
     rolldownOptions: {
       output: {
+        // Shared dependency chunks import one another; keep module order so that
+        // d3-geo's top-level code does not run before d3-array defines Adder.
+        strictExecutionOrder: true,
         codeSplitting: {
           groups: [{
             name: 'dependencies',
@@ -38,6 +74,7 @@ export default defineConfig({
     },
   },
   plugins: [
+    pluginDuckDbAssets(),
     pluginWatchNodeModules([
       '@urban-toolkit/autk-core',
       '@urban-toolkit/autk-map',

@@ -279,24 +279,31 @@ export class LoadOsmLayerUseCase {
     relationWhere = `map_extract(tags, '__autk_layer')[1] = ${quoteSqlLiteral(layer)}`,
   ): Promise<{ records: RelationAreaRecord[]; skipped: number }> {
     const qualifiedInputTableName = qualifySqlTable(workspace, inputTableName);
+    const relationFilter = `kind = 'relation' AND ${relationWhere}
+          ${layer === 'buildings' ? "AND COALESCE(map_extract(tags, 'type')[1], '') <> 'building'" : ''}`;
     const relations = (await this.conn.query(`
       SELECT id, refs, ref_roles, ref_types, CAST(tags AS JSON) AS tags_json
         FROM ${qualifiedInputTableName}
-        WHERE kind = 'relation' AND ${relationWhere}
-          ${layer === 'buildings' ? "AND COALESCE(map_extract(tags, 'type')[1], '') <> 'building'" : ''};
+        WHERE ${relationFilter};
     `)).toArray() as unknown as RelationRow[];
 
     if (relations.length === 0) return { records: [], skipped: 0 };
 
-    const ways = (await this.conn.query(`
-      SELECT id, refs
-      FROM ${qualifiedInputTableName}
-      WHERE kind = 'way';
-    `)).toArray() as unknown as WayRow[];
+    // Only the member ways of the selected relations and their nodes are needed to build rings;
+    // reading every way and node of the OSM table into JavaScript dominated this step on city extracts.
+    const memberWays = `
+      SELECT w.id, w.refs
+      FROM ${qualifiedInputTableName} w
+      WHERE w.kind = 'way' AND w.id IN (
+        SELECT member.ref FROM (
+          SELECT UNNEST(refs) AS ref, UNNEST(ref_types) AS ref_type FROM ${qualifiedInputTableName} WHERE ${relationFilter}
+        ) member WHERE member.ref_type = 'way'
+      )`;
+    const ways = (await this.conn.query(`${memberWays};`)).toArray() as unknown as WayRow[];
     const nodes = (await this.conn.query(`
       SELECT id, lat, lon
       FROM ${qualifiedInputTableName}
-      WHERE kind = 'node';
+      WHERE kind = 'node' AND id IN (SELECT UNNEST(refs) FROM (${memberWays}));
     `)).toArray() as unknown as NodeRow[];
 
     const refsByWayId = new Map<number, number[]>();

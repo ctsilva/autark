@@ -22,14 +22,16 @@ export const SELECT_ORPHAN_OUTLINE_OWNERS_QUERY = (
   ), orphans AS (
     SELECT json_extract_string(value, '$') id
     FROM json_each(${quoteSqlLiteral(JSON.stringify(orphanIds))}::JSON)
+  ), parts AS (
+    SELECT p.id, p.geometry FROM ${qualifiedTableName} p JOIN orphans a ON a.id = CAST(p.id AS VARCHAR)
+  ), boundaries AS (
+    -- Join only the selected parts and outlines on ST_Covers; a cross join over the whole table is far slower on city extracts.
+    SELECT o.relation_id, b.geometry FROM ${qualifiedTableName} b JOIN outlines o ON o.id = CAST(b.id AS VARCHAR)
   )
-  SELECT DISTINCT CAST(p.id AS VARCHAR) id, o.relation_id
-  FROM ${qualifiedTableName} p
-  JOIN orphans a ON a.id = CAST(p.id AS VARCHAR)
-  CROSS JOIN outlines o
-  JOIN ${qualifiedTableName} boundary ON o.id = CAST(boundary.id AS VARCHAR)
-  WHERE ST_Covers(boundary.geometry, p.geometry)
-  ORDER BY p.id, o.relation_id
+  SELECT DISTINCT CAST(p.id AS VARCHAR) id, b.relation_id
+  FROM parts p
+  JOIN boundaries b ON ST_Covers(b.geometry, p.geometry)
+  ORDER BY p.id, b.relation_id
 `;
 
 /**

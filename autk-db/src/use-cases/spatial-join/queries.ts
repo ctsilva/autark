@@ -31,6 +31,9 @@ interface Params {
 /** CTE alias used when the NEAR predicate pre-filters join candidates. */
 const NEAR_CTE_ALIAS = 'csv_candidates';
 
+/** CTE holding one aggregated `sjoin` object per root key. */
+const SJOIN_AGGREGATES_CTE = 'autk_sjoin_aggregates';
+
 /** Keep the table key for a single count or a row count, and qualify multiple named counts. */
 export function countResultKeys(table: string, columns: string[]): Map<string, string> {
   const distinct = new Set(columns);
@@ -67,7 +70,7 @@ export const SPATIAL_JOIN_QUERY = (params: Params) => {
     name: isNear && !params.rasterCandidates ? NEAR_CTE_ALIAS : 'autk_join_feature',
   };
 
-  const selectString = getSelectString({
+  const sjoinExpression = getSjoinExpression({
     tableRoot: effectiveRootTable,
     tableJoin: effectiveJoinTable,
     tableJoinNameForKeys: params.tableJoin.name,
@@ -96,7 +99,7 @@ export const SPATIAL_JOIN_QUERY = (params: Params) => {
   const rootCte = `autk_root_features AS (
     SELECT *, ROW_NUMBER() OVER () AS ${quoteIdentifier(rootKey)} FROM ${qualifiedTableRootName}
   )`;
-  const groupByString = getGroupByString(effectiveRootTable, rootKey);
+  const quotedRootKey = quoteIdentifier(rootKey);
 
   const rootGeomExpr = (tableAlias: string, col: string) =>
     params.nearUseCentroid ? `ST_Centroid(${tableAlias}.${quoteIdentifier(col)})` : `${tableAlias}.${quoteIdentifier(col)}`;
@@ -111,18 +114,25 @@ export const SPATIAL_JOIN_QUERY = (params: Params) => {
       )`
     : null;
 
-  const innerQuery = `
-    ${selectString}
+  // Aggregate by the root key alone, then attach each root's geometry and attributes once.
+  // Grouping by the geometry and properties themselves hashed them for every matched record.
+  const aggregateCte = `${SJOIN_AGGREGATES_CTE} AS (
+    SELECT ${effectiveRootTable.name}.${quotedRootKey}, ${sjoinExpression} AS sjoin
     FROM autk_root_features AS ${effectiveRootTable.name}
     ${joinString}
-    ${groupByString}
-    ORDER BY ${effectiveRootTable.name}.${quoteIdentifier(rootKey)}
+    GROUP BY ${effectiveRootTable.name}.${quotedRootKey}
+  )`;
+  const innerQuery = `
+    ${getRootSelect(effectiveRootTable)}
+    FROM autk_root_features AS ${effectiveRootTable.name}
+    JOIN ${SJOIN_AGGREGATES_CTE} ON ${SJOIN_AGGREGATES_CTE}.${quotedRootKey} = ${effectiveRootTable.name}.${quotedRootKey}
+    ORDER BY ${effectiveRootTable.name}.${quotedRootKey}
   `;
 
   const normalizedColumns = params.groupBy?.filter((col) => col.normalize) ?? [];
 
   if (normalizedColumns.length > 0) {
-    const cteParts = [rootCte, ...(nearCtePart ? [nearCtePart] : []), `sjoin_base AS (${innerQuery})`];
+    const cteParts = [rootCte, ...(nearCtePart ? [nearCtePart] : []), aggregateCte, `sjoin_base AS (${innerQuery})`];
     const countColumns = params.groupBy?.filter(col => col.aggregateFn?.toLowerCase() === 'count').map(col => col.column) ?? [];
     const normPatch = buildNormalizationMergePatch(normalizedColumns, params.tableJoin.name, countResultKeys(params.tableJoin.name, countColumns));
     return `
@@ -133,21 +143,21 @@ export const SPATIAL_JOIN_QUERY = (params: Params) => {
   }
 
   return `
-    WITH ${rootCte}${nearCtePart ? `, ${nearCtePart}` : ''}
+    WITH ${[rootCte, ...(nearCtePart ? [nearCtePart] : []), aggregateCte].join(',\n')}
     ${innerQuery};
   `;
 };
 
 /**
- * Builds the SELECT clause for the spatial join.
+ * Builds the aggregate expression for a root's `sjoin` object.
  *
- * With `groupBy`, produces merged properties containing aggregated sjoin data. Without `groupBy`, produces a simple join with properties from both tables.
+ * With `groupBy`, produces the aggregated sjoin data. Without `groupBy`, collects the matched join features.
  *
  * @param params - context including tables, geometry columns, and optional aggregation.
- * @returns SQL SELECT clause string.
+ * @returns SQL aggregate expression evaluated per root key.
  * @throws No runtime errors.
  */
-function getSelectString(params: {
+function getSjoinExpression(params: {
   tableRoot: Table;
   tableJoin: Table;
   /** Original join table name, used for JSON key generation when the SQL alias differs. */
@@ -168,25 +178,34 @@ function getSelectString(params: {
       tableRoot: params.tableRoot,
     });
 
-    const additionalColumns = getAdditionalRootColumns(params.tableRoot);
-    const additionalColumnsStr =
-      additionalColumns.length > 0 ? `,\n        ${additionalColumns.join(',\n        ')}` : '';
-
-    return `
-      SELECT 
-        ${params.tableRoot.name}.geometry,
-        json_merge_patch(
-          ${buildPropertiesObjectExpression(params.tableRoot)},
-          json_object(
-            'sjoin', json_object(
+    return `json_object(
               ${sjoinObjectSql}
-            )
-          )
-        ) AS properties${additionalColumnsStr}
-    `;
+            )`;
   }
 
-  return buildSimpleJoinSelect(params.tableRoot, params.tableJoin, params.geometricColumnJoin);
+  return buildMatchesExpression(params.tableJoin, params.geometricColumnJoin);
+}
+
+/**
+ * Builds the SELECT clause that merges each root's aggregated `sjoin` object into its properties.
+ *
+ * @param tableRoot - root table metadata, aliased as the root feature.
+ * @returns SQL SELECT clause string.
+ * @throws No runtime errors.
+ */
+function getRootSelect(tableRoot: Table): string {
+  const additionalColumns = getAdditionalRootColumns(tableRoot);
+  const additionalColumnsStr =
+    additionalColumns.length > 0 ? `,\n        ${additionalColumns.join(',\n        ')}` : '';
+
+  return `
+      SELECT 
+        ${tableRoot.name}.geometry,
+        json_merge_patch(
+          ${buildPropertiesObjectExpression(tableRoot)},
+          json_object('sjoin', ${SJOIN_AGGREGATES_CTE}.sjoin)
+        ) AS properties${additionalColumnsStr}
+    `;
 }
 
 /**
@@ -497,21 +516,16 @@ function buildNormalizationMergePatch(normalizedColumns: Array<InternalColumn>, 
 }
 
 /**
- * Builds the SELECT clause for a simple (non-aggregated) spatial join.
+ * Builds the `sjoin` expression for a simple (non-aggregated) spatial join.
  *
- * Merges join-side properties into the root table's properties under the `'sjoin'` key.
+ * Collects the matched join-side features under the `'matches'` key.
  *
- * @param tableRoot - root table metadata.
  * @param tableJoin - join table metadata.
  * @param geometricColumnJoin - geometry column name in the join table (excluded from properties).
- * @returns SQL SELECT clause string.
+ * @returns SQL aggregate expression.
  * @throws No runtime errors.
  */
-function buildSimpleJoinSelect(tableRoot: Table, tableJoin: Table, geometricColumnJoin: string): string {
-  const additionalColumns = getAdditionalRootColumns(tableRoot);
-  const additionalColumnsStr =
-    additionalColumns.length > 0 ? `,\n        ${additionalColumns.join(',\n        ')}` : '';
-
+function buildMatchesExpression(tableJoin: Table, geometricColumnJoin: string): string {
   const joinPropertiesExpr = hasPropertiesColumn(tableJoin)
     ? `COALESCE(CAST(${tableJoin.name}.properties AS JSON), '{}'::JSON)`
     : `json_object(${tableJoin.columns
@@ -524,15 +538,8 @@ function buildSimpleJoinSelect(tableRoot: Table, tableJoin: Table, geometricColu
   const idEntry = idColumn ? `'id', ${tableJoin.name}.${quoteIdentifier(idColumn.name)},` : '';
   const match = `json_object(${idEntry} 'properties', ${joinPropertiesExpr})`;
 
-  return `
-      SELECT 
-        ${tableRoot.name}.geometry,
-        json_merge_patch(
-          ${buildPropertiesObjectExpression(tableRoot)},
-          json_object('sjoin', json_object('matches',
-            COALESCE(to_json(list(${match}) FILTER (WHERE ${tableJoin.name}.${quoteIdentifier(geometricColumnJoin)} IS NOT NULL)), '[]'::JSON)))
-        ) AS properties${additionalColumnsStr}
-    `;
+  return `json_object('matches',
+            COALESCE(to_json(list(${match}) FILTER (WHERE ${tableJoin.name}.${quoteIdentifier(geometricColumnJoin)} IS NOT NULL)), '[]'::JSON))`;
 }
 
 /**
@@ -582,23 +589,6 @@ function getJoinString({
   }
   const source = spatialPredicate === 'NEAR' ? tableJoin.name : `${qualifiedTableJoinName} AS ${tableJoin.name}`;
   return `LEFT JOIN ${source} ON ${predicate}`;
-}
-
-/**
- * Groups by root row identity, preserving distinct features with identical contents.
- *
- * @param tableRoot - root table metadata.
- * @param identityColumn - private statement-local feature key.
- * @returns SQL GROUP BY clause string.
- * @throws No runtime errors.
- */
-function getGroupByString(tableRoot: Table, identityColumn: string) {
-  const additionalColumns = getAdditionalRootColumns(tableRoot);
-  const allGroupByColumns = [`${tableRoot.name}.${quoteIdentifier(identityColumn)}`, `${tableRoot.name}.geometry`, ...(hasPropertiesColumn(tableRoot) ? [`${tableRoot.name}.properties`] : []), ...additionalColumns];
-
-  return `
-    GROUP BY ${allGroupByColumns.join(', ')}
-  `;
 }
 
 /**

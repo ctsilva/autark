@@ -9,6 +9,7 @@ import type {
 import type { OsmElement } from '../load-osm-overpass/interfaces';
 
 const TEXT_DECODER = new TextDecoder();
+const ALL_ELEMENT_TYPES: ReadonlySet<OsmElement['type']> = new Set(['node', 'way', 'relation']);
 
 /**
  * Converts a `@osmix/pbf` block into an array of `OsmElement` records.
@@ -19,34 +20,46 @@ const TEXT_DECODER = new TextDecoder();
  * - ways (with node refs)
  * - relations (with member refs)
  *
- * StringTable indices are resolved to actual tag strings.
+ * StringTable indices are resolved to actual tag strings. `types` limits conversion to the
+ * element types a pass needs; the others are skipped without being materialized.
  * Way geometry is **not** resolved here — caller must build a node index
  * and call `resolveWayGeometries()` afterwards.
  */
-export function blockToElements(block: OsmPbfBlock): OsmElement[] {
+export function blockToElements(
+  block: OsmPbfBlock,
+  types: ReadonlySet<OsmElement['type']> = ALL_ELEMENT_TYPES,
+): OsmElement[] {
   const elements: OsmElement[] = [];
   const st = block.stringtable;
-  const str = (sid: number) => TEXT_DECODER.decode(st[sid]);
+  // Each string is decoded once per block; tags repeat the same keys and values many times.
+  const decoded: Array<string | undefined> = new Array(st.length);
+  const str = (sid: number) => decoded[sid] ??= TEXT_DECODER.decode(st[sid]);
 
   for (const group of block.primitivegroup) {
-    // Regular nodes
-    for (const node of group.nodes ?? []) {
-      elements.push(pbfNodeToElement(node, block, str));
-    }
+    if (types.has('node')) {
+      // Regular nodes
+      for (const node of group.nodes ?? []) {
+        elements.push(pbfNodeToElement(node, block, str));
+      }
 
-    // Dense nodes (compact delta-encoded format)
-    if (group.dense) {
-      elements.push(...denseNodesToElements(group.dense, block, str));
+      // Dense nodes (compact delta-encoded format)
+      if (group.dense) {
+        for (const node of denseNodesToElements(group.dense, block, str)) elements.push(node);
+      }
     }
 
     // Ways
-    for (const way of group.ways ?? []) {
-      elements.push(pbfWayToElement(way, block, str));
+    if (types.has('way')) {
+      for (const way of group.ways ?? []) {
+        elements.push(pbfWayToElement(way, block, str));
+      }
     }
 
     // Relations
-    for (const rel of group.relations ?? []) {
-      elements.push(pbfRelationToElement(rel, block, str));
+    if (types.has('relation')) {
+      for (const rel of group.relations ?? []) {
+        elements.push(pbfRelationToElement(rel, block, str));
+      }
     }
   }
 

@@ -35,6 +35,11 @@ interface OsmExecResult {
   coastlineExtent?: { west: number; south: number; east: number; north: number };
 }
 
+const NODES: ReadonlySet<OsmElement['type']> = new Set(['node']);
+const WAYS: ReadonlySet<OsmElement['type']> = new Set(['way']);
+const RELATIONS: ReadonlySet<OsmElement['type']> = new Set(['relation']);
+const NODES_AND_WAYS: ReadonlySet<OsmElement['type']> = new Set(['node', 'way']);
+
 type RequestedLayer = 'roads' | 'buildings' | 'parks' | 'water';
 type Bbox = { south: number; north: number; west: number; east: number };
 
@@ -229,7 +234,7 @@ export class LoadOsmFromPbfUseCase {
     const elements: OsmElement[] = [];
     const candidateWayIds = new Set<number>();
     const requiredNodeIds = new IdFilter();
-    await this.streamPbfBlocks(pbfFileUrl, async block => {
+    await this.streamPbfBlocks(pbfFileUrl, RELATIONS, async block => {
       for (const element of block) {
         if (element.type !== 'relation' || !element.tags?.boundary || !names.has(element.tags.name)) continue;
         elements.push(element);
@@ -240,7 +245,7 @@ export class LoadOsmFromPbfUseCase {
       }
     });
     console.log('[autk-db] PBF pass 2/3: scoped boundary geometry collection started');
-    await this.streamPbfBlocks(pbfFileUrl, async block => {
+    await this.streamPbfBlocks(pbfFileUrl, WAYS, async block => {
       for (const element of block) {
         if (element.type !== 'way' || !candidateWayIds.has(element.id)) continue;
         elements.push(element);
@@ -273,7 +278,7 @@ export class LoadOsmFromPbfUseCase {
     const elements: OsmElement[] = [];
     const relationWayIds = new Set<number>();
 
-    await this.streamPbfBlocks(pbfFileUrl, async (blockElements) => {
+    await this.streamPbfBlocks(pbfFileUrl, RELATIONS, async (blockElements) => {
       for (const element of blockElements) {
         if (element.type !== 'relation') continue;
 
@@ -289,7 +294,7 @@ export class LoadOsmFromPbfUseCase {
 
     const requiredNodeIds = new IdFilter();
 
-    await this.streamPbfBlocks(pbfFileUrl, async (blockElements) => {
+    await this.streamPbfBlocks(pbfFileUrl, tagSets.length > 0 ? NODES_AND_WAYS : WAYS, async (blockElements) => {
       for (const element of blockElements) {
         if (element.type === 'node' && this.matchesTagSets(element, tagSets)) elements.push(element);
         if (element.type !== 'way') continue;
@@ -319,7 +324,7 @@ export class LoadOsmFromPbfUseCase {
     elements: OsmElement[],
   ): Promise<void> {
     const existing = new Set(elements.filter(element => element.type === 'node').map(element => element.id));
-    await this.streamPbfBlocks(pbfFileUrl, async (blockElements) => {
+    await this.streamPbfBlocks(pbfFileUrl, NODES, async (blockElements) => {
       for (const element of blockElements) {
         if (element.type !== 'node') continue;
         if (!requiredNodeIds.has(element.id) || existing.has(element.id)) continue;
@@ -533,8 +538,10 @@ export class LoadOsmFromPbfUseCase {
     return !(maxLat < bbox.south || minLat > bbox.north || maxLon < bbox.west || minLon > bbox.east);
   }
 
+  /** Streams the file once, converting only the element `types` the pass reads. */
   private async streamPbfBlocks(
     pbfFileUrl: string,
+    types: ReadonlySet<OsmElement['type']>,
     onBlock: (elements: OsmElement[]) => Promise<void> | void,
   ): Promise<void> {
     const response = await fetch(pbfFileUrl);
@@ -544,7 +551,7 @@ export class LoadOsmFromPbfUseCase {
 
     const { blocks } = await readOsmPbf(response.body);
     for await (const block of blocks) {
-      await onBlock(blockToElements(block));
+      await onBlock(blockToElements(block, types));
     }
   }
 

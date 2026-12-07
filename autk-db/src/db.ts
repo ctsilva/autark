@@ -1226,6 +1226,11 @@ export class AutkDb {
                     THEN ST_AsGeoJSON(geometry)->'geometries' ELSE json_array(CAST(ST_AsGeoJSON(geometry) AS JSON)) END AS JSON[]),
                     part -> CAST(ST_AsGeoJSON(ST_ReducePrecision(ST_GeomFromGeoJSON(part), ${grid})) AS JSON)))))`
             : `ST_ReducePrecision(geometry, ${grid})`;
+        // A user column named rowid would shadow the physical row id used to write the reduced collections back.
+        if (table.type === 'buildings' && !table.columns.some(column => column.name.toLowerCase() === 'rowid')) {
+            await this.normalizeBuildingPrecisionOnce(qualifiedTable, reduced, grid, table.name);
+            return;
+        }
         const invalid = await this.conn!.query(table.type === 'buildings'
             ? `SELECT 1 FROM ${qualifiedTable},
                 UNNEST(CAST(ST_AsGeoJSON(${reduced})->'geometries' AS JSON[])) t(part)
@@ -1239,6 +1244,30 @@ export class AutkDb {
         await this.conn!.query(`UPDATE ${qualifiedTable}
             SET geometry = ${reduced}
             WHERE geometry IS NOT NULL AND NOT ST_IsEmpty(geometry)`);
+    }
+
+    /**
+     * Building variant of the precision step that reduces every collection once: the reduced
+     * collections are validated and then written back, instead of being rebuilt for each step.
+     */
+    private async normalizeBuildingPrecisionOnce(qualifiedTable: string, reduced: string, grid: number, tableName: string): Promise<void> {
+        const scratch = quoteSqlIdentifier(`__autk_reduced_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+        await this.conn!.query(`CREATE TEMP TABLE ${scratch} AS
+            SELECT rowid AS row_id, ${reduced} AS geometry FROM ${qualifiedTable}
+            WHERE geometry IS NOT NULL AND NOT ST_IsEmpty(geometry)`);
+        try {
+            const invalid = await this.conn!.query(`SELECT 1 FROM ${scratch},
+                UNNEST(CAST(ST_AsGeoJSON(geometry)->'geometries' AS JSON[])) t(part)
+                WHERE ST_IsEmpty(ST_GeomFromGeoJSON(part)) OR NOT ST_IsValid(ST_GeomFromGeoJSON(part)) LIMIT 1`);
+            if (invalid.numRows > 0) {
+                throw new Error(`Workspace precisionGrid ${grid} collapses or invalidates a building part in ${tableName}; use a finer grid in a new workspace.`);
+            }
+            await this.conn!.query(`UPDATE ${qualifiedTable} AS t SET geometry = r.geometry
+                FROM ${scratch} r WHERE t.rowid = r.row_id`);
+        } finally {
+            // After a failed statement DuckDB discards the scratch table with the transaction; keep the original error.
+            await this.conn!.query(`DROP TABLE IF EXISTS ${scratch}`).catch(() => undefined);
+        }
     }
 
     /**
@@ -1419,9 +1448,13 @@ export class AutkDb {
         if (!cropGeometry && table?.type === 'buildings' && table.source === 'osm') {
             // Only expand buildings that need filtering. Expanding every collection
             // duplicates large JSON payloads and exhausts DuckDB-Wasm memory on city imports.
-            const surface = `(SELECT ST_Union_Agg(ST_MakeValid(geometry)) FROM ${qualifiedCropLayer})`;
+            // The surface union and each building's coverage test are computed once and reused below.
             await withTransaction(this.conn!, async () => {
                 await this.conn!.query(`
+      CREATE OR REPLACE TEMP TABLE building_crop_surface AS
+        SELECT ST_Union_Agg(ST_MakeValid(geometry)) AS geom FROM ${qualifiedCropLayer};
+      CREATE OR REPLACE TEMP TABLE uncovered_buildings AS
+        SELECT l.id FROM ${qualifiedLayer} l, building_crop_surface s WHERE NOT ST_CoveredBy(l.geometry, s.geom);
       CREATE TEMP TABLE contained_building_parts AS
       WITH parts AS (
         SELECT l.id, p.value AS properties, p.key::INTEGER AS old_index,
@@ -1429,12 +1462,12 @@ export class AutkDb {
             '$.geometries[' || (p.value->>'geometryIndex') || ']')) AS geometry,
           json_extract(l.${OSM_ELEMENT_METADATA_COLUMN},
             '$[' || (p.value->>'geometryIndex') || ']') AS osm_element
-        FROM (SELECT * FROM ${qualifiedLayer} WHERE NOT ST_CoveredBy(geometry, ${surface})) l,
+        FROM (SELECT * FROM ${qualifiedLayer} WHERE id IN (SELECT id FROM uncovered_buildings)) l,
           LATERAL json_each(l.properties, '$.parts') p
       ), retained AS (
         SELECT *, row_number() OVER (PARTITION BY id ORDER BY old_index) - 1 AS geometry_index
         FROM parts
-        WHERE ST_CoveredBy(geometry, ${surface})
+        WHERE ST_CoveredBy(geometry, (SELECT geom FROM building_crop_surface))
       )
       SELECT id, ST_GeomFromGeoJSON(json_object('type', 'GeometryCollection',
           'geometries', to_json(list(ST_AsGeoJSON(geometry)::JSON ORDER BY geometry_index)))) AS geometry,
@@ -1446,8 +1479,10 @@ export class AutkDb {
         ${OSM_ELEMENT_METADATA_COLUMN} = p.osm_elements
       FROM contained_building_parts p WHERE l.id = p.id;
       DELETE FROM ${qualifiedLayer}
-      WHERE NOT ST_CoveredBy(geometry, ${surface}) AND id NOT IN (SELECT id FROM contained_building_parts);
+      WHERE id IN (SELECT id FROM uncovered_buildings) AND id NOT IN (SELECT id FROM contained_building_parts);
       DROP TABLE contained_building_parts;
+      DROP TABLE uncovered_buildings;
+      DROP TABLE building_crop_surface;
     `);
             }, { enabled: transactional });
             return;

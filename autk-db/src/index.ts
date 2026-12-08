@@ -36,6 +36,7 @@ export type {
   GeojsonTable,
   CsvTable,
   JsonTable,
+  GeoparquetTable,
   GeotiffTable,
   Column,
   WorkspaceConfiguration,
@@ -86,6 +87,12 @@ export type {
   JsonGeometryLayerType,
   LoadJsonParams,
 } from './use-cases/load-json/interfaces';
+export type {
+  GeoparquetLatLngGeometryColumns,
+  GeoparquetGeometryLayerType,
+  LoadGeoparquetParams,
+} from './use-cases/load-geoparquet/interfaces';
+export { crsFromGeoparquetColumn } from './use-cases/load-geoparquet/queries';
 export type { RawQueryParams, RawQueryOutput } from './use-cases/raw-query/interfaces';
 export type { UpdateTableParams, UpdateStrategy } from './use-cases/update-table/interfaces';
 

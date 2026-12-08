@@ -53,7 +53,7 @@ export {
  *
  * Distinguishes built-in loaders from user-provided tables so callers can branch on import behavior.
  */
-export type TableSource = 'osm' | 'geojson' | 'csv' | 'json' | 'geotiff' | 'user';
+export type TableSource = 'osm' | 'geojson' | 'csv' | 'json' | 'geoparquet' | 'geotiff' | 'user';
 
 /**
  * Describes a single table column as reported by DuckDB.
@@ -160,6 +160,18 @@ export interface JsonTable extends BaseTable {
 }
 
 /**
+ * Table loaded from a GeoParquet or plain Parquet file.
+ *
+ * Has a renderable point, polyline, or polygon layer type when the file's geometry was loaded.
+ */
+export interface GeoparquetTable extends BaseTable {
+  /** Marks the table as originating from the GeoParquet loader. */
+  source: 'geoparquet';
+  /** Layer type when geometry was loaded; undefined for a plain table. */
+  type?: Extract<LayerType, 'points' | 'polylines' | 'polygons'>;
+}
+
+/**
  * GeoTIFF-backed raster table.
  *
  * Identifies tables whose data should be treated as raster imagery rather than vector geometry.
@@ -188,7 +200,7 @@ export interface UserTable extends BaseTable {
  *
  * Serves as the main discriminated union for branching on table source and renderability.
  */
-export type Table = OsmTable | OsmLayerTable | CsvTable | JsonTable | GeojsonTable | GeotiffTable | UserTable;
+export type Table = OsmTable | OsmLayerTable | CsvTable | JsonTable | GeojsonTable | GeoparquetTable | GeotiffTable | UserTable;
 
 /** Paired target CRS and coordinate precision for a workspace's vector geometries. */
 export interface WorkspaceConfiguration {
@@ -240,7 +252,7 @@ export function isRenderableTable(table: Table): table is Table & { type: LayerT
  */
 export function isVectorTable(
   table: Table,
-): table is OsmLayerTable | GeojsonTable | (CsvTable & { type: Exclude<LayerType, 'raster'> }) | (UserTable & { type: Exclude<LayerType, 'raster'> }) {
+): table is OsmLayerTable | GeojsonTable | (CsvTable & { type: Exclude<LayerType, 'raster'> }) | (GeoparquetTable & { type: Exclude<LayerType, 'raster'> }) | (UserTable & { type: Exclude<LayerType, 'raster'> }) {
   return table.type !== undefined && table.type !== 'raster';
 }
 

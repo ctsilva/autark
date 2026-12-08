@@ -149,6 +149,26 @@ const parcels = await db.loadJson({
 console.log(parcels.type); // 'polygons'
 ```
 
+### GeoParquet loading
+
+`loadGeoparquet` reads a GeoParquet file directly into DuckDB, from a URL (`geoparquetFileUrl`) or from bytes (`geoparquetBuffer`, copied before it is handed to DuckDB). Attribute columns keep their Parquet types; nothing is converted to text.
+
+- The geometry is the metadata's `primary_column`, or `geometryColumn`. It must be WKB-encoded. It is stored as `geometry` in the workspace CRS; other geometry columns and bounding-box covering columns are not kept.
+- The source CRS is read from the metadata (an `AUTHORITY:CODE` identifier in its PROJJSON). An omitted `crs` means longitude and latitude, as the GeoParquet specification says. A CRS stated as unknown (`crs: null`), or given without an identifier, needs `sourceCrs`, which also overrides the metadata.
+- `columns` keeps only the listed attribute columns, in that order.
+- A plain Parquet file loads as a table without geometry, or as a layer when `geometryColumn` names a WKB column or `geometryColumns: { latColumnName, longColumnName }` names coordinate columns (`sourceCrs` defaults to `EPSG:4326`).
+- Every row must have a geometry, and all geometries must be of one family (points, polylines or polygons).
+
+```ts
+const frames = await db.loadGeoparquet({
+  outputTableName: 'frames',
+  geoparquetFileUrl: '/data/frames.parquet',
+  columns: ['frame_id', 'heading_deg', 'captured_at'],
+});
+
+console.log(frames.type); // 'points'
+```
+
 ### API summary
 
 * `new AutkDb()`: Creates an isolated database controller.
@@ -158,6 +178,7 @@ console.log(parcels.type); // 'polygons'
 * `loadOsm(params)`: Loads OpenStreetMap data from Overpass API or PBF-backed workflows.
 * `loadCsv(params)`, `loadJson(params)`: Imports tabular or JSON data.
 * `loadGeojson(params)`: Imports custom GeoJSON layers.
+* `loadGeoparquet(params)`: Imports a GeoParquet (or plain Parquet) file as a layer or table.
 * `loadGeoTiff(params)`, `getGeoTiffLayer(tableName)`: Imports and exports GeoTIFF-derived raster layers. For color-coded RGB GeoTIFFs, pass `categoricalRgb: { type: 'categorical', domainSpec: { type: ColorMapDomainStrategy.USER, params: [...] }, colors: [...] }` with one distinct hex color per class name. The import uses exact RGB matches and nearest-neighbor downsampling and returns `band_1` with category names in its band metadata. Unmatched colors become NoData with a warning; an import with no matches fails.
 * `getLayer(layerTableName, options?)`: Exports a layer table as a GeoJSON `FeatureCollection`; `GetLayerOptions.osmElements` opts into individual OSM elements when preserved provenance is available.
 * `getBoundingBoxFromLayer(layerName)`: Computes a layer bounding box.

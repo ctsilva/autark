@@ -6,6 +6,7 @@ import { qualifySqlTable, quoteSqlIdentifier, quoteSqlLiteral, sqlEnvelope, sqlN
 
 import {
     CsvTable,
+    GeoparquetTable,
     GeotiffTable,
     GeojsonTable,
     isRasterTable,
@@ -37,6 +38,8 @@ import { GetRasterUseCase } from './use-cases/get-raster';
 import { GetTableUseCase } from './use-cases/get-table';
 import type { GetTableOutput } from './use-cases/get-table/interfaces';
 import { LoadCsvUseCase } from './use-cases/load-csv';
+import { LoadGeoparquetUseCase } from './use-cases/load-geoparquet';
+import type { LoadGeoparquetParams } from './use-cases/load-geoparquet/interfaces';
 import type { LoadCsvParams } from './use-cases/load-csv/interfaces';
 import { LoadGeojsonUseCase } from './use-cases/load-geojson';
 import type { LoadGeojsonParams } from './use-cases/load-geojson/interfaces';
@@ -116,6 +119,9 @@ export class AutkDb {
 
     /** JSON loading use case bound to the active database connection. */
     private loadJsonUseCase?: LoadJsonUseCase;
+
+    /** GeoParquet loading use case bound to the active database connection. */
+    private loadGeoparquetUseCase?: LoadGeoparquetUseCase;
 
     /** GeoJSON export use case for renderable layer tables. */
     private getLayerUseCase?: GetLayerUseCase;
@@ -256,6 +262,7 @@ export class AutkDb {
 
             this.loadCsvUseCase = new LoadCsvUseCase(this.db, this.conn);
             this.loadJsonUseCase = new LoadJsonUseCase(this.db, this.conn);
+            this.loadGeoparquetUseCase = new LoadGeoparquetUseCase(this.db, this.conn);
             this.loadOsmLayerUseCase = new LoadOsmLayerUseCase(this.db, this.conn);
             this.loadGeojsonUseCase = new LoadGeojsonUseCase(this.db, this.conn);
             this.loadGeoTiffUseCase = new LoadGeoTiffUseCase(this.db, this.conn, this.rasterStore);
@@ -296,6 +303,7 @@ export class AutkDb {
         this.loadOsmFromPbfUseCase = undefined;
         this.loadCsvUseCase = undefined;
         this.loadJsonUseCase = undefined;
+        this.loadGeoparquetUseCase = undefined;
         this.loadOsmLayerUseCase = undefined;
         this.loadGeojsonUseCase = undefined;
         this.loadGeoTiffUseCase = undefined;
@@ -701,6 +709,37 @@ export class AutkDb {
             throw new Error('Database not initialized. Please call init() first.');
 
         return this.loadVectorTable(() => this.loadJsonUseCase!.exec({
+            ...params,
+            workspace: this.currentWorkspace,
+            workspaceCrs: this.getCurrentWorkspaceData().crs,
+        }));
+    }
+
+    /**
+     * Loads a GeoParquet file (or a plain Parquet file) into the database.
+     *
+     * DuckDB reads the file directly. Geometry is taken from the GeoParquet metadata's primary column (or
+     * `geometryColumn`), decoded from WKB and transformed from the CRS the metadata declares (or `sourceCrs`) to the
+     * workspace CRS; other columns keep their Parquet types. A file without GeoParquet metadata loads as a plain table
+     * unless `geometryColumn` or `geometryColumns` says where its geometry is.
+     * When geometry is loaded, the table participates in the active workspace's spatial extent: if another geometry
+     * layer was loaded first, rows outside that extent are filtered or clipped (use `setWorkspace()` for an independent extent).
+     *
+     * @param params - File URL or bytes, table name, and optional geometry, CRS and column choices.
+     * @returns The created table metadata, including a renderable `type` when geometry is loaded.
+     * @throws If the database is not initialized, both or neither sources are given, the geometry is not WKB, its CRS
+     * is unknown and `sourceCrs` is not given, a row has no geometry, or geometry families are mixed.
+     * @example
+     * const frames = await db.loadGeoparquet({
+     *   geoparquetFileUrl: '/data/frames.parquet',
+     *   outputTableName: 'frames',
+     * });
+     */
+    async loadGeoparquet(params: LoadGeoparquetParams): Promise<GeoparquetTable> {
+        if (!this.db || !this.conn || !this.loadGeoparquetUseCase)
+            throw new Error('Database not initialized. Please call init() first.');
+
+        return this.loadVectorTable(() => this.loadGeoparquetUseCase!.exec({
             ...params,
             workspace: this.currentWorkspace,
             workspaceCrs: this.getCurrentWorkspaceData().crs,

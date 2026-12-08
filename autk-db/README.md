@@ -15,7 +15,7 @@
 </div>
 <br>
 
-**`@urban-toolkit/autk-db`** is an in-browser spatial database built on DuckDB-Wasm and its spatial extension. Load OpenStreetMap, GeoJSON, GeoTIFF, CSV, and JSON datasets, run spatial joins and SQL queries, and export GeoJSON layers ready for `autk-map`, `autk-plot`, or `autk-compute`.
+**`@urban-toolkit/autk-db`** is an in-browser spatial database built on DuckDB-Wasm and its spatial extension. Load OpenStreetMap, GeoJSON, GeoParquet, GeoTIFF, CSV, and JSON datasets, run spatial joins and SQL queries, and export GeoJSON layers ready for `autk-map`, `autk-plot`, or `autk-compute`.
 
 ## Installation
 

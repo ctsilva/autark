@@ -153,6 +153,13 @@ describe('loadGeoparquet', () => {
     }
   });
 
+  it('reads a file held in a data: URL, as pyautark sends a GeoDataFrame', async () => {
+    const base64 = Buffer.from(fixture('points_2263.parquet')).toString('base64');
+    const table = await load({ geoparquetFileUrl: `data:application/vnd.apache.parquet;base64,${base64}`, outputTableName: 'frames' });
+    expect(table.type).toBe('points');
+    expectPositions(await lonLat('frames'));
+  });
+
   it('rejects ambiguous or missing sources and leaves no table behind on failure', async () => {
     await expect(load({ outputTableName: 'x' })).rejects.toThrow(/must be provided/);
     await expect(load({ geoparquetFileUrl: 'a', geoparquetBuffer: fixture('line.parquet'), outputTableName: 'x' }))

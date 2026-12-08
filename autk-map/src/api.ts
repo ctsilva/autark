@@ -312,14 +312,14 @@ export interface LoadTerrainParams {
 }
 
 /**
- * Parameters for updating a layer's thematic (color-mapped) values.
+ * Parameters for updating a layer's thematic (color-mapped) values from a feature collection.
  *
  * The supplied collection is used to recompute thematic values for an existing
  * layer. Correct alignment depends on how the target layer matches source data,
  * so callers should preserve stable feature ordering or identifiers when
  * preparing update collections.
  */
-export interface UpdateThematicParams {
+export interface UpdateThematicFromCollection {
     /**
      * Source feature collection used to derive thematic values.
      *
@@ -332,6 +332,41 @@ export interface UpdateThematicParams {
      * Dot-path accessor resolved from each item in the collection.
      */
     property: string;
+}
+
+/**
+ * Parameters for updating a layer's thematic values from one value per source feature, such as a column that
+ * autk-db's `getPointColumns` read.
+ */
+export interface UpdateThematicFromValues {
+    /**
+     * The value of source feature `i` at index `i`: a number, or a string for a categorical color map. `null`,
+     * `undefined` and `NaN` mark a feature without a value.
+     */
+    values: ArrayLike<unknown>;
+}
+
+/**
+ * Parameters for updating a layer's thematic (color-mapped) values: a feature collection and a property path, or
+ * one value per source feature.
+ */
+export type UpdateThematicParams = UpdateThematicFromCollection | UpdateThematicFromValues;
+
+/**
+ * Parameters for loading a points layer from packed positions, without GeoJSON.
+ *
+ * Point `i` is source feature `i`: picking, highlighting and thematic values refer to it by that index.
+ */
+export interface LoadPointsParams {
+    /** `x0, y0, x1, y1, ...`; a point with a non-finite coordinate is not drawn. */
+    positions: ArrayLike<number>;
+    /**
+     * CRS of the positions; defaults to the map's workspace CRS (no conversion), as autk-db's `getPointColumns`
+     * gives them.
+     */
+    sourceCrs?: string;
+    /** Initial thematic values, one per point, as {@link UpdateThematicFromValues.values}. */
+    values?: ArrayLike<unknown>;
 }
 
 /**

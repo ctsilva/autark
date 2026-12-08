@@ -33,6 +33,8 @@ import { GetOsmBboxUseCase } from './internal/get-osm-bbox/use-case';
 import { BuildHeatmapUseCase } from './use-cases/build-heatmap';
 import type { BuildHeatmapParams } from './use-cases/build-heatmap/interfaces';
 import { GetLayerUseCase } from './use-cases/get-layer';
+import { GetPointColumnsUseCase } from './use-cases/get-point-columns';
+import type { GetPointColumnsOptions, PointColumns } from './use-cases/get-point-columns';
 import type { GetLayerOptions } from './use-cases/get-layer/interfaces';
 import { GetRasterUseCase } from './use-cases/get-raster';
 import { GetTableUseCase } from './use-cases/get-table';
@@ -125,6 +127,7 @@ export class AutkDb {
 
     /** GeoJSON export use case for renderable layer tables. */
     private getLayerUseCase?: GetLayerUseCase;
+    private getPointColumnsUseCase?: GetPointColumnsUseCase;
 
     /** Spatial join use case used by higher-level query operations. */
     private spatialJoinUseCase?: SpatialJoinUseCase;
@@ -274,6 +277,7 @@ export class AutkDb {
 
             this.getLayerBboxUseCase = new GetLayerBboxUseCase(this.conn);
             this.getLayerUseCase = new GetLayerUseCase(this.conn);
+            this.getPointColumnsUseCase = new GetPointColumnsUseCase(this.conn);
             this.getRasterUseCase = new GetRasterUseCase(this.conn, this.rasterStore);
             this.getOsmBboxUseCase = new GetOsmBboxUseCase(this.conn);
             this.getTableUseCase = new GetTableUseCase(this.conn);
@@ -312,6 +316,7 @@ export class AutkDb {
         this.buildHeatmapUseCase = undefined;
         this.getLayerBboxUseCase = undefined;
         this.getLayerUseCase = undefined;
+        this.getPointColumnsUseCase = undefined;
         this.getRasterUseCase = undefined;
         this.getOsmBboxUseCase = undefined;
         this.getTableUseCase = undefined;
@@ -942,6 +947,30 @@ export class AutkDb {
         }
 
         return featureCollection;
+    }
+
+    /**
+     * Reads a points layer as columns: the positions, and the attribute columns asked for, in typed arrays.
+     *
+     * Use it in place of {@link getLayer} for a layer of many points, which autk-map's `loadPoints` draws: DuckDB
+     * hands the columns over as Arrow buffers, so no GeoJSON is built or parsed. Row `i` of every array is the
+     * table's row `i`, the order {@link getLayer} gives its features in.
+     *
+     * @param layerTableName - Name of a points layer table in the current workspace.
+     * @param options - The attribute columns to read.
+     * @returns The positions, in the workspace CRS, and the columns.
+     * @throws If the database is not initialized, the table is missing or not a points layer, a row holds several
+     * points, or a column is missing or is a geometry column.
+     * @example
+     * const frames = await db.getPointColumns('frames', { columns: ['heading_deg'] });
+     * map.loadPoints('frames', { positions: frames.positions, values: frames.columns.heading_deg });
+     */
+    async getPointColumns(layerTableName: string, options: GetPointColumnsOptions = {}): Promise<PointColumns> {
+        if (!this.db || !this.conn || !this.getPointColumnsUseCase)
+            throw new Error('Database not initialized. Please call init() first.');
+        const table = this.getTablesMetadata().find((t) => t.name === layerTableName);
+        if (!table) throw new Error(`Table ${layerTableName} not found.`);
+        return this.getPointColumnsUseCase.exec(table, this.currentWorkspace, options);
     }
 
     /**

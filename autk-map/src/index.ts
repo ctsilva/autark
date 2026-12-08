@@ -50,6 +50,9 @@ export type {
     UpdateRasterParams,
     /** Parameters for updating thematic values from a feature collection. */
     UpdateThematicParams,
+    UpdateThematicFromCollection,
+    UpdateThematicFromValues,
+    LoadPointsParams,
     /** Parameters for patching a layer color-map configuration. */
     UpdateColorMapParams,
     /** Parameters for patching one or more layer render settings. */

@@ -87,6 +87,12 @@ export class LayerManager {
         this._bounds = box ? [box.minLon, box.minLat, box.maxLon, box.maxLat] : undefined;
     }
 
+    /** Sets the shared scene origin to the center of `bounds`, `[minX, minY, maxX, maxY]`, and keeps the bounds. */
+    initializeOriginFromBounds(bounds: [number, number, number, number]): void {
+        this._origin = [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5];
+        this._bounds = [...bounds];
+    }
+
     /** Resets the shared scene origin and bounds (used on failed initial loads or teardown). */
     resetOrigin(): void {
         this._origin = undefined;

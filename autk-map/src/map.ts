@@ -75,6 +75,7 @@ import {
     UpdateRenderInfoParams,
     UpdateRasterParams,
     UpdateThematicParams,
+    LoadPointsParams,
     LoadTilesParams,
     LoadTerrainParams,
     MapOptions,
@@ -90,7 +91,8 @@ import { Renderer } from './renderer';
 import { Layer } from './layer';
 import { LayerManager } from './layer-manager';
 import { initialTileView } from './tile-view';
-import { crsToLonLat, isSupportedCrs, lonLatToCrs } from '@urban-toolkit/autk-core';
+import { createCoordinateTransform, crsToLonLat, isSupportedCrs, lonLatToCrs } from '@urban-toolkit/autk-core';
+import type { LayerComponent } from '@urban-toolkit/autk-core';
 import { FrameStats } from './frame-stats';
 import type { FrameStatsSnapshot } from './frame-stats';
 import { TileLayer } from './layer-tiles';
@@ -902,6 +904,88 @@ export class AutkMap {
     }
 
     /**
+     * Loads a points layer from packed positions, without GeoJSON: for layers of many points, such as those autk-db's
+     * `getPointColumns` reads, whose positions and columns arrive as typed arrays.
+     *
+     * Point `i` is source feature `i`, so picking, highlighting and `updateThematic({ values })` refer to it by that
+     * index. A point with a non-finite coordinate is not drawn, and keeps its index.
+     *
+     * @param id Unique layer identifier.
+     * @param params Load parameters.
+     * @param params.positions `x0, y0, x1, y1, ...`.
+     * @param params.sourceCrs CRS of the positions; omitted means they already use the workspace CRS.
+     * @param params.values Optional initial thematic values, one per point.
+     * @throws If the positions are not pairs, no point is drawable, the layer id already exists, or reprojection fails.
+     * @example
+     * const frames = await db.getPointColumns('frames', { columns: ['heading_deg'] });
+     * map.loadPoints('frames', { positions: frames.positions, values: frames.columns.heading_deg });
+     */
+    loadPoints(id: string, { positions, sourceCrs, values }: LoadPointsParams): void {
+        if (positions.length % 2 !== 0) {
+            throw new Error(`Layer "${id}": positions must hold x, y pairs; got ${positions.length} numbers.`);
+        }
+        const count = positions.length / 2;
+        const transform = sourceCrs !== undefined && sourceCrs !== this._workspaceCrs
+            ? createCoordinateTransform(sourceCrs, this._workspaceCrs) : null;
+
+        const xy = new Float64Array(positions.length);
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (let i = 0; i < count; i++) {
+            let x = Number(positions[2 * i]), y = Number(positions[2 * i + 1]);
+            if (Number.isFinite(x) && Number.isFinite(y)) {
+                if (transform) [x, y] = transform([x, y]);
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            } else {
+                x = y = NaN;
+            }
+            xy[2 * i] = x;
+            xy[2 * i + 1] = y;
+        }
+        if (minX > maxX) {
+            throw new Error(`Layer "${id}" was not created: none of its ${count} point(s) has finite coordinates.`);
+        }
+
+        const initializedOrigin = !this.layerManager.hasOrigin;
+        if (initializedOrigin) {
+            this.layerManager.initializeOriginFromBounds([minX, minY, maxX, maxY]);
+            if (sourceCrs === undefined) this.warnIfLonLat(id);
+        }
+        try {
+            const [ox, oy] = this.layerManager.origin;
+            const instances = new Float32Array(count * 2);
+            const components: LayerComponent[] = [];
+            let drawn = 0;
+            for (let i = 0; i < count; i++) {
+                const x = xy[2 * i], y = xy[2 * i + 1];
+                if (Number.isNaN(x)) continue;
+                instances[2 * drawn] = x - ox;
+                instances[2 * drawn + 1] = y - oy;
+                drawn++;
+                components.push({ nPoints: 1, nTriangles: 2, featureIndex: i });
+            }
+            this.createPointsLayerFromInstances(id, 'points', drawn === count ? instances : instances.slice(0, drawn * 2), components);
+        } catch (error) {
+            if (initializedOrigin && this.layerManager.layers.length === 0) {
+                this.layerManager.resetOrigin();
+            }
+            throw error;
+        }
+
+        if (values !== undefined) {
+            try {
+                this.updateThematic(id, { values });
+            } catch (error) {
+                this._layerManager.removeLayerById(id);
+                throw error;
+            }
+        }
+        this._ui.refreshLayerList();
+    }
+
+    /**
      * Loads a prebuilt 3D triangle mesh directly into the map.
      *
      * Mesh coordinates must already be expressed in the map's local coordinate
@@ -1047,7 +1131,7 @@ export class AutkMap {
      * @param params.property Dot-path accessor resolved from each feature.
      * @throws If the layer does not exist, does not support thematic updates, the collection is empty, feature ids are duplicated, or thematic values cannot be matched to layer components.
      */
-    updateThematic(id: string, { collection, property }: UpdateThematicParams): void {
+    updateThematic(id: string, params: UpdateThematicParams): void {
         const layer = this._layerManager.searchByLayerId(id) as VectorLayer | SpriteLayer | null;
 
         if (!layer) {
@@ -1057,18 +1141,16 @@ export class AutkMap {
             throw new Error(`Layer "${id}": thematic updates are not supported for ${layer.layerInfo.typeLayer} layers.`);
         }
 
-        const features = collection.features;
-        if (features.length === 0) {
+        const { count, valueAt, idAt, property } = thematicAccessors(params);
+        if (count === 0) {
             throw new Error(`Layer "${id}": cannot update thematic values from an empty collection.`);
         }
 
         const components = layer.components;
         if (components.length === 0) { return; }
 
-        const propertyResolver = (item: unknown) => valueAtPath(item, property);
-        const sample = features
-            .map(f => propertyResolver(f))
-            .find(v => v !== undefined && v !== null);
+        let sample: unknown;
+        for (let i = 0; i < count && (sample === undefined || sample === null); i++) sample = valueAt(i);
 
         if (sample === undefined || sample === null) {
             console.warn(`Thematic property not found on layer '${id}': ${property}`);
@@ -1089,8 +1171,9 @@ export class AutkMap {
 
         const colorMap = layer.layerRenderInfo.colormap.config;
         const thematicByFeatureIndex: LayerThematic[] = [];
-        const canMatchById = components.every((component) => component.featureId !== undefined)
-            && features.every((feature) => feature.id !== undefined);
+        const canMatchById = idAt !== undefined
+            && components.every((component) => component.featureId !== undefined)
+            && Array.from({ length: count }, (_, i) => idAt(i)).every((featureId) => featureId !== undefined);
         const thematicByFeatureId = canMatchById ? new Map<string | number, LayerThematic>() : null;
 
         const storeThematicValue = (featureIndex: number, value: number, valid: number): void => {
@@ -1101,7 +1184,7 @@ export class AutkMap {
                 return;
             }
 
-            const featureId = features[featureIndex].id as string | number;
+            const featureId = idAt!(featureIndex) as string | number;
             if (thematicByFeatureId.has(featureId)) {
                 throw new Error(`Layer '${id}': duplicate feature id '${featureId}' prevents thematic matching.`);
             }
@@ -1110,8 +1193,8 @@ export class AutkMap {
         };
 
         if (dataType === 'number') {
-            const rawValues = features.map((feature) => {
-                const resolved = propertyResolver(feature);
+            const rawValues = Array.from({ length: count }, (_, i) => {
+                const resolved = valueAt(i);
                 if (colorMap.type && (resolved === undefined || resolved === null)) return undefined;
                 const numeric = Number(resolved);
                 return Number.isFinite(numeric) ? numeric : undefined;
@@ -1140,8 +1223,8 @@ export class AutkMap {
             }
         }
         else if (dataType === 'string') {
-            const rawValues = features.map((feature) => {
-                const resolved = propertyResolver(feature);
+            const rawValues = Array.from({ length: count }, (_, i) => {
+                const resolved = valueAt(i);
                 return resolved === undefined || resolved === null ? undefined : String(resolved);
             });
             const validValues = rawValues.filter((value): value is string => value !== undefined);
@@ -1190,7 +1273,7 @@ export class AutkMap {
         if (!layer.loadThematic(thematicData)) {
             throw new Error(`Layer '${id}': failed to load thematic data.`);
         }
-        (this._thematicSources ??= new WeakMap()).set(layer, { collection, property });
+        (this._thematicSources ??= new WeakMap()).set(layer, params);
 
         layer.updateLayerRenderInfo({
             colormap: {
@@ -2370,6 +2453,27 @@ export class AutkMap {
      * @returns Nothing. The layer is created when valid point instances are available.
       */
     private createPointsLayer(layerName: string, geojson: FeatureCollection, typeLayer: LayerType, property?: string) {
+        const pointInstances = TriangulatorPoints.buildInstances(geojson, this.layerManager.origin);
+        if (pointInstances.instances.length === 0 || pointInstances.components.length === 0) {
+            throw new Error(`Layer "${layerName}" was not created: its ${geojson.features.length} feature(s) gave an empty points layer.`);
+        }
+
+        this.createPointsLayerFromInstances(layerName, typeLayer, pointInstances.instances, pointInstances.components);
+
+        if (property) {
+            try {
+                this.updateThematic(layerName, { collection: geojson, property });
+            } catch (error) {
+                this._layerManager.removeLayerById(layerName);
+                throw error;
+            }
+        }
+    }
+
+    /**
+     * Creates a sprite points layer from packed instance centers, in local coordinates, and their components.
+     */
+    private createPointsLayerFromInstances(layerName: string, typeLayer: LayerType, instances: Float32Array, components: LayerComponent[]) {
         const layerInfo: LayerInfo = {
             id: `${layerName}`,
             typeLayer: typeLayer,
@@ -2383,34 +2487,15 @@ export class AutkMap {
             isSkip: false,
         };
 
-        const pointInstances = TriangulatorPoints.buildInstances(geojson, this.layerManager.origin);
-        if (pointInstances.instances.length === 0 || pointInstances.components.length === 0) {
-            throw new Error(`Layer "${layerName}" was not created: its ${geojson.features.length} feature(s) gave an empty points layer.`);
-        }
-
         const layerData = {
             geometry: [],
-            components: pointInstances.components,
-            pointInstances: pointInstances.instances,
-            pointInstanceCount: pointInstances.instances.length / 2,
-            thematic: pointInstances.components.map(() => {
-                return {
-                    value: 0,
-                    valid: 1,
-                };
-            }),
+            components,
+            pointInstances: instances,
+            pointInstanceCount: instances.length / 2,
+            thematic: components.map(() => ({ value: 0, valid: 1 })),
         };
 
         this.createLayer(layerInfo, layerRenderInfo, layerData);
-
-        if (property) {
-            try {
-                this.updateThematic(layerName, { collection: geojson, property });
-            } catch (error) {
-                this._layerManager.removeLayerById(layerName);
-                throw error;
-            }
-        }
     }
 
     /**
@@ -2590,4 +2675,35 @@ function parseCssColorToRgb(css: string): ColorRGB {
         };
     }
     return { r: 18, g: 106, b: 130, alpha: 1 };
+}
+
+/**
+ * How `updateThematic` reads its input: the number of source features, the value and id of feature `i`, and the
+ * property named in messages.
+ */
+function thematicAccessors(params: UpdateThematicParams): {
+    count: number;
+    valueAt: (i: number) => unknown;
+    idAt?: (i: number) => string | number | undefined;
+    property: string;
+} {
+    if ('values' in params) {
+        const { values } = params;
+        return {
+            count: values.length,
+            valueAt: (i) => {
+                const value = values[i];
+                return typeof value === 'number' && Number.isNaN(value) ? undefined : value;
+            },
+            property: 'values',
+        };
+    }
+    const { collection, property } = params;
+    const features = collection.features;
+    return {
+        count: features.length,
+        valueAt: (i) => valueAtPath(features[i], property),
+        idAt: (i) => features[i].id,
+        property,
+    };
 }

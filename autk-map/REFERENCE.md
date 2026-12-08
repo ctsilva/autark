@@ -195,10 +195,11 @@ The new line path removes CPU polygon buffering/triangulation, but carries addit
 * `events`: Typed event bus for interactions such as clicking and hovering.
 * `activeClickLayer`: Returns the layer currently configured for clicking.
 * `loadCollection(id, params)`: Loads a GeoJSON or raster-derived collection as a map layer.
+* `loadPoints(id, params)`: Loads a points layer from packed `positions` (`x0, y0, x1, y1, ...`), without GeoJSON, as autk-db's `getPointColumns` gives them; point `i` is source feature `i`, and `values` colors them.
 * `loadMesh(id, params)`: Loads prebuilt mesh geometry directly.
 * `loadTiles(id, params)`: Loads a tile basemap from a URL template or a preset (`TILE_SOURCES`).
 * `getTileStats(id)`, `renderStats`: Read-only statistics of a tile layer and of rendered frames; neither triggers rendering.
-* `updateThematic(id, params)`: Updates layer values from a GeoJSON property path.
+* `updateThematic(id, params)`: Updates layer values from a GeoJSON property path (`{ collection, property }`), or from one value per source feature (`{ values }`).
 * `updateRaster(id, params)`: Updates raster values and optional opacity transfer functions, or the three bands of an RGB image.
 * `updateColorMap(id, params)`: Patches the layer colormap configuration.
 * `updateRenderInfo(id, params)`: Updates render state such as point radius, polyline width, visibility, opacity, clicking, hovering, and colormap activation.

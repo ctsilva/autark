@@ -169,6 +169,19 @@ const frames = await db.loadGeoparquet({
 console.log(frames.type); // 'points'
 ```
 
+### Points as columns
+
+`getPointColumns(name, { columns })` reads a points layer as typed arrays, for a map of many points: DuckDB hands the columns over as Arrow buffers, so no GeoJSON is built or parsed. For 100,595 camera frames it takes about 0.1 s where `getLayer` takes seconds. Row `i` of every array is the table's row `i`, the order `getLayer` gives its features in.
+
+- `positions` holds `x0, y0, x1, y1, ...` in the workspace CRS, with `NaN, NaN` for a row without a point; `bbox` is their extent.
+- Numbers, timestamps and dates come back as `Float64Array` (times in milliseconds since the epoch), with `NaN` for a missing value; any other column as strings, with `null` for a missing value.
+- A table that is not a points layer, or a row with several points, is refused: read those with `getLayer`.
+
+```ts
+const frames = await db.getPointColumns('frames', { columns: ['heading_deg'] });
+map.loadPoints('frames', { positions: frames.positions, values: frames.columns.heading_deg });
+```
+
 ### API summary
 
 * `new AutkDb()`: Creates an isolated database controller.
@@ -181,6 +194,7 @@ console.log(frames.type); // 'points'
 * `loadGeoparquet(params)`: Imports a GeoParquet (or plain Parquet) file as a layer or table.
 * `loadGeoTiff(params)`, `getGeoTiffLayer(tableName)`: Imports and exports GeoTIFF-derived raster layers. For color-coded RGB GeoTIFFs, pass `categoricalRgb: { type: 'categorical', domainSpec: { type: ColorMapDomainStrategy.USER, params: [...] }, colors: [...] }` with one distinct hex color per class name. The import uses exact RGB matches and nearest-neighbor downsampling and returns `band_1` with category names in its band metadata. Unmatched colors become NoData with a warning; an import with no matches fails.
 * `getLayer(layerTableName, options?)`: Exports a layer table as a GeoJSON `FeatureCollection`; `GetLayerOptions.osmElements` opts into individual OSM elements when preserved provenance is available.
+* `getPointColumns(layerTableName, options?)`: Reads a points layer as typed arrays: positions and the attribute columns asked for.
 * `getBoundingBoxFromLayer(layerName)`: Computes a layer bounding box.
 * `getTableData(params)`: Reads table data for inspection or UI display.
 * `updateTable(params)`: Updates a table using the supported update strategies.

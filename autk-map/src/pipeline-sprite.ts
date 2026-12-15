@@ -15,6 +15,7 @@ export class PipelineSprite extends Pipeline {
     protected _highlightedBuffer!: GPUBuffer;
     protected _thematicValidityBuffer!: GPUBuffer;
     protected _skippedBuffer!: GPUBuffer;
+    protected _orientationBuffer!: GPUBuffer;
     protected _indicesBuffer!: GPUBuffer;
     protected _pointSizeBuffer!: GPUBuffer;
     protected _pointBindGroup!: GPUBindGroup;
@@ -29,6 +30,7 @@ export class PipelineSprite extends Pipeline {
     private _highlightedData: Float32Array<ArrayBuffer> | null = null;
     private _thematicValidityData: Float32Array<ArrayBuffer> | null = null;
     private _skippedData: Float32Array<ArrayBuffer> | null = null;
+    private _orientationData: Float32Array<ArrayBuffer> | null = null;
     private _indicesData: Uint32Array<ArrayBuffer> | null = null;
     private _pointSizeData: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(4));
 
@@ -43,6 +45,7 @@ export class PipelineSprite extends Pipeline {
         this._highlightedBuffer?.destroy();
         this._thematicValidityBuffer?.destroy();
         this._skippedBuffer?.destroy();
+        this._orientationBuffer?.destroy();
         this._indicesBuffer?.destroy();
         this._pointSizeBuffer?.destroy();
         super.destroy();
@@ -96,6 +99,11 @@ export class PipelineSprite extends Pipeline {
             size: layer.skippedVertices.length * Float32Array.BYTES_PER_ELEMENT,
             usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
         });
+        this._orientationBuffer = this._renderer.device.createBuffer({
+            label: 'Point orientation buffer',
+            size: layer.orientation.length * Float32Array.BYTES_PER_ELEMENT,
+            usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
         this._indicesBuffer = this._renderer.device.createBuffer({
             label: 'Point quad indices buffer',
             size: 6 * Uint32Array.BYTES_PER_ELEMENT,
@@ -108,12 +116,14 @@ export class PipelineSprite extends Pipeline {
         this._instanceData = this._syncFloatData(this._instanceData, layer.pointInstances);
         this._thematicData = this._syncFloatData(this._thematicData, layer.thematic);
         this._thematicValidityData = this._syncFloatData(this._thematicValidityData, layer.thematicValidity);
+        this._orientationData = this._syncFloatData(this._orientationData, layer.orientation);
         this._indicesData = this._syncUintData(this._indicesData, [0, 1, 2, 0, 2, 3]);
 
         this._renderer.device.queue.writeBuffer(this._quadBuffer, 0, this._quadData);
         this._renderer.device.queue.writeBuffer(this._instanceBuffer, 0, this._instanceData);
         this._renderer.device.queue.writeBuffer(this._thematicBuffer, 0, this._thematicData);
         this._renderer.device.queue.writeBuffer(this._thematicValidityBuffer, 0, this._thematicValidityData);
+        this._renderer.device.queue.writeBuffer(this._orientationBuffer, 0, this._orientationData);
         this._renderer.device.queue.writeBuffer(this._indicesBuffer, 0, this._indicesData);
         this.updateFeatureState(layer, true, true);
     }
@@ -190,6 +200,11 @@ export class PipelineSprite extends Pipeline {
             arrayStride: Float32Array.BYTES_PER_ELEMENT,
             stepMode: 'instance',
         };
+        const orientationBufferDesc: GPUVertexBufferLayout = {
+            attributes: [{ shaderLocation: 6, offset: 0, format: 'float32x2' }],
+            arrayStride: 2 * Float32Array.BYTES_PER_ELEMENT,
+            stepMode: 'instance',
+        };
 
         const vertex: GPUVertexState = {
             module: this._vertModule,
@@ -201,6 +216,7 @@ export class PipelineSprite extends Pipeline {
                 highlightedBufferDesc,
                 thematicValidityBufferDesc,
                 skippedBufferDesc,
+                orientationBufferDesc,
             ],
         };
         const fragment: GPUFragmentState = {
@@ -245,6 +261,7 @@ export class PipelineSprite extends Pipeline {
         passEncoder.setVertexBuffer(3, this._highlightedBuffer);
         passEncoder.setVertexBuffer(4, this._thematicValidityBuffer);
         passEncoder.setVertexBuffer(5, this._skippedBuffer);
+        passEncoder.setVertexBuffer(6, this._orientationBuffer);
         passEncoder.setIndexBuffer(this._indicesBuffer, 'uint32');
         passEncoder.setBindGroup(0, this._renderInfoBindGroup);
         passEncoder.setBindGroup(1, this._cameraBindGroup);

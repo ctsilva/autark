@@ -9,6 +9,7 @@ struct VSOut {
     @location(2) outHighlighted: f32,
     @location(3) outThematicValid: f32,
     @location(4) outSkipped: f32,
+    @location(5) outOrientation: vec2<f32>,
  };
 
 @vertex
@@ -19,6 +20,7 @@ fn main(
     @location(3) inHighlighted: f32,
     @location(4) inThematicValid: f32,
     @location(5) inSkipped: f32,
+    @location(6) inOrientation: vec2<f32>,
 ) -> VSOut {
     var vsOut: VSOut;
     let worldPosition = inCenter + inLocal * pointSize;
@@ -29,6 +31,7 @@ fn main(
     vsOut.outHighlighted = inHighlighted;
     vsOut.outThematicValid = inThematicValid;
     vsOut.outSkipped = inSkipped;
+    vsOut.outOrientation = inOrientation;
 
     return vsOut;
 }

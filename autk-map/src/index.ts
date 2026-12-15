@@ -53,6 +53,8 @@ export type {
     UpdateThematicFromCollection,
     UpdateThematicFromValues,
     LoadPointsParams,
+    /** Headings and spreads that draw a points layer as wedges. */
+    PointOrientationParams,
     /** Parameters for patching a layer color-map configuration. */
     UpdateColorMapParams,
     /** Parameters for patching one or more layer render settings. */

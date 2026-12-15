@@ -10,6 +10,8 @@ export class SpriteLayer extends Layer {
     protected _components: LayerComponent[] = [];
     protected _thematic: Float32Array = new Float32Array(0);
     protected _thematicValidity: Float32Array = new Float32Array(0);
+    /** Per instance: heading in radians, clockwise from +y (north), and half the spread; a half spread of π or more draws the full disc. */
+    protected _orientation: Float32Array = new Float32Array(0);
     protected _highlightedVertices: Float32Array = new Float32Array(0);
     private hoveredIds: number[] = [];
     private hoverRenderMask: Float32Array | null = null;
@@ -54,6 +56,42 @@ export class SpriteLayer extends Layer {
         return this._thematicValidity;
     }
 
+    /** Heading and half spread of each instance, in radians (see {@link loadOrientation}). */
+    get orientation(): Float32Array {
+        return this._orientation;
+    }
+
+    /**
+     * Draws each component as a wedge: the sector of its disc centred on a heading, as wide as a spread. `orientation`
+     * holds, per component, its heading in radians clockwise from north (+y) and half its spread; a half spread of π or
+     * more, or a heading that is not finite, draws the full disc. Picking hits the wedge alone.
+     */
+    loadOrientation(orientation: Float32Array): void {
+        if (orientation.length !== 2 * this._components.length) {
+            throw new Error(`SpriteLayer.loadOrientation: expected ${2 * this._components.length} values, got ${orientation.length}.`);
+        }
+        const perInstance = SpriteLayer.fullDiscs(this.instanceCount);
+        for (let compId = 0; compId < this._components.length; compId++) {
+            const heading = orientation[2 * compId];
+            const half = orientation[2 * compId + 1];
+            if (!Number.isFinite(heading) || !Number.isFinite(half)) continue;
+            const start = compId > 0 ? this._components[compId - 1].nPoints : 0;
+            for (let index = start; index < this._components[compId].nPoints; index++) {
+                perInstance[2 * index] = heading;
+                perInstance[2 * index + 1] = half;
+            }
+        }
+        this._orientation = perInstance;
+        this.makeLayerDataDirty();
+    }
+
+    /** Orientations that draw `count` full discs. */
+    private static fullDiscs(count: number): Float32Array {
+        const orientation = new Float32Array(2 * count);
+        for (let index = 0; index < count; index++) orientation[2 * index + 1] = Math.PI;
+        return orientation;
+    }
+
     get highlightedVertices(): Float32Array {
         const ids = this.hoveredIds.filter(id => this._components[id] !== undefined);
         if (ids.length === 0) return this._highlightedVertices;
@@ -84,6 +122,7 @@ export class SpriteLayer extends Layer {
     loadLayerData(layerData: LayerData): void {
         this._pointInstances = layerData.pointInstances ?? new Float32Array(0);
         this.loadComponent(layerData.components);
+        this._orientation = SpriteLayer.fullDiscs(this.instanceCount);
         this._resetInteractionState();
 
         if (layerData.thematic && layerData.thematic.length) {

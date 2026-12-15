@@ -8,6 +8,20 @@
 @group(0) @binding(7) var<uniform> domainParams : vec4f;
 @group(0) @binding(8) var<uniform> invalidValueColor : vec4f;
 
+// Whether a point of the unit disc, `local`, lies outside the wedge `orientation` gives: a heading in radians, clockwise
+// from north (+y), and half a spread. A half spread of pi or more is the full disc.
+fn outsideWedge(local: vec2<f32>, orientation: vec2<f32>) -> bool {
+    if (orientation.y >= 3.14159) {
+        return false;
+    }
+    let r2 = dot(local, local);
+    if (r2 < 1e-6) {
+        return false;
+    }
+    let direction = vec2<f32>(sin(orientation.x), cos(orientation.x));
+    return dot(local, direction) < cos(orientation.y) * sqrt(r2);
+}
+
 @fragment
 fn main(
     @location(0) inLocal: vec2<f32>,
@@ -15,8 +29,9 @@ fn main(
     @location(2) inHighlighted: f32,
     @location(3) inThematicValid: f32,
     @location(4) inSkipped: f32,
+    @location(5) inOrientation: vec2<f32>,
 ) -> @location(0) vec4f {
-    if (dot(inLocal, inLocal) > 1.0) {
+    if (dot(inLocal, inLocal) > 1.0 || outsideWedge(inLocal, inOrientation)) {
         discard;
     }
 

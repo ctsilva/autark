@@ -195,7 +195,8 @@ The new line path removes CPU polygon buffering/triangulation, but carries addit
 * `events`: Typed event bus for interactions such as clicking and hovering.
 * `activeClickLayer`: Returns the layer currently configured for clicking.
 * `loadCollection(id, params)`: Loads a GeoJSON or raster-derived collection as a map layer.
-* `loadPoints(id, params)`: Loads a points layer from packed `positions` (`x0, y0, x1, y1, ...`), without GeoJSON, as autk-db's `getPointColumns` gives them; point `i` is source feature `i`, and `values` colors them.
+* `loadPoints(id, params)`: Loads a points layer from packed `positions` (`x0, y0, x1, y1, ...`), without GeoJSON, as autk-db's `getPointColumns` gives them; point `i` is source feature `i`, and `values` colors them, and `orientation` draws them as wedges.
+* `setPointOrientation(id, { headings, spreads? })`: Draws a points layer as wedges, each point's disc cut to the sector centred on its heading (degrees clockwise from north) and as wide as its spread (degrees, 60 by default; one for all or one per feature), such as a camera's direction and field of view. Values are per source feature; one without a heading or a positive spread stays a full disc. Picking hits the wedge alone.
 * `loadMesh(id, params)`: Loads prebuilt mesh geometry directly.
 * `loadTiles(id, params)`: Loads a tile basemap from a URL template or a preset (`TILE_SOURCES`).
 * `getTileStats(id)`, `renderStats`: Read-only statistics of a tile layer and of rendered frames; neither triggers rendering.

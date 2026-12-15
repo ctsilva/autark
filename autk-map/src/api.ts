@@ -367,6 +367,26 @@ export interface LoadPointsParams {
     sourceCrs?: string;
     /** Initial thematic values, one per point, as {@link UpdateThematicFromValues.values}. */
     values?: ArrayLike<unknown>;
+    /** Draws each point as a wedge, as {@link AutkMap.setPointOrientation} does. */
+    orientation?: PointOrientationParams;
+}
+
+/**
+ * Draws the points of a layer as wedges: each point's disc cut to the sector centred on its heading, as wide as its
+ * spread, such as the direction and field of view of a camera. Picking hits the wedge alone. Values are per source
+ * feature, as thematic values are.
+ */
+export interface PointOrientationParams {
+    /**
+     * Heading of each feature in degrees, clockwise from north: the workspace CRS's grid north, which in Web or World
+     * Mercator is true north. A feature without a finite heading is drawn as a full disc.
+     */
+    headings: ArrayLike<unknown>;
+    /**
+     * Full angle of each wedge in degrees: one for every feature, or one per feature; 60 when omitted. A feature
+     * without a positive spread is drawn as a full disc, and one of 360 or more is a full disc.
+     */
+    spreads?: number | ArrayLike<unknown>;
 }
 
 /**

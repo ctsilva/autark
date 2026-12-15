@@ -12,6 +12,7 @@ export class PipelineSpritePicking extends Pipeline {
     private _quadBuffer!: GPUBuffer;
     private _instanceBuffer!: GPUBuffer;
     private _objectIdsBuffer!: GPUBuffer;
+    private _orientationBuffer!: GPUBuffer;
     private _indicesBuffer!: GPUBuffer;
     private _pointSizeBuffer!: GPUBuffer;
     private _pointBindGroup!: GPUBindGroup;
@@ -23,6 +24,7 @@ export class PipelineSpritePicking extends Pipeline {
     private _quadData: Float32Array<ArrayBuffer> | null = null;
     private _instanceData: Float32Array<ArrayBuffer> | null = null;
     private _objectIdsData: Float32Array<ArrayBuffer> | null = null;
+    private _orientationData: Float32Array<ArrayBuffer> | null = null;
     private _indicesData: Uint32Array<ArrayBuffer> | null = null;
     private _pointSizeData: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(4));
 
@@ -34,6 +36,7 @@ export class PipelineSpritePicking extends Pipeline {
         this._quadBuffer?.destroy();
         this._instanceBuffer?.destroy();
         this._objectIdsBuffer?.destroy();
+        this._orientationBuffer?.destroy();
         this._indicesBuffer?.destroy();
         this._pointSizeBuffer?.destroy();
         super.destroy();
@@ -70,6 +73,11 @@ export class PipelineSpritePicking extends Pipeline {
             size: layer.instanceCount * 3 * Float32Array.BYTES_PER_ELEMENT,
             usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
         });
+        this._orientationBuffer = this._renderer.device.createBuffer({
+            label: 'Point picking orientation buffer',
+            size: layer.orientation.length * Float32Array.BYTES_PER_ELEMENT,
+            usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
         this._indicesBuffer = this._renderer.device.createBuffer({
             label: 'Point picking quad indices buffer',
             size: 6 * Uint32Array.BYTES_PER_ELEMENT,
@@ -80,9 +88,11 @@ export class PipelineSpritePicking extends Pipeline {
     updateVertexBuffers(layer: SpriteLayer): void {
         this._quadData = this._syncFloatData(this._quadData, [-1, -1, 1, -1, 1, 1, -1, 1]);
         this._instanceData = this._syncFloatData(this._instanceData, layer.pointInstances);
+        this._orientationData = this._syncFloatData(this._orientationData, layer.orientation);
         this._indicesData = this._syncUintData(this._indicesData, [0, 1, 2, 0, 2, 3]);
         this._renderer.device.queue.writeBuffer(this._quadBuffer, 0, this._quadData);
         this._renderer.device.queue.writeBuffer(this._instanceBuffer, 0, this._instanceData);
+        this._renderer.device.queue.writeBuffer(this._orientationBuffer, 0, this._orientationData);
         this._renderer.device.queue.writeBuffer(this._indicesBuffer, 0, this._indicesData);
         this.updateFeatureState(layer);
     }
@@ -156,11 +166,16 @@ export class PipelineSpritePicking extends Pipeline {
             arrayStride: 3 * Float32Array.BYTES_PER_ELEMENT,
             stepMode: 'instance',
         };
+        const orientationBufferDesc: GPUVertexBufferLayout = {
+            attributes: [{ shaderLocation: 3, offset: 0, format: 'float32x2' }],
+            arrayStride: 2 * Float32Array.BYTES_PER_ELEMENT,
+            stepMode: 'instance',
+        };
 
         const vertex: GPUVertexState = {
             module: this._vertModule,
             entryPoint: 'main',
-            buffers: [quadBufferDesc, instanceBufferDesc, idsBufferDesc],
+            buffers: [quadBufferDesc, instanceBufferDesc, idsBufferDesc, orientationBufferDesc],
         };
         const fragment: GPUFragmentState = {
             module: this._fragModule,
@@ -197,6 +212,7 @@ export class PipelineSpritePicking extends Pipeline {
         passEncoder.setVertexBuffer(0, this._quadBuffer);
         passEncoder.setVertexBuffer(1, this._instanceBuffer);
         passEncoder.setVertexBuffer(2, this._objectIdsBuffer);
+        passEncoder.setVertexBuffer(3, this._orientationBuffer);
         passEncoder.setIndexBuffer(this._indicesBuffer, 'uint32');
         passEncoder.setBindGroup(0, this._cameraBindGroup);
         passEncoder.setBindGroup(1, this._pointBindGroup);

@@ -76,6 +76,7 @@ import {
     UpdateRasterParams,
     UpdateThematicParams,
     LoadPointsParams,
+    PointOrientationParams,
     LoadTilesParams,
     LoadTerrainParams,
     MapOptions,
@@ -105,6 +106,7 @@ import { PolylineLayer } from './layer-polyline';
 import { composeRgbRaster, isRgbBands, toFloat32Band } from './raster-rgb';
 import type { RasterRgbBands, RasterRgbRange } from './raster-rgb';
 import { SpriteLayer } from './layer-sprite';
+import { orientationOf } from './point-orientation';
 import { AutkMapUi, resolveMapUiConfig } from './map-ui';
 import { SelectionOverlay } from './selection-overlay';
 import type { SelectionTool } from './selection-overlay';
@@ -920,7 +922,7 @@ export class AutkMap {
      * const frames = await db.getPointColumns('frames', { columns: ['heading_deg'] });
      * map.loadPoints('frames', { positions: frames.positions, values: frames.columns.heading_deg });
      */
-    loadPoints(id: string, { positions, sourceCrs, values }: LoadPointsParams): void {
+    loadPoints(id: string, { positions, sourceCrs, values, orientation }: LoadPointsParams): void {
         if (positions.length % 2 !== 0) {
             throw new Error(`Layer "${id}": positions must hold x, y pairs; got ${positions.length} numbers.`);
         }
@@ -974,15 +976,32 @@ export class AutkMap {
             throw error;
         }
 
-        if (values !== undefined) {
-            try {
-                this.updateThematic(id, { values });
-            } catch (error) {
-                this._layerManager.removeLayerById(id);
-                throw error;
-            }
+        try {
+            if (values !== undefined) this.updateThematic(id, { values });
+            if (orientation !== undefined) this.setPointOrientation(id, orientation);
+        } catch (error) {
+            this._layerManager.removeLayerById(id);
+            throw error;
         }
         this._ui.refreshLayerList();
+    }
+
+    /**
+     * Draws the points of a points layer as wedges: each point's disc cut to the sector centred on its heading, as wide
+     * as its spread, such as the direction and field of view of the camera that took a photo. Picking hits the wedge
+     * alone. `headings` and `spreads` hold a value per source feature, matched to the points as thematic values are.
+     *
+     * @param id Layer identifier.
+     * @param params Headings in degrees clockwise from north, and spreads in degrees (60 when omitted).
+     * @throws If the layer does not exist or is not a points layer.
+     * @example
+     * map.setPointOrientation('frames', { headings: frames.columns.heading_deg, spreads: 90 });
+     */
+    setPointOrientation(id: string, params: PointOrientationParams): void {
+        const layer = this._layerManager.searchByLayerId(id);
+        if (!layer) throw new Error(`Layer "${id}" not found.`);
+        if (!(layer instanceof SpriteLayer)) throw new Error(`Layer "${id}": only a points layer is drawn as wedges.`);
+        layer.loadOrientation(orientationOf(layer.components, params));
     }
 
     /**

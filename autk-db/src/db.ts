@@ -36,6 +36,8 @@ import { GetLayerUseCase } from './use-cases/get-layer';
 import { GetPointColumnsUseCase } from './use-cases/get-point-columns';
 import type { GetPointColumnsOptions, PointColumns } from './use-cases/get-point-columns';
 import { GetColumnsUseCase } from './use-cases/get-columns';
+import { FilterRowsUseCase } from './use-cases/filter-rows';
+import type { FilteredRows, RowFilter } from './use-cases/filter-rows';
 import type { GetColumnsOptions, TableColumns } from './use-cases/get-columns';
 import type { GetLayerOptions } from './use-cases/get-layer/interfaces';
 import { GetRasterUseCase } from './use-cases/get-raster';
@@ -131,6 +133,7 @@ export class AutkDb {
     private getLayerUseCase?: GetLayerUseCase;
     private getPointColumnsUseCase?: GetPointColumnsUseCase;
     private getColumnsUseCase?: GetColumnsUseCase;
+    private filterRowsUseCase?: FilterRowsUseCase;
 
     /** Spatial join use case used by higher-level query operations. */
     private spatialJoinUseCase?: SpatialJoinUseCase;
@@ -282,6 +285,7 @@ export class AutkDb {
             this.getLayerUseCase = new GetLayerUseCase(this.conn);
             this.getPointColumnsUseCase = new GetPointColumnsUseCase(this.conn);
             this.getColumnsUseCase = new GetColumnsUseCase(this.conn);
+            this.filterRowsUseCase = new FilterRowsUseCase(this.conn);
             this.getRasterUseCase = new GetRasterUseCase(this.conn, this.rasterStore);
             this.getOsmBboxUseCase = new GetOsmBboxUseCase(this.conn);
             this.getTableUseCase = new GetTableUseCase(this.conn);
@@ -322,6 +326,7 @@ export class AutkDb {
         this.getLayerUseCase = undefined;
         this.getPointColumnsUseCase = undefined;
         this.getColumnsUseCase = undefined;
+        this.filterRowsUseCase = undefined;
         this.getRasterUseCase = undefined;
         this.getOsmBboxUseCase = undefined;
         this.getTableUseCase = undefined;
@@ -999,6 +1004,29 @@ export class AutkDb {
         const table = this.getTablesMetadata().find((t) => t.name === tableName);
         if (!table) throw new Error(`Table ${tableName} not found.`);
         return this.getColumnsUseCase.exec(table, this.currentWorkspace, options);
+    }
+
+    /**
+     * Evaluates filters on a table in DuckDB: which of its rows pass, without reading them.
+     *
+     * A map hides the rows that fail, so a filter on a large layer, such as a slider over a time window, changes what
+     * is drawn without reloading the layer. Row `i` of the result is the table's row `i`, the order {@link getLayer}
+     * gives its features in.
+     *
+     * @param tableName - Name of a table in the current workspace.
+     * @param filters - Conditions on its columns, all of which a row must pass; every row passes none.
+     * @returns The number of rows and, for each, 1 when it passes and 0 when it does not.
+     * @throws If the database is not initialized, the table is missing, a column is missing or is a geometry column,
+     * or a value is neither a number nor text.
+     * @example
+     * const { keep } = await db.filterRows('frames', [{ column: 'captured_at', min: '2019-06-01', max: '2019-06-30' }]);
+     */
+    async filterRows(tableName: string, filters: RowFilter[]): Promise<FilteredRows> {
+        if (!this.db || !this.conn || !this.filterRowsUseCase)
+            throw new Error('Database not initialized. Please call init() first.');
+        const table = this.getTablesMetadata().find((t) => t.name === tableName);
+        if (!table) throw new Error(`Table ${tableName} not found.`);
+        return this.filterRowsUseCase.exec(table, this.currentWorkspace, filters);
     }
 
     /**

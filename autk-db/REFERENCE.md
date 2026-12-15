@@ -188,6 +188,12 @@ map.loadPoints('frames', { positions: frames.positions, values: frames.columns.h
 const { count, columns } = await db.getColumns('frames', { columns: ['heading_deg', 'camera_slot'] });
 ```
 
+`filterRows(name, filters)` evaluates conditions on columns in DuckDB and gives, for each row in the same order, 1 when it passes and 0 when it does not, so a map can hide the rows that fail without reloading the layer. A filter is `{ column, min?, max?, oneOf? }`: a row passes when its value is at least `min`, at most `max` and one of `oneOf`, of those given; a row without a value fails, and every filter must pass. Text is read as the column's type, so a time column takes ISO 8601 text.
+
+```ts
+const { keep } = await db.filterRows('frames', [{ column: 'captured_at', min: '2019-06-01', max: '2019-06-30' }, { column: 'camera_slot', oneOf: [3] }]);
+```
+
 ### API summary
 
 * `new AutkDb()`: Creates an isolated database controller.
@@ -202,6 +208,7 @@ const { count, columns } = await db.getColumns('frames', { columns: ['heading_de
 * `getLayer(layerTableName, options?)`: Exports a layer table as a GeoJSON `FeatureCollection`; `GetLayerOptions.osmElements` opts into individual OSM elements when preserved provenance is available.
 * `getPointColumns(layerTableName, options?)`: Reads a points layer as typed arrays: positions and the attribute columns asked for.
 * `getColumns(tableName, options)`: Reads columns of any table as typed arrays, without its geometry.
+* `filterRows(tableName, filters)`: Evaluates filters (`{ column, min?, max?, oneOf? }`, all of which must pass) in DuckDB and gives a flag per row, in the table's row order, without reading the rows.
 * `getBoundingBoxFromLayer(layerName)`: Computes a layer bounding box.
 * `getTableData(params)`: Reads table data for inspection or UI display.
 * `updateTable(params)`: Updates a table using the supported update strategies.

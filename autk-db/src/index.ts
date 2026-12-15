@@ -56,6 +56,7 @@ export type { CategoricalRgbPalette, LoadGeoTiffParams } from './use-cases/load-
 export type { GetTableOutput } from './use-cases/get-table/interfaces';
 export type { GetLayerOptions } from './use-cases/get-layer/interfaces';
 export type { GetPointColumnsOptions, PointColumns } from './use-cases/get-point-columns/interfaces';
+export type { GetColumnsOptions, TableColumns } from './use-cases/get-columns/interfaces';
 export type {
   LoadingPhase,
   OnLoadingProgress,

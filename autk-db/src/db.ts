@@ -35,6 +35,8 @@ import type { BuildHeatmapParams } from './use-cases/build-heatmap/interfaces';
 import { GetLayerUseCase } from './use-cases/get-layer';
 import { GetPointColumnsUseCase } from './use-cases/get-point-columns';
 import type { GetPointColumnsOptions, PointColumns } from './use-cases/get-point-columns';
+import { GetColumnsUseCase } from './use-cases/get-columns';
+import type { GetColumnsOptions, TableColumns } from './use-cases/get-columns';
 import type { GetLayerOptions } from './use-cases/get-layer/interfaces';
 import { GetRasterUseCase } from './use-cases/get-raster';
 import { GetTableUseCase } from './use-cases/get-table';
@@ -128,6 +130,7 @@ export class AutkDb {
     /** GeoJSON export use case for renderable layer tables. */
     private getLayerUseCase?: GetLayerUseCase;
     private getPointColumnsUseCase?: GetPointColumnsUseCase;
+    private getColumnsUseCase?: GetColumnsUseCase;
 
     /** Spatial join use case used by higher-level query operations. */
     private spatialJoinUseCase?: SpatialJoinUseCase;
@@ -278,6 +281,7 @@ export class AutkDb {
             this.getLayerBboxUseCase = new GetLayerBboxUseCase(this.conn);
             this.getLayerUseCase = new GetLayerUseCase(this.conn);
             this.getPointColumnsUseCase = new GetPointColumnsUseCase(this.conn);
+            this.getColumnsUseCase = new GetColumnsUseCase(this.conn);
             this.getRasterUseCase = new GetRasterUseCase(this.conn, this.rasterStore);
             this.getOsmBboxUseCase = new GetOsmBboxUseCase(this.conn);
             this.getTableUseCase = new GetTableUseCase(this.conn);
@@ -317,6 +321,7 @@ export class AutkDb {
         this.getLayerBboxUseCase = undefined;
         this.getLayerUseCase = undefined;
         this.getPointColumnsUseCase = undefined;
+        this.getColumnsUseCase = undefined;
         this.getRasterUseCase = undefined;
         this.getOsmBboxUseCase = undefined;
         this.getTableUseCase = undefined;
@@ -971,6 +976,29 @@ export class AutkDb {
         const table = this.getTablesMetadata().find((t) => t.name === layerTableName);
         if (!table) throw new Error(`Table ${layerTableName} not found.`);
         return this.getPointColumnsUseCase.exec(table, this.currentWorkspace, options);
+    }
+
+    /**
+     * Reads columns of a table as typed arrays: no geometry is read and no GeoJSON is built.
+     *
+     * Use it in place of {@link getLayer} or {@link getTable} when a few columns of many rows are needed, as a plot
+     * of a large layer needs. Row `i` of every array is the table's row `i`, the order {@link getLayer} gives its
+     * features in.
+     *
+     * @param tableName - Name of a table in the current workspace, with or without a geometry.
+     * @param options - The columns to read.
+     * @returns The number of rows and the columns.
+     * @throws If the database is not initialized, the table is missing, or a column is missing or is a geometry
+     * column.
+     * @example
+     * const { count, columns } = await db.getColumns('frames', { columns: ['heading_deg', 'camera_slot'] });
+     */
+    async getColumns(tableName: string, options: GetColumnsOptions): Promise<TableColumns> {
+        if (!this.db || !this.conn || !this.getColumnsUseCase)
+            throw new Error('Database not initialized. Please call init() first.');
+        const table = this.getTablesMetadata().find((t) => t.name === tableName);
+        if (!table) throw new Error(`Table ${tableName} not found.`);
+        return this.getColumnsUseCase.exec(table, this.currentWorkspace, options);
     }
 
     /**

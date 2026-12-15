@@ -182,6 +182,12 @@ const frames = await db.getPointColumns('frames', { columns: ['heading_deg'] });
 map.loadPoints('frames', { positions: frames.positions, values: frames.columns.heading_deg });
 ```
 
+`getColumns(name, { columns })` reads columns of any table the same way, without its geometry: what a plot of a large layer needs. The columns come back as `getPointColumns` gives them.
+
+```ts
+const { count, columns } = await db.getColumns('frames', { columns: ['heading_deg', 'camera_slot'] });
+```
+
 ### API summary
 
 * `new AutkDb()`: Creates an isolated database controller.
@@ -195,6 +201,7 @@ map.loadPoints('frames', { positions: frames.positions, values: frames.columns.h
 * `loadGeoTiff(params)`, `getGeoTiffLayer(tableName)`: Imports and exports GeoTIFF-derived raster layers. For color-coded RGB GeoTIFFs, pass `categoricalRgb: { type: 'categorical', domainSpec: { type: ColorMapDomainStrategy.USER, params: [...] }, colors: [...] }` with one distinct hex color per class name. The import uses exact RGB matches and nearest-neighbor downsampling and returns `band_1` with category names in its band metadata. Unmatched colors become NoData with a warning; an import with no matches fails.
 * `getLayer(layerTableName, options?)`: Exports a layer table as a GeoJSON `FeatureCollection`; `GetLayerOptions.osmElements` opts into individual OSM elements when preserved provenance is available.
 * `getPointColumns(layerTableName, options?)`: Reads a points layer as typed arrays: positions and the attribute columns asked for.
+* `getColumns(tableName, options)`: Reads columns of any table as typed arrays, without its geometry.
 * `getBoundingBoxFromLayer(layerName)`: Computes a layer bounding box.
 * `getTableData(params)`: Reads table data for inspection or UI display.
 * `updateTable(params)`: Updates a table using the supported update strategies.

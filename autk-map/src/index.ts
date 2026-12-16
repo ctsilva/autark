@@ -122,5 +122,8 @@ export { MapEvent, MouseStatus } from './types-events';
 
 /** Typed event payloads emitted by the map event bus. */
 export type { MapEventData, MapEventRecord, NamedSelectionEventData } from './types-events';
+export type { MapViewData } from './map-view';
+export { groundDistance, viewOf, zoomOf } from './map-view';
+export { VIEW_SETTLE_MS } from './map';
 
 export type { ElevationValidationOptions, ElevationValidationStats } from '@urban-toolkit/autk-core';

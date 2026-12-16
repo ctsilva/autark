@@ -124,6 +124,11 @@ import { resolveTerrainTileSource } from './terrain-tile-source';
 import { mergeCredits } from './attribution';
 import type { TileCredit } from './attribution';
 import type { TerrainDebugOptions } from './renderer-terrain';
+import { viewOf } from './map-view';
+import type { MapViewData } from './map-view';
+
+/** Milliseconds a changed view must stay before `MapEvent.VIEW` reports it, so a drag or a wheel reports once. */
+export const VIEW_SETTLE_MS = 200;
 
 /** Elevation tile failures written to the console before further ones are muted. */
 const MAX_REPORTED_TERRAIN_ERRORS = 5;
@@ -162,6 +167,10 @@ export class AutkMap {
     /** Public event bus for map events. */
     protected _mapEvents!: EventEmitter<MapEventRecord>;
     private hoverVersion = 0;
+    /** The camera and canvas size of the last frame drawn, to tell when the view changed. */
+    private viewKey = '';
+    /** The pending report of a changed view, which a further change postpones. */
+    private viewTimer: ReturnType<typeof setTimeout> | null = null;
     private hovered: { layer: PickableLayer; ids: number[] } | null = null;
     private tooltip: { layerId: string; provider: TooltipProvider } | null = null;
     private tooltipElement: HTMLDivElement | null = null;
@@ -389,6 +398,33 @@ export class AutkMap {
         if (this._camera.getProjection() === 'orthographic' && (cz < 0 || cz > 1)) return null;
         const screen: [number, number] = [(cx / cw + 1) / 2 * rect.width, (1 - cy / cw) / 2 * rect.height];
         return screen.every(Number.isFinite) ? screen : null;
+    }
+
+    /**
+     * What the map shows now: the ground at the middle of the canvas, the meters a CSS pixel covers there and the web
+     * map zoom that gives, and the bounds around the canvas's corners. `MapEvent.VIEW` reports it once a change settles.
+     *
+     * @returns The view; its fields are `null` where the canvas shows no ground, as before the first layer loads.
+     * @example
+     * const { zoom } = map.getView();
+     * if (zoom !== null && zoom < 15) showCells();
+     */
+    getView(): MapViewData {
+        const rect = this._canvas.getBoundingClientRect();
+        return viewOf((px, py) => this.screenToLonLat(px, py), rect.width, rect.height);
+    }
+
+    /** Reports the view once it has stayed `VIEW_SETTLE_MS` after the last frame that changed it. */
+    private noteView(): void {
+        const matrix = this._camera.getViewProjectionMatrix();
+        const key = `${this._canvas.clientWidth}x${this._canvas.clientHeight}:${Array.from(matrix, (value) => value.toPrecision(7)).join(',')}`;
+        if (key === this.viewKey) return;
+        this.viewKey = key;
+        if (this.viewTimer !== null) clearTimeout(this.viewTimer);
+        this.viewTimer = setTimeout(() => {
+            this.viewTimer = null;
+            if (!this._isDestroyed) this._mapEvents.emit(MapEvent.VIEW, this.getView());
+        }, VIEW_SETTLE_MS);
     }
 
     /** Whether 3D terrain mode is currently active on this map. */
@@ -2191,6 +2227,10 @@ export class AutkMap {
             cancelAnimationFrame(this._animationFrameId);
             this._animationFrameId = null;
         }
+        if (this.viewTimer !== null) {
+            clearTimeout(this.viewTimer);
+            this.viewTimer = null;
+        }
 
         this._keyEvents.destroyEvents();
         this._mouseEvents.destroyEvents();
@@ -2286,7 +2326,10 @@ export class AutkMap {
             const start = performance.now();
             this._renderFrame(pickOnly);
             const end = performance.now();
-            if (!pickOnly) this._frameStats.record(end - start, end);
+            if (!pickOnly) {
+                this._frameStats.record(end - start, end);
+                this.noteView();
+            }
         } catch (error) {
             if (!this._renderErrorLogged) {
                 console.warn('AutkMap render skipped:', error);

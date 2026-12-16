@@ -18,6 +18,11 @@ export enum MapEvent {
   HOVER = 'hover',
   /** Named selection group added, switched, removed, or edited (places/flows/name/color). */
   NAMED_SELECTION = 'namedSelection',
+  /**
+   * The view settled after a change: the camera or the canvas size changed, and stayed for `VIEW_SETTLE_MS` since.
+   * Also once after the first frame. Carries what `AutkMap.getView` gives.
+   */
+  VIEW = 'view',
 }
 
 /**
@@ -31,6 +36,7 @@ export enum MouseStatus {
 }
 
 import type { NamedSelection, SelectionData } from '@urban-toolkit/autk-core';
+import type { MapViewData } from './map-view';
 
 /**
  * Payload emitted for feature picking and hover events.
@@ -67,4 +73,5 @@ export interface MapEventRecord extends Record<string, unknown> {
     [MapEvent.CLICK]: MapEventData;
     [MapEvent.HOVER]: MapEventData;
     [MapEvent.NAMED_SELECTION]: NamedSelectionEventData;
+  [MapEvent.VIEW]: MapViewData;
 }

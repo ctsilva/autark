@@ -196,6 +196,7 @@ The new line path removes CPU polygon buffering/triangulation, but carries addit
 * `activeClickLayer`: Returns the layer currently configured for clicking.
 * `loadCollection(id, params)`: Loads a GeoJSON or raster-derived collection as a map layer.
 * `loadPoints(id, params)`: Loads a points layer from packed `positions` (`x0, y0, x1, y1, ...`), without GeoJSON, as autk-db's `getPointColumns` gives them; point `i` is source feature `i`, and `values` colors them, and `orientation` draws them as wedges.
+* `getView()`: What the map shows: `center` (`[longitude, latitude]` at the middle of the canvas), `metersPerPixel` there, the web map `zoom` that scale gives (as `setView` takes it) and `bounds` (`[west, south, east, north]` around the corners, `null` when a corner shows no ground). `MapEvent.VIEW` reports it once a change of the camera or of the canvas size has stayed for `VIEW_SETTLE_MS` (200 ms), and once after the first frame.
 * `setPointOrientation(id, { headings, spreads? })`: Draws a points layer as wedges, each point's disc cut to the sector centred on its heading (degrees clockwise from north) and as wide as its spread (degrees, 60 by default; one for all or one per feature), such as a camera's direction and field of view. Values are per source feature; one without a heading or a positive spread stays a full disc. Picking hits the wedge alone.
 * `loadMesh(id, params)`: Loads prebuilt mesh geometry directly.
 * `loadTiles(id, params)`: Loads a tile basemap from a URL template or a preset (`TILE_SOURCES`).

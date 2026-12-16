@@ -194,6 +194,12 @@ const { count, columns } = await db.getColumns('frames', { columns: ['heading_de
 const { keep } = await db.filterRows('frames', [{ column: 'captured_at', min: '2019-06-01', max: '2019-06-30' }, { column: 'camera_slot', oneOf: [3] }]);
 ```
 
+`gridCounts(name, { cellSize, filters? })` counts a points table's rows per square cell of a grid, in DuckDB, without reading the points: what a map draws in place of the points when zoomed out. Cells are aligned on the origin of the workspace's CRS, in whose units `cellSize` is, so cell `(ix, iy)` spans `ix * cellSize` to `(ix + 1) * cellSize` along x and the same along y. Only cells that hold points are listed; `filters` counts only the rows that pass them, as `filterRows` reads them.
+
+```ts
+const { ix, iy, counts, total } = await db.gridCounts('frames', { cellSize: 200, filters: [{ column: 'camera_slot', oneOf: [3] }] });
+```
+
 ### API summary
 
 * `new AutkDb()`: Creates an isolated database controller.
@@ -208,6 +214,7 @@ const { keep } = await db.filterRows('frames', [{ column: 'captured_at', min: '2
 * `getLayer(layerTableName, options?)`: Exports a layer table as a GeoJSON `FeatureCollection`; `GetLayerOptions.osmElements` opts into individual OSM elements when preserved provenance is available.
 * `getPointColumns(layerTableName, options?)`: Reads a points layer as typed arrays: positions and the attribute columns asked for.
 * `getColumns(tableName, options)`: Reads columns of any table as typed arrays, without its geometry.
+* `gridCounts(tableName, { cellSize, filters? })`: Counts a points table's rows per square cell of a grid aligned on the workspace CRS's origin, in DuckDB, counting only rows that pass the filters.
 * `filterRows(tableName, filters)`: Evaluates filters (`{ column, min?, max?, oneOf? }`, all of which must pass) in DuckDB and gives a flag per row, in the table's row order, without reading the rows.
 * `getBoundingBoxFromLayer(layerName)`: Computes a layer bounding box.
 * `getTableData(params)`: Reads table data for inspection or UI display.

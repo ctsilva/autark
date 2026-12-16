@@ -38,6 +38,8 @@ import type { GetPointColumnsOptions, PointColumns } from './use-cases/get-point
 import { GetColumnsUseCase } from './use-cases/get-columns';
 import { FilterRowsUseCase } from './use-cases/filter-rows';
 import type { FilteredRows, RowFilter } from './use-cases/filter-rows';
+import { GridCountsUseCase } from './use-cases/grid-counts';
+import type { GridCounts, GridCountsOptions } from './use-cases/grid-counts';
 import type { GetColumnsOptions, TableColumns } from './use-cases/get-columns';
 import type { GetLayerOptions } from './use-cases/get-layer/interfaces';
 import { GetRasterUseCase } from './use-cases/get-raster';
@@ -134,6 +136,7 @@ export class AutkDb {
     private getPointColumnsUseCase?: GetPointColumnsUseCase;
     private getColumnsUseCase?: GetColumnsUseCase;
     private filterRowsUseCase?: FilterRowsUseCase;
+    private gridCountsUseCase?: GridCountsUseCase;
 
     /** Spatial join use case used by higher-level query operations. */
     private spatialJoinUseCase?: SpatialJoinUseCase;
@@ -286,6 +289,7 @@ export class AutkDb {
             this.getPointColumnsUseCase = new GetPointColumnsUseCase(this.conn);
             this.getColumnsUseCase = new GetColumnsUseCase(this.conn);
             this.filterRowsUseCase = new FilterRowsUseCase(this.conn);
+            this.gridCountsUseCase = new GridCountsUseCase(this.conn);
             this.getRasterUseCase = new GetRasterUseCase(this.conn, this.rasterStore);
             this.getOsmBboxUseCase = new GetOsmBboxUseCase(this.conn);
             this.getTableUseCase = new GetTableUseCase(this.conn);
@@ -327,6 +331,7 @@ export class AutkDb {
         this.getPointColumnsUseCase = undefined;
         this.getColumnsUseCase = undefined;
         this.filterRowsUseCase = undefined;
+        this.gridCountsUseCase = undefined;
         this.getRasterUseCase = undefined;
         this.getOsmBboxUseCase = undefined;
         this.getTableUseCase = undefined;
@@ -1027,6 +1032,29 @@ export class AutkDb {
         const table = this.getTablesMetadata().find((t) => t.name === tableName);
         if (!table) throw new Error(`Table ${tableName} not found.`);
         return this.filterRowsUseCase.exec(table, this.currentWorkspace, filters);
+    }
+
+    /**
+     * Counts the points of a table per square cell of a grid, in DuckDB, without reading the points.
+     *
+     * A map draws the cells in place of the points when it is zoomed out too far to show each point. Cells are
+     * aligned on the origin of the workspace's CRS, in whose units the cell size is given, so a cell `(ix, iy)` spans
+     * `ix * cellSize` to `(ix + 1) * cellSize` along x, and the same along y. Only cells that hold points are listed.
+     *
+     * @param tableName - Name of a points table in the current workspace.
+     * @param options - The cell size, and the filters a row must pass to count, as {@link filterRows} takes them.
+     * @returns The cells that hold points, with their counts and the total.
+     * @throws If the database is not initialized, the table is missing or is not a points layer, the cell size is not
+     * a positive number, or a filter is refused.
+     * @example
+     * const { ix, iy, counts } = await db.gridCounts('frames', { cellSize: 200 });
+     */
+    async gridCounts(tableName: string, options: GridCountsOptions): Promise<GridCounts> {
+        if (!this.db || !this.conn || !this.gridCountsUseCase)
+            throw new Error('Database not initialized. Please call init() first.');
+        const table = this.getTablesMetadata().find((t) => t.name === tableName);
+        if (!table) throw new Error(`Table ${tableName} not found.`);
+        return this.gridCountsUseCase.exec(table, this.currentWorkspace, options);
     }
 
     /**
